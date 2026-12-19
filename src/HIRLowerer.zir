@@ -51,6 +51,7 @@ class HIRLoweringFrame {
     pub abi = HIRDeclarationABI::Native,
     pub linkage = HIRDeclarationLinkage::Internal,
     pub _unsafe = false,
+    pub unsafe_block: *ASTBlockExpression = null,
     pub temporaries = Vector<*HIRExpression>(),
     pub temporary_stack = Vector<Vector<*HIRExpression>>(),
     pub break_targets = Vector<HIRBreakTarget>();
@@ -104,33 +105,38 @@ class HIRLowerer {
     constructor_this: *HIRParameterDeclaration = null,
     constructor_fields = Set<*HIRFieldDeclaration>(),
     annotated_fields = Set<*ASTFieldDeclaration>(),
+    unsafe_block: *ASTBlockExpression = null,
+    unsafe_blocks = Vector<*ASTBlockExpression>(),
+    registered_unsafe_blocks = Set<*ASTBlockExpression>(),
+    used_unsafe_blocks = Set<*ASTBlockExpression>(),
     pub current_type: *HIRType = null;
 
     HIRLowerer(&mut this, target_info: TargetInfo) {
-        if hir_lowerer != null {
+        if unsafe { hir_lowerer != null } {
             Logger::Log("Another instance of 'HIRLowerer' already exists!", LogSeverity::Fatal);
         }
 
-        (hir_lowerer, this.target_info) = (this, target_info);
+        this.target_info = target_info;
+        unsafe { hir_lowerer = this; }
     }
 
     ~HIRLowerer(&mut this) {
-        hir_lowerer = null;
+        unsafe { hir_lowerer = null; }
     }
 
     pub fn SwapFrame(&mut this, frame: &mut HIRLoweringFrame) {
         let (scope, function, block) = (this.scope_manager.current, this.builder.GetCurrentFunction(), this.builder.GetCurrentBlock());
-        let (generic, _type, _unsafe) = (this.current_generic, this.current_type, this._unsafe);
+        let (generic, _type, _unsafe, unsafe_block) = (this.current_generic, this.current_type, this._unsafe, this.unsafe_block);
         let (abi, linkage) = (this.abi, this.linkage);
 
         this.scope_manager.current = frame.scope;
         this.builder.SetCurrentFunction(frame.function);
         this.builder.SetCurrentBlock(frame.block);
-        (this.current_generic, this.current_type, this._unsafe) = (frame.generic, frame._type, frame._unsafe);
+        (this.current_generic, this.current_type, this._unsafe, this.unsafe_block) = (frame.generic, frame._type, frame._unsafe, frame.unsafe_block);
         (this.abi, this.linkage) = (frame.abi, frame.linkage);
 
         (frame.scope, frame.function, frame.block) = (scope, function, block);
-        (frame.generic, frame._type, frame._unsafe) = (generic, _type, _unsafe);
+        (frame.generic, frame._type, frame._unsafe, frame.unsafe_block) = (generic, _type, _unsafe, unsafe_block);
         (frame.abi, frame.linkage) = (abi, linkage);
         this.temporaries.Swap(frame.temporaries);
         this.temporary_stack.Swap(frame.temporary_stack);
@@ -223,6 +229,13 @@ class HIRLowerer {
 
         this.LowerGenericInstances();
         this.LowerDeferredMethods();
+
+        for block in this.unsafe_blocks {
+            if !this.used_unsafe_blocks.Has(block) {
+                Logger::Log("Unnecessary 'unsafe' block, it contains no unsafe operation.", block, LogSeverity::Warning);
+            }
+        }
+
         this.class_data.Clear();
         this.structure_data.Clear();
         this.variant_data.Clear();
@@ -964,6 +977,7 @@ class HIRLowerer {
 
         let declaration = this.builder.BuildFunctionDeclaration(function->name, parameters, _return, this.context.FunctionType(parameter_types, _return, var_arg), function->no_mangle, function->public, this.abi);
         (declaration->_virtual, declaration->_override, declaration->node) = (function->_virtual, function->_override, function);
+        declaration->_unsafe = function->_unsafe;
         declaration->abstract = function->_virtual && function->body == null;
 
         if function->track_caller {
@@ -1777,6 +1791,8 @@ class HIRLowerer {
                     Logger::Log("Method '" + function->name + "' is marked 'override' but does not override a virtual method.", method, LogSeverity::Error);
                 } else if method->body == null {
                     Logger::Log("Method '" + function->name + "' overrides a virtual method, so it must have a body.", method, LogSeverity::Error);
+                } else if vtable[slot as usize]->_unsafe != method->_unsafe {
+                    Logger::Log("Method '" + function->name + "' must " + (if method->_unsafe { "not be" } else { "be" }) + " 'unsafe' to match the virtual method it overrides.", method, LogSeverity::Error);
                 } else {
                     vtable[slot as usize] = function;
                     function->virtual_index = slot;
@@ -2758,7 +2774,7 @@ class HIRLowerer {
                 initializer = this.Coerce(initializer, _type);
                 if initializer == null { return; }
 
-                if _type->IsSame(initializer->_type) && !this.LiteralNeedsExplicitType(original_type, _type) && !initializer->IsBlockLike() {
+                if _type->IsSame(initializer->_type) && !this.LiteralNeedsExplicitType(original_type, _type) && !initializer->IsBlockLike() && !this.IsAliasAnnotation(_let->_type, _type) {
                     Logger::Log("Unnecessary type annotation, type can be inferred from initializer.", _let->_type, LogSeverity::Warning);
                 }
             }
@@ -2784,6 +2800,7 @@ class HIRLowerer {
     }
 
     fn LowerAssemblyStatement(&mut this, assembly: *ASTAssemblyStatement) {
+        this.RequireUnsafe(assembly, "Inline assembly".ToString());
         let mut inputs = Vector<*HIRAssemblyOperand>();
 
         for input in assembly->inputs {
@@ -3129,7 +3146,7 @@ class HIRLowerer {
             },
             ASTExpressionKind::Block => {
                 let block = expression as *ASTBlockExpression;
-                if block->_unsafe || !block->label.Empty() || !block->statements.Empty() || block->tail == null { return null; }
+                if !block->label.Empty() || !block->statements.Empty() || block->tail == null { return null; }
                 this.IsDeferrableExpression(block->tail)
             },
             ASTExpressionKind::If => {
@@ -3251,6 +3268,9 @@ class HIRLowerer {
                                 },
                                 HIRDeclarationKind::Static => {
                                     let _static = declaration as *HIRStaticDeclaration;
+
+                                    if _static->mutable { this.RequireUnsafe(expression, "Using mutable static '" + path->ToString() + "'"); }
+
                                     return this.builder.ReferenceDeclaration(_static, _static->mutable);
                                 },
                                 _ => {}
@@ -3277,18 +3297,31 @@ class HIRLowerer {
                 let block = expression as *ASTBlockExpression;
                 let previous_unsafe = this._unsafe;
 
+                let previous_block = this.unsafe_block;
+
                 if block->_unsafe {
                     if previous_unsafe {
                         Logger::Log("Unnecessary 'unsafe' block, already in an unsafe context.", block, LogSeverity::Warning);
+                    } else {
+                        this.unsafe_block = block;
+                        if this.registered_unsafe_blocks.Insert(block) { this.unsafe_blocks.PushBack(block); }
                     }
 
                     this._unsafe = true;
+                }
+
+                if block->_unsafe && block->label.Empty() && block->statements.Empty() && block->tail != null {
+                    let result = this.LowerExpression(block->tail, target);
+                    this._unsafe = previous_unsafe;
+                    this.unsafe_block = previous_block;
+                    return result;
                 }
 
                 this.scope_manager.PushScope("<block>".ToString(), false);
                 let result = this.LowerBlockExpression(block, true, HIRBlockTail::Value, target);
                 this.scope_manager.PopScope();
                 this._unsafe = previous_unsafe;
+                this.unsafe_block = previous_block;
                 this.RegisterTemporary(result)
             },
             ASTExpressionKind::If => this.RegisterTemporary(this.LowerIfExpression(expression as *ASTIfExpression, target)),
@@ -4284,26 +4317,9 @@ class HIRLowerer {
             },
             ASTExpressionKind::MemberAccess => {
                 let member_access = call->expression as *ASTMemberAccessExpression;
-                let mut instance = this.ImplicitDereference(this.LowerExpression(member_access->expression));
+                let mut instance = this.LowerExpression(member_access->expression);
+                instance = if member_access->arrow { this.LowerArrowInstance(instance, member_access) } else { this.ImplicitDereference(instance) };
                 if instance == null { return null; }
-
-                if member_access->arrow {
-                    if instance->_type->HasMethods() {
-                        let mut values = Vector<*HIRExpression>();
-                        values.PushBack(instance);
-                        let candidates = instance->_type->GetCandidates("operator->".ToString(), member_access, false);
-                        if candidates.Empty() { return null; }
-                        instance = this.LowerResolvedCallExpression(candidates, values, member_access);
-                        if instance == null { return null; }
-                    }
-
-                    if instance->_type->IsPointer() {
-                        instance = this.builder.Dereference(instance);
-                    } else {
-                        Logger::Log("Expected a pointer type for arrow operator.", member_access, LogSeverity::Error);
-                        return null;
-                    }
-                }
 
                 if instance->_type->IsSlice() && (member_access->member == "Length" || member_access->member == "Data") && member_access->types.Empty() {
                     if !values.Empty() {
@@ -4481,6 +4497,12 @@ class HIRLowerer {
     }
 
     fn LowerResolvedCallExpression(&mut this, callee: *HIRExpression, mut values: Vector<*HIRExpression>, node: *ASTNode) -> *mut HIRCallExpression {
+        if callee->kind == HIRExpressionKind::DeclarationReference && (callee as *HIRDeclarationReference)->declaration->kind == HIRDeclarationKind::Function {
+            let function = (callee as *HIRDeclarationReference)->declaration as *HIRFunctionDeclaration;
+
+            if function->_unsafe { this.RequireUnsafe(node, "Calling unsafe function '" + function->name + "'"); }
+        }
+
         if !this.ValidateCallArguments(callee, values, node) {
             return null;
         }
@@ -4703,14 +4725,13 @@ class HIRLowerer {
 
         if *value->_type == target {
             if !state {
-                Logger::Log("Redundant cast. ('" + value->_type->Name() + "' to '" + target->Name() + "')", cast, LogSeverity::Warning);
-            } else {
-                if !failed || this._unsafe {
-                    return this.builder.Cast(value, target);
-                } else {
-                    Logger::Log("Cannot cast immutable pointer to mutable pointer.", cast, LogSeverity::Error);
-                    return null;
+                if !this.IsAliasAnnotation(cast->target, target) {
+                    Logger::Log("Redundant cast. ('" + value->_type->Name() + "' to '" + target->Name() + "')", cast, LogSeverity::Warning);
                 }
+            } else {
+                if failed { this.RequireUnsafe(cast, "Casting an immutable pointer to a mutable pointer".ToString()); }
+
+                return this.builder.Cast(value, target);
             }
         }
 
@@ -4723,7 +4744,11 @@ class HIRLowerer {
                 return this.builder.Cast(value, target);
             }
         } else if value->_type->IsInteger() {
-            if target->IsPointer() || target->IsInteger() || target->IsFloat() || target->IsEnumeration() {
+            if target->IsPointer() || target->IsEnumeration() {
+                let operation = if target->IsPointer() { "Casting an integer to a pointer" } else { "Casting an integer to an enum" };
+                this.RequireUnsafe(cast, operation.ToString());
+                return this.builder.Cast(value, target);
+            } else if target->IsInteger() || target->IsFloat() {
                 return this.builder.Cast(value, target);
             } else if target->IsCharacter() {
                 if value->_type->Width() == 8 && !value->_type->IsSigned() {
@@ -4735,11 +4760,17 @@ class HIRLowerer {
                 return this.builder.Cast(value, target);
             }
         } else if value->_type->IsPointer() {
-            if target->IsInteger() || target->IsFunction() {
+            if target->IsInteger() {
+                return this.builder.Cast(value, target);
+            } else if target->IsFunction() {
+                this.RequireUnsafe(cast, "Casting a pointer to a function".ToString());
                 return this.builder.Cast(value, target);
             }
         } else if value->_type->IsFunction() {
-            if target->IsPointer() || target->IsFunction() {
+            if target->IsPointer() {
+                return this.builder.Cast(value, target);
+            } else if target->IsFunction() {
+                this.RequireUnsafe(cast, "Casting between function types".ToString());
                 return this.builder.Cast(value, target);
             }
         } else if value->_type->IsEnumeration() {
@@ -4758,6 +4789,8 @@ class HIRLowerer {
                     Logger::Log("Cannot cast class '" + source_name + "' to unrelated class '" + destination_name + "'.", cast, LogSeverity::Error);
                     return null;
                 }
+            } else if !target->Pointee().IsVoid() && !value->_type->IsNullPointer() {
+                this.RequireUnsafe(cast, "Casting '" + value->_type->Name() + "' to '" + target->Name() + "'");
             }
 
             this.builder.Cast(value, target)
@@ -4858,18 +4891,49 @@ class HIRLowerer {
         this.builder.Subslice(instance, start, end, this.LowerCallerLocation(node))
     }
 
-    fn LowerTupleAccessExpression(&mut this, tuple_access: *ASTTupleAccessExpression) -> *HIRExpression {
-        let mut instance = this.ImplicitDereference(this.LowerExpression(tuple_access->expression));
-        if instance == null { return null; }
+    fn RequireUnsafe(&mut this, node: *ASTNode, operation: &String) -> bool {
+        if this._unsafe {
+            if this.unsafe_block != null { this.used_unsafe_blocks.Insert(this.unsafe_block); }
+            return true;
+        }
 
-        if tuple_access->arrow {
-            if instance->_type->IsPointer() {
-                instance = this.builder.Dereference(instance);
-            } else {
-                Logger::Log("Expected a pointer type for arrow operator.", tuple_access, LogSeverity::Error);
-                return null;
+        if node == null { return true; }
+        Logger::Log(operation + " requires an 'unsafe' block.", node, LogSeverity::Error);
+        false
+    }
+
+    fn LowerArrowInstance(&mut this, expression: *HIRExpression, node: *ASTNode) -> *HIRExpression {
+        if expression == null { return null; }
+        let mut instance = this.ImplicitDereference(expression);
+
+        if instance->_type->HasMethods() {
+            let candidates = instance->_type->GetCandidates("operator->".ToString(), node, true);
+
+            if !candidates.Empty() {
+                let mut values = Vector<*HIRExpression>();
+                values.PushBack(instance);
+                instance = this.LowerResolvedCallExpression(candidates, values, node);
+                if instance == null { return null; }
             }
         }
+
+        if instance->_type->IsPointer() {
+            return this.builder.Dereference(instance);
+        }
+
+        if expression->_type->IsReference() {
+            Logger::Log("The \x27->\x27 operator cannot be used on a reference of type \x27" + expression->_type->Name() + "\x27, use \x27.\x27 instead.", node, LogSeverity::Error);
+        } else {
+            Logger::Log("The \x27->\x27 operator requires a pointer, but the type is \x27" + instance->_type->Name() + "\x27, use \x27.\x27 instead.", node, LogSeverity::Error);
+        }
+
+        null
+    }
+
+    fn LowerTupleAccessExpression(&mut this, tuple_access: *ASTTupleAccessExpression) -> *HIRExpression {
+        let mut instance = this.LowerExpression(tuple_access->expression);
+        instance = if tuple_access->arrow { this.LowerArrowInstance(instance, tuple_access) } else { this.ImplicitDereference(instance) };
+        if instance == null { return null; }
 
         if !instance->_type->IsTuple() {
             Logger::Log("Cannot access field '" + String::FromInteger(tuple_access->index as HostUnsigned) + "' of type '" + instance->_type->Name() + "'.", tuple_access, LogSeverity::Error);
@@ -4885,26 +4949,9 @@ class HIRLowerer {
     }
 
     fn LowerMemberAccessExpression(&mut this, member_access: *ASTMemberAccessExpression) -> *HIRExpression {
-        let mut instance = this.ImplicitDereference(this.LowerExpression(member_access->expression));
+        let mut instance = this.LowerExpression(member_access->expression);
+        instance = if member_access->arrow { this.LowerArrowInstance(instance, member_access) } else { this.ImplicitDereference(instance) };
         if instance == null { return null; }
-
-        if member_access->arrow {
-            if instance->_type->HasMethods() {
-                let mut values = Vector<*HIRExpression>();
-                values.PushBack(instance);
-                let candidates = instance->_type->GetCandidates("operator->".ToString(), member_access, false);
-                if candidates.Empty() { return null; }
-                instance = this.LowerResolvedCallExpression(candidates, values, member_access);
-                if instance == null { return null; }
-            }
-
-            if instance->_type->IsPointer() {
-                instance = this.builder.Dereference(instance);
-            } else {
-                Logger::Log("Expected a pointer type for arrow operator.", member_access, LogSeverity::Error);
-                return null;
-            }
-        }
 
         if !instance->_type->HasFields() {
             Logger::Log("Cannot access field '" + member_access->member + "' of type '" + instance->_type->Name() + "'.", member_access->member_span, LogSeverity::Error);
@@ -6677,6 +6724,10 @@ class HIRLowerer {
                 this.context.FunctionType(parameters, _return, function->var_arg)
             }
         }
+    }
+
+    pub fn Get() -> *mut HIRLowerer {
+        unsafe { hir_lowerer }
     }
 }
 
