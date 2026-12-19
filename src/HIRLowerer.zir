@@ -89,6 +89,10 @@ class HIRLowerer {
     function_data = Map<*ASTNode, *mut HIRFunctionDeclaration>(),
     pending_types = Map<String, *ASTDeclaration>(),
     lowered_types = Set<*ASTNode>(),
+    pending_constants = Map<String, *ASTConstantDeclaration>(),
+    lowered_constants = Set<*ASTConstantDeclaration>(),
+    lowering_constants = Set<String>(),
+    failed_constants = Set<String>(),
     type_scope: *mut Scope = null,
 
     temporaries = Vector<*HIRExpression>(),
@@ -109,6 +113,10 @@ class HIRLowerer {
     unsafe_blocks = Vector<*ASTBlockExpression>(),
     registered_unsafe_blocks = Set<*ASTBlockExpression>(),
     used_unsafe_blocks = Set<*ASTBlockExpression>(),
+    binding_nodes = Map<*HIRIdentifierPattern, *ASTNode>(),
+    declared_bindings = Vector<(*ASTNode, String)>(),
+    registered_bindings = Set<*ASTNode>(),
+    used_bindings = Set<*ASTNode>(),
     pub current_type: *HIRType = null;
 
     HIRLowerer(&mut this, target_info: TargetInfo) {
@@ -202,6 +210,11 @@ class HIRLowerer {
             if !name.Empty() && !this.pending_types.Has(name) {
                 this.pending_types[name] = declaration;
             }
+
+            if declaration->kind == ASTDeclarationKind::Constant {
+                let constant = declaration as *ASTConstantDeclaration;
+                if !this.pending_constants.Has(constant->name) { this.pending_constants[constant->name] = constant; }
+            }
         }
 
         for declaration in module->declarations {
@@ -210,6 +223,7 @@ class HIRLowerer {
         }
 
         this.pending_types.Clear();
+        this.pending_constants.Clear();
 
         for declaration in module->declarations {
             this.current_pass = HIRLoweringPass::Third;
@@ -233,6 +247,12 @@ class HIRLowerer {
         for block in this.unsafe_blocks {
             if !this.used_unsafe_blocks.Has(block) {
                 Logger::Log("Unnecessary 'unsafe' block, it contains no unsafe operation.", block, LogSeverity::Warning);
+            }
+        }
+
+        for binding in this.declared_bindings {
+            if !this.used_bindings.Has(binding.0) {
+                Logger::Log("Unused variable '" + binding.1 + "', prefix it with '_' if this is intentional.", binding.0, LogSeverity::Warning);
             }
         }
 
@@ -850,20 +870,55 @@ class HIRLowerer {
         }
     }
 
+    fn LowerPendingConstant(&mut this, path: *ASTPath, node: *ASTNode) -> bool {
+        if path->absolute || path->segments.Length() != 1 || this.type_scope == null { return false; }
+        let name = &path->segments[0].name;
+
+        if !this.lowering_constants.Empty() {
+            if this.failed_constants.Has(name) { return true; }
+
+            if this.lowering_constants.Has(name) && !this.pending_constants.Has(name) {
+                Logger::Log("Constant '" + name + "' depends on itself.", node, LogSeverity::Error);
+                return true;
+            }
+        }
+
+        let pending = this.pending_constants.Get(name, null);
+        if pending == null { return false; }
+        let scope = this.scope_manager.current;
+        this.scope_manager.current = this.type_scope;
+        this.LowerConstantDeclaration(pending);
+        this.scope_manager.current = scope;
+        this.failed_constants.Has(name)
+    }
+
     fn LowerConstantDeclaration(&mut this, constant: *ASTConstantDeclaration) {
+        if this.lowered_constants.Has(constant) { return; }
+
+        if this.pending_constants.Get(constant->name, null) == constant {
+            this.pending_constants.Remove(constant->name);
+            this.lowered_constants.Insert(constant);
+        }
+
+        this.lowering_constants.Insert(constant->name);
+        if !this.LowerConstantInitializer(constant) { this.failed_constants.Insert(constant->name); }
+        this.lowering_constants.Remove(constant->name);
+    }
+
+    fn LowerConstantInitializer(&mut this, constant: *ASTConstantDeclaration) -> bool {
         let mut initializer: *HIRExpression = null;
         let _type = this.LowerType(constant->_type);
-        if _type == null { return; }
+        if _type == null { return false; }
 
         if constant->initializer != null {
             let index = this.temporaries.Length();
             initializer = this.Validate(this.LowerExpression(constant->initializer), _type, "Incompatible constant initializer types", constant->initializer);
             this.temporaries.Resize(index);
-            if initializer == null { return; }
+            if initializer == null { return false; }
 
             if !this.IsConstantExpression(initializer) {
                 Logger::Log("Constant initializer must be a constant expression.", constant->initializer, LogSeverity::Error);
-                return;
+                return false;
             }
 
             let shared = unsafe { initializer as *mut HIRExpression };
@@ -872,6 +927,7 @@ class HIRLowerer {
 
         let declaration = this.builder.BuildConstantDeclaration(constant->name, _type, initializer);
         this.scope_manager.current->Set(constant->name, declaration, false, constant);
+        true
     }
 
     fn LowerStaticDeclaration(&mut this, _static: *ASTStaticDeclaration) {
@@ -975,10 +1031,8 @@ class HIRLowerer {
             Logger::Log("Function '" + function->name + "' has no body; external functions must be declared in an extern block.", function, LogSeverity::Error);
         }
 
-        let declaration = this.builder.BuildFunctionDeclaration(function->name, parameters, _return, this.context.FunctionType(parameter_types, _return, var_arg), function->no_mangle, function->public, this.abi);
-        (declaration->_virtual, declaration->_override, declaration->node) = (function->_virtual, function->_override, function);
-        declaration->_unsafe = function->_unsafe;
-        declaration->abstract = function->_virtual && function->body == null;
+        let abstract = function->_virtual && function->body == null;
+        let declaration = this.builder.BuildFunctionDeclaration(function->name, parameters, _return, this.context.FunctionType(parameter_types, _return, var_arg), function->no_mangle, function->public, this.abi, function, function->_virtual, function->_override, function->_unsafe, abstract);
 
         if function->track_caller {
             if this.abi != HIRDeclarationABI::Native {
@@ -1275,7 +1329,7 @@ class HIRLowerer {
             parameter_types.PushBack(other_type);
         }
 
-        let function = this.builder.BuildFunctionDeclaration(name, parameters, _return, this.context.FunctionType(parameter_types, _return, false), false, true, HIRDeclarationABI::Native);
+        let function = this.builder.BuildFunctionDeclaration(name, parameters, _return, this.context.FunctionType(parameter_types, _return, false), false, true, HIRDeclarationABI::Native, null, false, false, false, false);
         this.scope_manager.current->Set(name, function, true, node);
         function
     }
@@ -2323,6 +2377,83 @@ class HIRLowerer {
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
     }
 
+    fn FormatInteger(&this, value: HostUnsigned, _type: *HIRType) -> String {
+        let width = _type->Width();
+        if !_type->IsSigned() || width == 0 { return String::FromInteger(value); }
+        if width >= 64 { return String::FromInteger(value as HostSigned); }
+        let mask = (1 as HostUnsigned << width) - 1;
+        if (value & (1 as HostUnsigned << (width - 1))) == 0 { return String::FromInteger(value & mask); }
+        String::FromInteger((value | !mask) as HostSigned)
+    }
+
+    fn CheckUnusedResult(&this, source: *ASTExpression, expression: *HIRExpression) {
+        if expression->_type->IsUnit() || expression->_type->IsNever() { return; }
+
+        if expression->kind == HIRExpressionKind::Call {
+            let callee = (expression as *HIRCallExpression)->callee;
+            if callee->kind != HIRExpressionKind::DeclarationReference { return; }
+            let declaration = (callee as *HIRDeclarationReference)->declaration;
+            if declaration->kind != HIRDeclarationKind::Function { return; }
+            let function = declaration as *HIRFunctionDeclaration;
+
+            if function->node != null && function->node->must_use {
+                Logger::Log("Unused return value of '" + function->name + "', which is marked 'must_use'.", source, LogSeverity::Warning);
+            }
+
+            return;
+        }
+
+        if this.HasNoEffect(source) {
+            Logger::Log("Unused value, this expression has no effect.", source, LogSeverity::Warning);
+        }
+    }
+
+    fn HasNoEffect(&this, expression: *ASTExpression) -> bool {
+        match expression->kind {
+            ASTExpressionKind::Literal => {
+                let kind = (expression as *ASTLiteral)->kind;
+                kind != ASTLiteralKind::Array && kind != ASTLiteralKind::Tuple && kind != ASTLiteralKind::Structure
+            },
+            ASTExpressionKind::Path => true,
+            ASTExpressionKind::Binary => {
+                let binary = expression as *ASTBinaryExpression;
+                this.HasNoEffect(binary->left) && this.HasNoEffect(binary->right)
+            },
+            ASTExpressionKind::Unary => {
+                let unary = expression as *ASTUnaryExpression;
+                unary->kind != ASTUnaryKind::Dereference && this.HasNoEffect(unary->operand)
+            },
+            ASTExpressionKind::Cast => this.HasNoEffect((expression as *ASTCastExpression)->expression),
+            ASTExpressionKind::MemberAccess => this.HasNoEffect((expression as *ASTMemberAccessExpression)->expression),
+            ASTExpressionKind::TupleAccess => this.HasNoEffect((expression as *ASTTupleAccessExpression)->expression),
+            _ => false
+        }
+    }
+
+    fn RegisterBinding(&mut this, binding: *HIRIdentifierPattern, node: *ASTNode) {
+        if binding->name.StartsWith('_') || binding->name.StartsWith('<') { return; }
+        this.binding_nodes[binding] = node;
+        if this.registered_bindings.Insert(node) { this.declared_bindings.PushBack((node, binding->name)); }
+    }
+
+    fn ReferencesName(&this, expression: *ASTExpression) -> bool {
+        match expression->kind {
+            ASTExpressionKind::Path => true,
+            ASTExpressionKind::Binary => this.ReferencesName((expression as *ASTBinaryExpression)->left) || this.ReferencesName((expression as *ASTBinaryExpression)->right),
+            ASTExpressionKind::Unary => this.ReferencesName((expression as *ASTUnaryExpression)->operand),
+            ASTExpressionKind::Cast => this.ReferencesName((expression as *ASTCastExpression)->expression),
+            _ => false
+        }
+    }
+
+    fn EnumerationConstant(&this, value: *HIRExpression) -> *HIRIntegerLiteral {
+        if value->kind == HIRExpressionKind::Literal && (value as *HIRLiteral)->kind == HIRLiteralKind::Integer {
+            return value as *HIRIntegerLiteral;
+        }
+
+        null
+    }
+
     fn LowerEnumerationDeclaration(&mut this, enumeration: *ASTEnumerationDeclaration) {
         if !this.TakePendingType(enumeration, enumeration->name) { return; }
         let underlying_type = this.LowerType(enumeration->underlying_type);
@@ -2338,6 +2469,7 @@ class HIRLowerer {
         _type->declaration = declaration;
 
         let mut value: *HIRExpression = this.builder.IntegerLiteral(0, _type);
+        let mut values = Map<HostUnsigned, String>();
         this.scope_manager.current->Set(enumeration->name, _type, enumeration);
         this.scope_manager.PushScope(enumeration->name, true);
 
@@ -2353,6 +2485,19 @@ class HIRLowerer {
                 if !_type->IsCompatible(value->_type) {
                     Logger::Log("Expected an expression of type '" + underlying_type->Name() + "'.", member->value, LogSeverity::Error);
                     continue;
+                }
+            }
+
+            let constant = this.EnumerationConstant(value);
+            let alias = member->value != null && this.ReferencesName(member->value);
+
+            if constant != null && !alias {
+                let integer = constant->value;
+
+                if values.Has(integer) {
+                    Logger::Log("Enumeration member '" + member->name + "' has the same value as '" + values.Get(integer, String()) + "'.", member, LogSeverity::Error);
+                } else {
+                    values[integer] = member->name;
                 }
             }
 
@@ -2672,9 +2817,11 @@ class HIRLowerer {
                 this.LowerLetStatement(statement as *ASTLetStatement);
             },
             ASTStatementKind::Expression => {
-                let expression = this.LowerExpression((statement as *ASTExpressionStatement)->expression);
+                let source = (statement as *ASTExpressionStatement)->expression;
+                let expression = this.LowerExpression(source);
 
                 if expression != null {
+                    this.CheckUnusedResult(source, expression);
                     this.builder.BuildExpressionStatement(expression);
                 } else {
                     this.MarkErroneous();
@@ -3233,12 +3380,15 @@ class HIRLowerer {
             ASTExpressionKind::Path => {
                 let path = (expression as *ASTPathExpression)->path;
                 let hidden = !path->absolute && path->segments.Length() == 1 && path->segments[0].name.StartsWith('<');
+                if this.LowerPendingConstant(path, expression) { return null; }
                 let symbols = this.scope_manager.Resolve(path, hidden);
                 if symbols.Empty() { return null; }
 
                 for symbol in symbols {
                     match symbol->kind {
                         SymbolKind::Pattern => {
+                            let node = this.binding_nodes.Get(symbol->pattern as *HIRIdentifierPattern, null as *ASTNode);
+                            if node != null { this.used_bindings.Insert(node); }
                             let reference = this.builder.ReferenceBinding(symbol->pattern as *HIRIdentifierPattern);
                             reference->node = expression;
                             return reference;
@@ -3516,13 +3666,27 @@ class HIRLowerer {
             ASTLiteralKind::Array => {
                 let mut elements = Vector<*HIRExpression>();
                 let mut _type: *HIRType = null;
+                let mut concrete: *HIRType = null;
+                let nodes = &(literal as *ASTArrayLiteral)->elements;
 
-                for element in (literal as *ASTArrayLiteral)->elements {
+                for element in nodes {
                     let mut value = this.LowerExpression(element);
                     if value == null { return null; }
                     value = this.LowerCopyOrMoveValue(value);
                     if value == null { return null; }
                     elements.PushBack(value);
+                    if concrete == null && !value->_type->IsLiteral() && !value->_type->IsNullPointer() { concrete = value->_type; }
+                }
+
+                for i in 0..elements.Length() {
+                    let element = nodes[i];
+                    let mut value = elements[i];
+
+                    if concrete != null && value->_type->IsLiteral() {
+                        value = this.Coerce(value, concrete);
+                        if value == null { return null; }
+                        elements[i] = value;
+                    }
 
                     if _type == null || (_type->IsNullPointer() && !value->_type->IsNullPointer() && (value->_type->IsPointer() || value->_type->IsFunction())) {
                         _type = value->_type;
@@ -3857,14 +4021,10 @@ class HIRLowerer {
             }
 
             if literal->kind == ASTLiteralKind::Tuple {
-                let tuple = this.context.arena.New<ASTTuplePattern>(assignee->span);
-                tuple->patterns = patterns;
-                return tuple;
+                return this.context.arena.New<ASTTuplePattern>(patterns, assignee->span);
             }
 
-            let array = this.context.arena.New<ASTArrayPattern>(assignee->span);
-            array->patterns = patterns;
-            return array;
+            return this.context.arena.New<ASTArrayPattern>(patterns, assignee->span);
         }
 
         let structure = literal as *ASTStructureLiteral;
@@ -4132,7 +4292,7 @@ class HIRLowerer {
             for pair in pairs {
                 if pair.0 == null || this.SimpleName(pair.0) == "_" { continue; }
                 let direct = this.context.arena.New<ASTAssignmentExpression>(ASTAssignmentKind::Assign, pair.0, pair.1, pair.0->span);
-                block->statements.PushBack(this.context.arena.New<ASTExpressionStatement>(direct, pair.0->span));
+                block->statements.PushBack(this.context.arena.New<ASTExpressionStatement>(direct, true, pair.0->span));
             }
         } else {
             if !valid { return null; }
@@ -4152,7 +4312,7 @@ class HIRLowerer {
                 path->segments.PushBack(ASTPathSegment(place.1));
                 let value = this.context.arena.New<ASTPathExpression>(path, place.0->span);
                 let direct = this.context.arena.New<ASTAssignmentExpression>(ASTAssignmentKind::Assign, place.0, value, place.0->span);
-                block->statements.PushBack(this.context.arena.New<ASTExpressionStatement>(direct, place.0->span));
+                block->statements.PushBack(this.context.arena.New<ASTExpressionStatement>(direct, true, place.0->span));
             }
         }
 
@@ -5352,10 +5512,28 @@ class HIRLowerer {
             let access = this.builder.FieldAccess(instance, field);
             access->node = member_access;
             access
+        } else if this.HasPrivateMethod(instance->_type, member_access->member) {
+            Logger::Log("Method '" + member_access->member + "' of type '" + instance->_type->Name() + "' is private.", member_access->member_span, LogSeverity::Error);
+            null
         } else {
-            Logger::Log("Field '" + member_access->member + "' not found in type '" + instance->_type->Name() + "'.", member_access->member_span, LogSeverity::Error);
+            Logger::Log("Type '" + instance->_type->Name() + "' has no field or method named '" + member_access->member + "'.", member_access->member_span, LogSeverity::Error);
             null
         }
+    }
+
+    fn HasPrivateMethod(&this, _type: *HIRType, name: &String) -> bool {
+        let mut current = _type;
+
+        while current != null && current->HasMethods() {
+            for method in current->Methods() {
+                if method->name == name { return !method->public; }
+            }
+
+            if !current->IsClass() { break; }
+            current = (current as *HIRClassType)->declaration->parent;
+        }
+
+        false
     }
 
     fn LowerUnaryExpression(&mut this, unary: *ASTUnaryExpression, target: *HIRType) -> *HIRExpression {
@@ -5604,7 +5782,7 @@ class HIRLowerer {
             }
 
             if (kind == ASTBinaryKind::LeftShift || kind == ASTBinaryKind::RightShift) && this.IntegerLiteralValue(right, &mut constant) && constant >= left->_type->Width() as HostUnsigned {
-                Logger::Log("Shift amount " + String::FromInteger(constant) + " is out of range for type '" + left->_type->Name() + "'.", node, LogSeverity::Error);
+                Logger::Log("Shift amount " + this.FormatInteger(constant, right->_type) + " is out of range for type '" + left->_type->Name() + "'.", node, LogSeverity::Error);
                 return null;
             }
 
@@ -5706,6 +5884,18 @@ class HIRLowerer {
         }
     }
 
+    fn Diverges(&this, block: *HIRBlockExpression, start: usize) -> bool {
+        for i in start..block->statements.Length() {
+            let statement = block->statements[i];
+
+            if statement->kind == HIRStatementKind::Expression && (statement as *HIRExpressionStatement)->expression->_type->IsNever() {
+                return true;
+            }
+        }
+
+        false
+    }
+
     fn LowerBlockExpression(&mut this, block: *ASTBlockExpression, destruct: bool, tail: HIRBlockTail, expected: *HIRType) -> *mut HIRBlockExpression {
         let previous_block = this.builder.GetCurrentBlock();
         let result = this.builder.Block();
@@ -5719,11 +5909,24 @@ class HIRLowerer {
         this.temporary_stack.PushBack(this.temporaries);
         this.temporaries.Clear();
 
+        let (mut diverged, mut warned) = (false, false);
+
         for statement in block->statements {
+            if diverged && !warned {
+                Logger::Log("Unreachable code.", statement, LogSeverity::Warning);
+                warned = true;
+            }
+
+            let start = result->statements.Length();
             this.LowerStatement(statement);
+            if !diverged && this.Diverges(result, start) { diverged = true; }
         }
 
         if block->tail != null {
+            if diverged && !warned {
+                Logger::Log("Unreachable code.", block->tail, LogSeverity::Warning);
+            }
+
             this.LowerBlockTail(block->tail, tail, result, expected);
         }
 
@@ -6228,6 +6431,42 @@ class HIRLowerer {
         this.LowerReturn(value, _return, _return->value)
     }
 
+    fn ReferencedLocal(&this, expression: *HIRExpression) -> String {
+        match expression->kind {
+            HIRExpressionKind::Unary => {
+                let unary = expression as *HIRUnaryExpression;
+                if unary->kind == HIRUnaryKind::AddressOf { this.LocalStorage(unary->operand) } else { String() }
+            },
+            HIRExpressionKind::Cast => this.ReferencedLocal((expression as *HIRCastExpression)->value),
+            HIRExpressionKind::Slice => this.ReferencedLocal((expression as *HIRSliceExpression)->data),
+            HIRExpressionKind::Subslice => {
+                let instance = (expression as *HIRSubsliceExpression)->instance;
+                if instance->_type->IsArray() { this.LocalStorage(instance) } else { this.ReferencedLocal(instance) }
+            },
+            _ => String()
+        }
+    }
+
+    fn LocalStorage(&this, place: *HIRExpression) -> String {
+        match place->kind {
+            HIRExpressionKind::BindingReference => {
+                let binding = (place as *HIRBindingReference)->binding;
+                if binding->_type->IsReference() { String() } else { binding->name }
+            },
+            HIRExpressionKind::DeclarationReference => {
+                let declaration = (place as *HIRDeclarationReference)->declaration;
+                if declaration->kind == HIRDeclarationKind::Parameter && !declaration->_type->IsReference() { declaration->name } else { String() }
+            },
+            HIRExpressionKind::FieldAccess => this.LocalStorage((place as *HIRFieldAccessExpression)->instance),
+            HIRExpressionKind::TupleAccess => this.LocalStorage((place as *HIRTupleAccessExpression)->instance),
+            HIRExpressionKind::IndexAccess => {
+                let access = place as *HIRIndexAccessExpression;
+                if access->value->_type->IsArray() { this.LocalStorage(access->value) } else { String() }
+            },
+            _ => String()
+        }
+    }
+
     fn LowerReturn(&mut this, mut value: *HIRExpression, node: *ASTNode, value_node: *ASTNode) -> *HIRExpression {
         let return_type = this.builder.GetCurrentFunction()->_return;
 
@@ -6244,6 +6483,16 @@ class HIRLowerer {
         if value != null {
             value = this.Validate(value, return_type, "Incompatible return types", value_node);
             if value == null { return null; }
+
+            if return_type->IsReference() || return_type->IsSlice() {
+                let local = this.ReferencedLocal(value);
+
+                if !local.Empty() {
+                    Logger::Log("Cannot return a reference to local variable '" + local + "', it is destroyed when the function returns.", value_node, LogSeverity::Error);
+                    return null;
+                }
+            }
+
             value = this.LowerCopyOrMoveValue(value);
             if value == null { return null; }
         }
@@ -6275,8 +6524,7 @@ class HIRLowerer {
         let mut destructors = this.GetTemporaryDestructors(value);
         destructors += this.GetPendingTemporaryDestructors(target.temporaries + 1);
         destructors += this.GetDestructors(target.scope, null);
-        let result = this.builder.Break(value, destructors);
-        (result->label, result->depth) = (_break->label, this.break_targets.Length() - 1 - index as usize);
+        let result = this.builder.Break(_break->label, this.break_targets.Length() - 1 - index as usize, value, destructors);
 
         if target._loop != null {
             target._loop->breaks.PushBack(result);
@@ -6300,9 +6548,7 @@ class HIRLowerer {
         let mut destructors = this.GetTemporaryDestructors(null);
         destructors += this.GetPendingTemporaryDestructors(target.temporaries + 1);
         destructors += this.GetDestructors(target.scope, null);
-        let result = this.builder.Continue(destructors);
-        (result->label, result->depth) = (_continue->label, this.break_targets.Length() - 1 - index as usize);
-        result
+        this.builder.Continue(_continue->label, this.break_targets.Length() - 1 - index as usize, destructors)
     }
 
     fn LowerTryExpression(&mut this, _try: *ASTTryExpression) -> *HIRExpression {
@@ -6378,7 +6624,7 @@ class HIRLowerer {
 
         for i in 0..patterns.Length() {
             if i as isize == rest {
-                for j in 0..count - explicit {
+                for _ in 0..count - explicit {
                     expanded.PushBack(null);
                 }
             } else {
@@ -6538,6 +6784,7 @@ class HIRLowerer {
 
                     let reference_type = this.context.ReferenceType(value->_type, identifier->mutable);
                     let lowered = this.builder.IdentifierPattern(identifier->name, reference_type, this.builder.AddressOf(value, identifier->mutable), false);
+                    this.RegisterBinding(lowered, pattern);
                     this.scope_manager.current->Set(identifier->name, lowered, pattern);
                     return lowered;
                 }
@@ -6550,6 +6797,7 @@ class HIRLowerer {
 
                     let reference_type = this.context.ReferenceType(value->_type, value->mutable);
                     let lowered = this.builder.IdentifierPattern(identifier->name, reference_type, this.builder.AddressOf(value), false);
+                    this.RegisterBinding(lowered, pattern);
                     this.scope_manager.current->Set(identifier->name, lowered, pattern);
                     return lowered;
                 }
@@ -6587,6 +6835,7 @@ class HIRLowerer {
                 }
 
                 let lowered = this.builder.IdentifierPattern(identifier->name, target_type, value, identifier->mutable);
+                this.RegisterBinding(lowered, pattern);
                 this.scope_manager.current->Set(identifier->name, lowered, pattern);
 
                 if target_type->HasSpecialMembers() {

@@ -2556,7 +2556,7 @@ class HIRPatternChecker {
         } else if _type->IsArray() {
             let element: *HIRType = _type->Element();
 
-            for i in 0.._type->Length() {
+            for _ in 0.._type->Length() {
                 types.PushBack(element);
             }
         }
@@ -2990,13 +2990,13 @@ class HIRReturnExpression : HIRExpression {
 }
 
 class HIRBreakExpression : HIRExpression {
-    pub label = String(),
+    pub label: String,
     pub value: *HIRExpression,
     pub destructors: Vector<*HIRExpression>,
-    pub depth: usize = 0;
+    pub depth: usize;
 
-    HIRBreakExpression(&mut this, value: *HIRExpression, destructors: Vector<*HIRExpression>, _type: *HIRType) : HIRExpression(HIRExpressionKind::Break, _type) {
-        (this.value, this.destructors) = (value, destructors);
+    HIRBreakExpression(&mut this, label: String, depth: usize, value: *HIRExpression, destructors: Vector<*HIRExpression>, _type: *HIRType) : HIRExpression(HIRExpressionKind::Break, _type) {
+        (this.label, this.depth, this.value, this.destructors) = (label, depth, value, destructors);
     }
 
     pub override fn ToString(&this, indent: usize) -> String {
@@ -3015,12 +3015,12 @@ class HIRBreakExpression : HIRExpression {
 }
 
 class HIRContinueExpression : HIRExpression {
-    pub label = String(),
+    pub label: String,
     pub destructors: Vector<*HIRExpression>,
-    pub depth: usize = 0;
+    pub depth: usize;
 
-    HIRContinueExpression(&mut this, destructors: Vector<*HIRExpression>, _type: *HIRType) : HIRExpression(HIRExpressionKind::Continue, _type) {
-        this.destructors = destructors;
+    HIRContinueExpression(&mut this, label: String, depth: usize, destructors: Vector<*HIRExpression>, _type: *HIRType) : HIRExpression(HIRExpressionKind::Continue, _type) {
+        (this.label, this.depth, this.destructors) = (label, depth, destructors);
     }
 
     pub override fn ToString(&this, indent: usize) -> String {
@@ -3228,20 +3228,21 @@ class HIRFunctionDeclaration : HIRLinkableDeclaration {
     pub _return: *HIRType,
     pub body: *HIRBlockExpression = null,
     pub instance: *GenericInstance = null,
-    pub node: *ASTFunctionDeclaration = null,
+    pub node: *ASTFunctionDeclaration,
     pub uninitialized_fields = Set<*HIRFieldDeclaration>(),
     pub default_fields = Set<*HIRFieldDeclaration>(),
     pub caller_location: *HIRParameterDeclaration = null,
     pub referenced = false,
     pub deferred = false,
-    pub _virtual = false,
-    pub _override = false,
-    pub _unsafe = false,
-    pub abstract = false,
+    pub _virtual: bool,
+    pub _override: bool,
+    pub _unsafe: bool,
+    pub abstract: bool,
     pub virtual_index: isize = -1;
 
-    HIRFunctionDeclaration(&mut this, name: String, parameters: Vector<*HIRParameterDeclaration>, _return: *HIRType, _type: *HIRType, no_mangle: bool, public: bool, abi: HIRDeclarationABI) : HIRLinkableDeclaration(HIRDeclarationKind::Function, name, _type, abi, HIRDeclarationLinkage::External) {
-        (this.parameters, this._return, this.no_mangle, this.public) = (parameters, _return, no_mangle, public);
+    HIRFunctionDeclaration(&mut this, name: String, parameters: Vector<*HIRParameterDeclaration>, _return: *HIRType, _type: *HIRType, no_mangle: bool, public: bool, abi: HIRDeclarationABI, node: *ASTFunctionDeclaration, _virtual: bool, _override: bool, _unsafe: bool, abstract: bool) : HIRLinkableDeclaration(HIRDeclarationKind::Function, name, _type, abi, HIRDeclarationLinkage::External) {
+        (this.parameters, this._return, this.no_mangle, this.public, this.node) = (parameters, _return, no_mangle, public, node);
+        (this._virtual, this._override, this._unsafe, this.abstract) = (_virtual, _override, _unsafe, abstract);
     }
 
     pub override fn ToString(&this) -> String {
@@ -3963,8 +3964,6 @@ class HIRBuilder {
                 }
             }
         }
-
-        false
     }
 
     pub fn AddressOf(&mut this, operand: *HIRExpression) -> *HIRExpression {
@@ -4345,12 +4344,12 @@ class HIRBuilder {
         this.context->arena.New<HIRReturnExpression>(value, destructors, this.context->NeverType())
     }
 
-    pub fn Break(&mut this, value: *HIRExpression, destructors: Vector<*HIRExpression>) -> *mut HIRBreakExpression {
-        this.context->arena.New<HIRBreakExpression>(value, destructors, this.context->NeverType())
+    pub fn Break(&mut this, label: String, depth: usize, value: *HIRExpression, destructors: Vector<*HIRExpression>) -> *mut HIRBreakExpression {
+        this.context->arena.New<HIRBreakExpression>(label, depth, value, destructors, this.context->NeverType())
     }
 
-    pub fn Continue(&mut this, destructors: Vector<*HIRExpression>) -> *mut HIRContinueExpression {
-        this.context->arena.New<HIRContinueExpression>(destructors, this.context->NeverType())
+    pub fn Continue(&mut this, label: String, depth: usize, destructors: Vector<*HIRExpression>) -> *mut HIRContinueExpression {
+        this.context->arena.New<HIRContinueExpression>(label, depth, destructors, this.context->NeverType())
     }
 
     pub fn BuildLetStatement(&mut this, pattern: *HIRPattern, _type: *HIRType, initializer: *HIRExpression) -> *mut HIRLetStatement {
@@ -4381,8 +4380,8 @@ class HIRBuilder {
         this.context->arena.New<HIRParameterDeclaration>(name, _type, mutable)
     }
 
-    pub fn BuildFunctionDeclaration(&mut this, name: String, parameters: Vector<*HIRParameterDeclaration>, _return: *HIRType, _type: *HIRType, no_mangle: bool, public: bool, abi: HIRDeclarationABI) -> *mut HIRFunctionDeclaration {
-        this.context->arena.New<HIRFunctionDeclaration>(name, parameters, _return, _type, no_mangle, public, abi)
+    pub fn BuildFunctionDeclaration(&mut this, name: String, parameters: Vector<*HIRParameterDeclaration>, _return: *HIRType, _type: *HIRType, no_mangle: bool, public: bool, abi: HIRDeclarationABI, node: *ASTFunctionDeclaration, _virtual: bool, _override: bool, _unsafe: bool, abstract: bool) -> *mut HIRFunctionDeclaration {
+        this.context->arena.New<HIRFunctionDeclaration>(name, parameters, _return, _type, no_mangle, public, abi, node, _virtual, _override, _unsafe, abstract)
     }
 
     pub fn SetCurrentFunction(&mut this, function: *mut HIRFunctionDeclaration) {
