@@ -1,0 +1,251 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#[include "std/vec", "std/map", "src/MIR.zir", "src/MIRAnalysis.zir", "src/Logger.zir" : *]
+
+const MIR_NO_PLACE: usize = 0xFFFFFFFF;
+
+class MIRInitializationPlace {
+    pub name: String,
+    pub field: bool,
+    pub flag: *MIRValue,
+    pub probe = false;
+
+    MIRInitializationPlace(&mut this, name: String, field: bool, flag: *MIRValue) {
+        (this.name, this.field, this.flag) = (name, field, flag);
+    }
+}
+
+enum MIRInitializationEvent: u8 {
+    Uninitialize, Initialize, Use
+}
+
+class MIRInitializationMarker {
+    pub block: *MIRBlock,
+    pub event: MIRInitializationEvent,
+    pub place: usize,
+    pub node: *ASTNode;
+
+    MIRInitializationMarker(&mut this, block: *MIRBlock, event: MIRInitializationEvent, place: usize, node: *ASTNode) {
+        (this.block, this.event, this.place, this.node) = (block, event, place, node);
+    }
+}
+
+class MIRInitializationAnalysis {
+    pub redundant = Vector<bool>(),
+    count: usize = 0,
+    blocks: usize = 0,
+    reachable = Vector<bool>(),
+    predecessors = Vector<Vector<usize>>(),
+    events = Vector<Vector<*MIRInitializationMarker>>(),
+    maybe_in = Vector<bool>(),
+    maybe_out = Vector<bool>(),
+    definite_in = Vector<bool>(),
+    definite_out = Vector<bool>();
+
+    pub fn Run(&mut this, function: *MIRFunctionDeclaration, places: &Vector<*MIRInitializationPlace>, markers: &Vector<*MIRInitializationMarker>, constructor: bool, type_name: &String, node: *ASTNode) {
+        (this.count, this.blocks) = (places.Length(), function->blocks.Length());
+        if this.count == 0 || this.blocks == 0 { return; }
+
+        let mut indices = Map<*MIRBlock, usize>();
+
+        for i in 0..this.blocks {
+            indices[function->blocks[i] as *MIRBlock] = i;
+        }
+
+        this.events.Resize(this.blocks);
+        this.predecessors.Resize(this.blocks);
+        this.reachable.Resize(this.blocks);
+
+        for marker in markers {
+            let index = indices.Get(marker->block, MIR_NO_BLOCK);
+            if index != MIR_NO_BLOCK { this.events[index].PushBack(marker); }
+        }
+
+        let mut stack = Vector<usize>();
+        stack.PushBack(0);
+        this.reachable[0] = true;
+
+        while !stack.Empty() {
+            let block = stack.PopBack().Unwrap();
+
+            for successor in MIRSuccessors(function->blocks[block]) {
+                let target = indices.Get(successor, MIR_NO_BLOCK);
+                if target == MIR_NO_BLOCK { continue; }
+                this.predecessors[target].PushBack(block);
+
+                if !this.reachable[target] {
+                    this.reachable[target] = true;
+                    stack.PushBack(target);
+                }
+            }
+        }
+
+        let size = this.blocks * this.count;
+        this.maybe_in.Resize(size);
+        this.maybe_out.Resize(size);
+        this.definite_in.Resize(size);
+        this.definite_out.Resize(size);
+
+        for i in 0..size {
+            (this.maybe_in[i], this.maybe_out[i], this.definite_in[i], this.definite_out[i]) = (false, false, true, true);
+        }
+
+        let mut changed = true;
+
+        while changed {
+            changed = false;
+
+            for block in 0..this.blocks {
+                if !this.reachable[block] { continue; }
+                this.Merge(block);
+
+                if this.Transfer(block) {
+                    changed = true;
+                }
+            }
+        }
+
+        this.Report(function, places, constructor, type_name, node);
+    }
+
+    fn Merge(&mut this, block: usize) {
+        let base = block * this.count;
+
+        for place in 0..this.count {
+            let (mut maybe, mut definite) = (false, true);
+
+            if block == 0 {
+                (maybe, definite) = (true, true);
+            }
+
+            for predecessor in this.predecessors[block] {
+                if !this.reachable[predecessor] { continue; }
+                let other = predecessor * this.count + place;
+                maybe = maybe || this.maybe_out[other];
+                definite = definite && this.definite_out[other];
+            }
+
+            (this.maybe_in[base + place], this.definite_in[base + place]) = (maybe, definite);
+        }
+    }
+
+    fn Apply(&this, event: MIRInitializationEvent, maybe: &mut bool, definite: &mut bool) {
+        match event {
+            MIRInitializationEvent::Uninitialize => {
+                (maybe, definite) = (true, true);
+            },
+            MIRInitializationEvent::Initialize => {
+                (maybe, definite) = (false, false);
+            },
+            MIRInitializationEvent::Use => {}
+        }
+    }
+
+    fn Transfer(&mut this, block: usize) -> bool {
+        let base = block * this.count;
+        let mut maybe = Vector<bool>();
+        let mut definite = Vector<bool>();
+
+        for place in 0..this.count {
+            maybe.PushBack(this.maybe_in[base + place]);
+            definite.PushBack(this.definite_in[base + place]);
+        }
+
+        for marker in this.events[block] {
+            this.Apply(marker->event, &mut maybe[marker->place], &mut definite[marker->place]);
+        }
+
+        let mut changed = false;
+
+        for place in 0..this.count {
+            if this.maybe_out[base + place] != maybe[place] || this.definite_out[base + place] != definite[place] {
+                (this.maybe_out[base + place], this.definite_out[base + place]) = (maybe[place], definite[place]);
+                changed = true;
+            }
+        }
+
+        changed
+    }
+
+    fn Report(&mut this, function: *MIRFunctionDeclaration, places: &Vector<*MIRInitializationPlace>, constructor: bool, type_name: &String, node: *ASTNode) {
+        let (mut some_missing, mut all_missing, mut reported) = (Vector<bool>(), Vector<bool>(), Vector<bool>());
+        let mut returned = false;
+
+        for _ in 0..this.count {
+            some_missing.PushBack(false);
+            all_missing.PushBack(true);
+            reported.PushBack(false);
+        }
+
+        for block in 0..this.blocks {
+            if !this.reachable[block] { continue; }
+            let base = block * this.count;
+            let mut maybe = Vector<bool>();
+            let mut definite = Vector<bool>();
+
+            for place in 0..this.count {
+                maybe.PushBack(this.maybe_in[base + place]);
+                definite.PushBack(this.definite_in[base + place]);
+            }
+
+            for marker in this.events[block] {
+                if marker->event == MIRInitializationEvent::Use && maybe[marker->place] && !reported[marker->place] {
+                    if places[marker->place]->probe {
+                        reported[marker->place] = true;
+                        this.Apply(marker->event, &mut maybe[marker->place], &mut definite[marker->place]);
+                        continue;
+                    }
+
+                    let place = places[marker->place];
+                    let subject = (if place->field { "Field '" } else { "Variable '" }) + place->name + "'";
+                    let usage = if definite[marker->place] { " is used before being initialized." } else { " may be used before being initialized." };
+                    Logger::Log(subject + usage, if marker->node != null { marker->node } else { node }, LogSeverity::Error);
+                    reported[marker->place] = true;
+                }
+
+                this.Apply(marker->event, &mut maybe[marker->place], &mut definite[marker->place]);
+            }
+
+            let terminator = function->blocks[block]->terminator;
+
+            if constructor && terminator != null && terminator->kind == MIRTerminatorKind::Return {
+                returned = true;
+
+                for place in 0..this.count {
+                    some_missing[place] = some_missing[place] || maybe[place];
+                    all_missing[place] = all_missing[place] && definite[place];
+                }
+            }
+        }
+
+        for place in 0..this.count {
+            this.redundant.PushBack(places[place]->probe && constructor && returned && !reported[place] && !some_missing[place]);
+        }
+
+        if !constructor || !returned { return; }
+
+        for place in 0..this.count {
+            if !places[place]->field || places[place]->probe || !some_missing[place] || reported[place] { continue; }
+
+            if all_missing[place] {
+                Logger::Log("Field '" + places[place]->name + "' is not initialized in the constructor of '" + type_name + "'.", node, LogSeverity::Error);
+            } else {
+                Logger::Log("Field '" + places[place]->name + "' is not initialized on every path of the constructor of '" + type_name + "'.", node, LogSeverity::Error);
+            }
+        }
+    }
+}

@@ -18,10 +18,10 @@
     "src/Logger.zir", "src/Lexer.zir", "src/Preprocessor.zir", "src/AST.zir" : *]
 
 class Parser {
-    pub arena: Arena,
-    tokens: Vector<Token>,
-    previous: SourceSpan,
-    index: usize,
+    pub arena = Arena(),
+    tokens = Vector<Token>(),
+    previous = SourceSpan { file: 0, start: 0, end: 0 },
+    index: usize = 0,
     type_arguments: usize = 0;
 
     fn New<T>(&mut this, args...) -> *mut T {
@@ -110,7 +110,7 @@ class Parser {
         if token._type == _type { return this.Advance(); }
         this.ReportExpected(_type, token);
 
-        let mut error: Token;
+        let mut error: Token = undefined;
         (error._type, error.span) = (TokenType::Unknown, token.span);
         error
     }
@@ -323,6 +323,10 @@ class Parser {
             TokenType::Null => {
                 this.Advance();
                 this.New<ASTNullLiteral>(token.span)
+            },
+            TokenType::Undef => {
+                this.Advance();
+                this.New<ASTUndefLiteral>(token.span)
             },
             TokenType::Identifier | TokenType::This | TokenType::Operator | TokenType::DoubleColon => this.New<ASTPathExpression>(this.ParsePath(), token.span),
             TokenType::LeftBracket => {
@@ -1720,11 +1724,11 @@ class Parser {
 
         let mut state = false;
 
-        if this.Current()._type == TokenType::Public && this.Peek(1)._type == TokenType::Identifier && (this.Peek(2)._type == TokenType::Colon || this.Peek(2)._type == TokenType::LeftBracket) {
+        if this.Current()._type == TokenType::Public && this.Peek(1)._type == TokenType::Identifier && (this.Peek(2)._type == TokenType::Colon || this.Peek(2)._type == TokenType::Assign || this.Peek(2)._type == TokenType::LeftBracket) {
             state = true;
         }
 
-        if this.Current()._type == TokenType::Identifier && (this.Peek(1)._type == TokenType::Colon || this.Peek(1)._type == TokenType::LeftBracket) {
+        if this.Current()._type == TokenType::Identifier && (this.Peek(1)._type == TokenType::Colon || this.Peek(1)._type == TokenType::Assign || this.Peek(1)._type == TokenType::LeftBracket) {
             state = true;
         }
 
@@ -1740,7 +1744,13 @@ class Parser {
             }
         }
 
+        let separator = this.Current();
+
         if !state || this.Match(TokenType::Semicolon) {
+            if state && this.Current()._type == TokenType::RightBrace {
+                Logger::Log("A ';' after the fields is only allowed when methods follow, remove it.", separator, LogSeverity::Error);
+            }
+
             while this.Current()._type != TokenType::RightBrace && this.Current()._type != TokenType::EndOfFile {
                 let attributes = this.ParseAttributes();
                 let token = this.Current();
@@ -1815,11 +1825,11 @@ class Parser {
 
         let mut state = false;
 
-        if this.Current()._type == TokenType::Public && this.Peek(1)._type == TokenType::Identifier && (this.Peek(2)._type == TokenType::Colon || this.Peek(2)._type == TokenType::LeftBracket) {
+        if this.Current()._type == TokenType::Public && this.Peek(1)._type == TokenType::Identifier && (this.Peek(2)._type == TokenType::Colon || this.Peek(2)._type == TokenType::Assign || this.Peek(2)._type == TokenType::LeftBracket) {
             state = true;
         }
 
-        if this.Current()._type == TokenType::Identifier && (this.Peek(1)._type == TokenType::Colon || this.Peek(1)._type == TokenType::LeftBracket) {
+        if this.Current()._type == TokenType::Identifier && (this.Peek(1)._type == TokenType::Colon || this.Peek(1)._type == TokenType::Assign || this.Peek(1)._type == TokenType::LeftBracket) {
             state = true;
         }
 
@@ -1835,7 +1845,13 @@ class Parser {
             }
         }
 
+        let separator = this.Current();
+
         if !state || this.Match(TokenType::Semicolon) {
+            if state && this.Current()._type == TokenType::RightBrace {
+                Logger::Log("A ';' after the fields is only allowed when methods follow, remove it.", separator, LogSeverity::Error);
+            }
+
             while this.Current()._type != TokenType::RightBrace && this.Current()._type != TokenType::EndOfFile {
                 let attributes = this.ParseAttributes();
                 let function = this.ParseFunctionDeclaration(attributes, false);
@@ -1852,9 +1868,16 @@ class Parser {
         let public = this.Match(TokenType::Public);
         let token = this.Expect(TokenType::Identifier);
         if token._type == TokenType::Unknown { return null; }
-        if !this.ExpectSuccess(TokenType::Colon) { return null; }
-        let _type = this.ParseType();
-        if _type == null { return null; }
+        let mut _type: *ASTType = null;
+
+        if this.Match(TokenType::Colon) {
+            _type = this.ParseType();
+            if _type == null { return null; }
+        } else if this.Current()._type != TokenType::Assign {
+            this.ExpectSuccess(TokenType::Colon);
+            return null;
+        }
+
         let mut initializer = null;
 
         if this.Match(TokenType::Assign) {
@@ -1972,7 +1995,13 @@ class Parser {
             }
         }
 
+        let separator = this.Current();
+
         if this.Match(TokenType::Semicolon) {
+            if this.Current()._type == TokenType::RightBrace {
+                Logger::Log("A ';' after the members is only allowed when methods follow, remove it.", separator, LogSeverity::Error);
+            }
+
             while this.Current()._type != TokenType::RightBrace && this.Current()._type != TokenType::EndOfFile {
                 let attributes = this.ParseAttributes();
                 let function = this.ParseFunctionDeclaration(attributes, false);

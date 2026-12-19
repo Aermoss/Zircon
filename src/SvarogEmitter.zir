@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/map", "std/file", "src/LIR.zir", "src/Logger.zir" : *]
+#[include "std/str", "std/vec", "std/set", "std/file", "src/LIR.zir", "src/Logger.zir" : *]
 
 const SVAROG_OBJECT_MAGIC: u32 = 0x4A424F53;
 const SVAROG_TEXT: u32 = 0;
@@ -53,8 +53,6 @@ class SvarogSymbol {
     pub offset: u32,
     pub global: bool;
 
-    SvarogSymbol(&mut this) {}
-
     SvarogSymbol(&mut this, name: &String, section: u32, offset: u32, global: bool) {
         (this.name, this.section, this.offset, this.global) = (name, section, offset, global);
     }
@@ -66,8 +64,6 @@ class SvarogRelocation {
     pub kind: u32,
     pub symbol: String;
 
-    SvarogRelocation(&mut this) {}
-
     SvarogRelocation(&mut this, section: u32, offset: u32, kind: u32, symbol: &String) {
         (this.section, this.offset, this.kind, this.symbol) = (section, offset, kind, symbol);
     }
@@ -76,10 +72,8 @@ class SvarogRelocation {
 class SvarogFixup {
     pub offset: u32,
     pub kind: u32,
-    pub block: *LIRBlock = null,
+    pub block: *LIRBlock,
     pub symbol: String;
-
-    SvarogFixup(&mut this) {}
 
     SvarogFixup(&mut this, offset: u32, kind: u32, block: *LIRBlock, symbol: &String) {
         (this.offset, this.kind, this.block, this.symbol) = (offset, kind, block, symbol);
@@ -87,52 +81,49 @@ class SvarogFixup {
 }
 
 class SvarogEmitter {
-    output: String,
-    binary: bool = false,
-    sections: Vector<Vector<u8>>,
+    output = String(),
+    binary = false,
+    sections = Vector<Vector<u8>>(),
     section: u32 = 0,
-    symbols: Vector<SvarogSymbol>,
-    relocations: Vector<SvarogRelocation>,
-    fixups: Vector<SvarogFixup>,
-    block_fixups: Vector<SvarogFixup>,
-    block_offsets: Vector<u32>,
-    function_offsets: Map<String, u32>,
+    symbols = Vector<SvarogSymbol>(),
+    relocations = Vector<SvarogRelocation>(),
+    fixups = Vector<SvarogFixup>(),
+    block_fixups = Vector<SvarogFixup>(),
+    block_offsets = Vector<u32>(),
+    function_offsets = Map<String, u32>(),
     function: *LIRFunction = null,
     function_index: u32 = 0,
     table_index: u32 = 0,
-    has_frame: bool = false,
-    shared_return: bool = false,
-    return_emitted: bool = false,
-    writes_stack: bool = false;
-
-    SvarogEmitter(&mut this) {}
+    has_frame = false,
+    shared_return = false,
+    return_emitted = false,
+    writes_stack = false;
 
     fn At(&this, instruction: *LIRInstruction, index: usize) -> *LIROperand {
         let count = instruction->defines.Length();
         if index < count { instruction->defines[index] } else { instruction->uses[index - count] }
     }
 
-    fn AddExterns(&this, instruction: *LIRInstruction, defined: &Map<String, bool>, seen: &mut Map<String, bool>, externs: &mut Vector<String>) {
+    fn AddExterns(&this, instruction: *LIRInstruction, defined: &Set<String>, seen: &mut Set<String>, externs: &mut Vector<String>) {
         for operand in instruction->uses {
             if operand->kind != LIROperandKind::Symbol { continue; }
             let &name = (operand as *LIRSymbolOperand)->name;
-            if defined.Has(name) || seen.Has(name) { continue; }
-            seen[name] = true;
+            if defined.Has(name) || !seen.Insert(name) { continue; }
             externs.PushBack(name);
         }
     }
 
     fn Externs(&mut this, module: *LIRModule) -> Vector<String> {
-        let mut defined = Map<String, bool>();
-        let mut seen = Map<String, bool>();
+        let mut defined = Set<String>();
+        let mut seen = Set<String>();
         let mut externs = Vector<String>();
 
         for function in module->functions {
-            if !function->blocks.Empty() { defined[function->name] = true; }
+            if !function->blocks.Empty() { defined.Insert(function->name); }
         }
 
         for global in module->globals {
-            defined[global->name] = true;
+            defined.Insert(global->name);
         }
 
         for function in module->functions {
@@ -149,8 +140,7 @@ class SvarogEmitter {
 
         for global in module->globals {
             for relocation in global->relocations {
-                if defined.Has(relocation.symbol) || seen.Has(relocation.symbol) { continue; }
-                seen[relocation.symbol] = true;
+                if defined.Has(relocation.symbol) || !seen.Insert(relocation.symbol) { continue; }
                 externs.PushBack(relocation.symbol);
             }
         }

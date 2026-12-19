@@ -18,7 +18,7 @@ enum HIRLoweringPass: u8 {
     None, First, Second, Third, Fourth
 }
 
-#[include "std/str", "std/vec", "std/map", "std/arena",
+#[include "std/str", "std/vec", "std/map", "std/set", "std/arena",
     "src/ScopeManager.zir", "src/Scope.zir", "src/Symbol.zir", "src/Generic.zir",
         "src/Token.zir", "src/AST.zir", "src/HIR.zir", "src/Target.zir", "src/Logger.zir" : *]
 
@@ -32,12 +32,10 @@ enum HIRBlockTail: u8 {
 
 class HIRBreakTarget {
     pub label: String,
-    pub scope: *mut Scope = null,
-    pub _loop: *mut HIRLoopExpression = null,
-    pub block: *mut HIRBlockExpression = null,
-    pub temporaries: usize = 0;
-
-    HIRBreakTarget(&mut this) {}
+    pub scope: *mut Scope,
+    pub _loop: *mut HIRLoopExpression,
+    pub block: *mut HIRBlockExpression,
+    pub temporaries: usize;
 
     HIRBreakTarget(&mut this, label: &String, scope: *mut Scope, _loop: *mut HIRLoopExpression, block: *mut HIRBlockExpression, temporaries: usize) {
         (this.label, this.scope, this._loop, this.block, this.temporaries) = (label, scope, _loop, block, temporaries);
@@ -45,17 +43,17 @@ class HIRBreakTarget {
 }
 
 class HIRLoweringFrame {
-    pub scope: *mut Scope = null,
+    pub scope: *mut Scope,
     pub function: *mut HIRFunctionDeclaration = null,
     pub block: *mut HIRBlockExpression = null,
-    pub generic: *mut GenericDeclaration = null,
-    pub _type: *HIRType = null,
-    pub abi: HIRDeclarationABI = HIRDeclarationABI::Native,
-    pub linkage: HIRDeclarationLinkage = HIRDeclarationLinkage::Internal,
-    pub _unsafe: bool = false,
-    pub temporaries: Vector<*HIRExpression>,
-    pub temporary_stack: Vector<Vector<*HIRExpression>>,
-    pub break_targets: Vector<HIRBreakTarget>;
+    pub generic: *mut GenericDeclaration,
+    pub _type: *HIRType,
+    pub abi = HIRDeclarationABI::Native,
+    pub linkage = HIRDeclarationLinkage::Internal,
+    pub _unsafe = false,
+    pub temporaries = Vector<*HIRExpression>(),
+    pub temporary_stack = Vector<Vector<*HIRExpression>>(),
+    pub break_targets = Vector<HIRBreakTarget>();
 
     HIRLoweringFrame(&mut this, scope: *mut Scope, generic: *mut GenericDeclaration, _type: *HIRType) {
         (this.scope, this.generic, this._type) = (scope, generic, _type);
@@ -75,34 +73,37 @@ class HIRDeferredMethod {
 }
 
 class HIRLowerer {
-    pub context: HIRContext,
+    pub context = HIRContext(),
     pub target_info: TargetInfo,
     pub module: *mut HIRModule = null,
-    pub builder: HIRBuilder,
-    pub extension_registry: HIRExtensionRegistry,
-    pub scope_manager: ScopeManager,
+    pub builder: HIRBuilder = undefined,
+    pub extension_registry = HIRExtensionRegistry(),
+    pub scope_manager = ScopeManager(),
 
-    pub current_pass: HIRLoweringPass = HIRLoweringPass::None,
-    class_data: Map<*ASTNode, (*mut HIRClassDeclaration, *mut Scope)>,
-    structure_data: Map<*ASTNode, (*mut HIRStructureDeclaration, *mut Scope)>,
-    variant_data: Map<*ASTNode, (*mut HIRVariantDeclaration, *mut Scope)>,
-    extend_data: Map<*ASTNode, (*mut HIRExtendDeclaration, *mut Scope)>,
-    function_data: Map<*ASTNode, *mut HIRFunctionDeclaration>,
-    pending_types: Map<String, *ASTDeclaration>,
-    lowered_types: Map<*ASTNode, bool>,
+    pub current_pass = HIRLoweringPass::None,
+    class_data = Map<*ASTNode, (*mut HIRClassDeclaration, *mut Scope)>(),
+    structure_data = Map<*ASTNode, (*mut HIRStructureDeclaration, *mut Scope)>(),
+    variant_data = Map<*ASTNode, (*mut HIRVariantDeclaration, *mut Scope)>(),
+    extend_data = Map<*ASTNode, (*mut HIRExtendDeclaration, *mut Scope)>(),
+    function_data = Map<*ASTNode, *mut HIRFunctionDeclaration>(),
+    pending_types = Map<String, *ASTDeclaration>(),
+    lowered_types = Set<*ASTNode>(),
     type_scope: *mut Scope = null,
 
-    temporaries: Vector<*HIRExpression>,
-    temporary_stack: Vector<Vector<*HIRExpression>>,
-    break_targets: Vector<HIRBreakTarget>,
+    temporaries = Vector<*HIRExpression>(),
+    temporary_stack = Vector<Vector<*HIRExpression>>(),
+    break_targets = Vector<HIRBreakTarget>(),
 
-    pub abi: HIRDeclarationABI = HIRDeclarationABI::Native,
-    pub linkage: HIRDeclarationLinkage = HIRDeclarationLinkage::Internal,
-    _unsafe: bool = false,
+    pub abi = HIRDeclarationABI::Native,
+    pub linkage = HIRDeclarationLinkage::Internal,
+    _unsafe = false,
 
-    pub generics: Vector<*mut GenericDeclaration>,
-    deferred_methods: Vector<*mut HIRDeferredMethod>,
+    pub generics = Vector<*mut GenericDeclaration>(),
+    deferred_methods = Vector<*mut HIRDeferredMethod>(),
     current_generic: *mut GenericDeclaration = null,
+    constructor_this: *HIRParameterDeclaration = null,
+    constructor_fields = Set<*HIRFieldDeclaration>(),
+    annotated_fields = Set<*ASTFieldDeclaration>(),
     pub current_type: *HIRType = null;
 
     HIRLowerer(&mut this, target_info: TargetInfo) {
@@ -320,8 +321,7 @@ class HIRLowerer {
     }
 
     fn TakePendingType(&mut this, declaration: *ASTDeclaration, name: &String) -> bool {
-        if this.lowered_types.Has(declaration) { return false; }
-        this.lowered_types[declaration] = true;
+        if !this.lowered_types.Insert(declaration) { return false; }
         if this.pending_types.Get(name, null) == declaration { this.pending_types.Remove(name); }
         true
     }
@@ -468,7 +468,7 @@ class HIRLowerer {
 
         match expression->kind {
             HIRExpressionKind::Deferred => {
-                return this.Coerce(this.LowerExpression((expression as *HIRDeferredExpression)->expression, target), target);
+                return this.Coerce(this.LowerExpression((expression as *HIRDeferredExpression)->expression, this.DeferredTarget(expression->_type, target)), target);
             },
             HIRExpressionKind::Block | HIRExpressionKind::If | HIRExpressionKind::Match | HIRExpressionKind::Loop if expression->_type->IsLiteral() => {
                 return this.CoerceBranch(expression, target, false, null);
@@ -540,15 +540,20 @@ class HIRLowerer {
 
         if expression->_type->IsInteger() && expression->_type->IsLiteral() && target->IsPointer() {
             if !(target->IsReference() && target->Pointee().IsInteger()) {
-                expression->_type = this.context.IntegerPointerType(false);
+                let _type = this.context.IntegerPointerType(false);
+                this.CheckIntegerLiteral(expression, _type, false);
+                expression->_type = _type;
             }
         }
 
         if expression->_type->IsLiteral() {
             if expression->_type->IsInteger() {
                 if !target->IsInteger() || target->IsLiteral() {
-                    expression->_type = this.context.IntegerType(32, true);
+                    let _type = this.context.IntegerType(32, true);
+                    this.CheckIntegerLiteral(expression, _type, true);
+                    expression->_type = _type;
                 } else {
+                    this.CheckIntegerLiteral(expression, target, false);
                     expression->_type = target;
                 }
             } else if !target->IsFloat() || target->IsLiteral() {
@@ -567,7 +572,7 @@ class HIRLowerer {
         if expression != null {
             match expression->kind {
                 HIRExpressionKind::Deferred => {
-                    return this.Coerce(this.LowerExpression((expression as *HIRDeferredExpression)->expression, null));
+                    return this.Coerce(this.LowerExpression((expression as *HIRDeferredExpression)->expression, this.DeferredTarget(expression->_type, null)));
                 },
                 HIRExpressionKind::Literal if ((expression as *HIRLiteral)->kind == HIRLiteralKind::Array || (expression as *HIRLiteral)->kind == HIRLiteralKind::Tuple) => {
                     return this.Coerce(expression, this.context.UnitType());
@@ -577,7 +582,9 @@ class HIRLowerer {
                 },
                 _ if expression->_type->IsLiteral() => {
                     if expression->_type->IsInteger() {
-                        expression->_type = this.context.IntegerType(32, true);
+                        let _type = this.context.IntegerType(32, true);
+                        this.CheckIntegerLiteral(expression, _type, true);
+                        expression->_type = _type;
                     } else {
                         expression->_type = this.context.FloatType(64);
                     }
@@ -624,10 +631,9 @@ class HIRLowerer {
         true
     }
 
-    fn ContainsByValue(&mut this, _type: *HIRType, target: *HIRType, visited: &mut Vector<*HIRType>) -> bool {
+    fn ContainsByValue(&mut this, _type: *HIRType, target: *HIRType, visited: &mut Set<*HIRType>) -> bool {
         if _type == target { return true; }
-        if visited.Contains(_type) { return false; }
-        visited.PushBack(_type);
+        if !visited.Insert(_type) { return false; }
 
         if _type->IsArray() {
             this.ContainsByValue(_type->Element(), target, visited)
@@ -687,7 +693,7 @@ class HIRLowerer {
             return false;
         }
 
-        let mut visited = Vector<*HIRType>();
+        let mut visited = Set<*HIRType>();
 
         if this.ContainsByValue(_type, owner, visited) {
             Logger::Log("Recursive type '" + owner->Name() + "' has infinite size; field '" + name + "' must be behind a pointer.", node, LogSeverity::Error);
@@ -1094,13 +1100,120 @@ class HIRLowerer {
         (declaration, scope)
     }
 
+    fn InferFieldType(&mut this, initializer: *ASTExpression) -> *HIRType {
+        if initializer == null { return null; }
+
+        if initializer->kind == ASTExpressionKind::Call && (initializer as *ASTCallExpression)->expression->kind == ASTExpressionKind::Path {
+            let path = ((initializer as *ASTCallExpression)->expression as *ASTPathExpression)->path;
+
+            for symbol in this.scope_manager.ResolveType(path, true) {
+                if symbol->kind == SymbolKind::Type { return symbol->_type; }
+            }
+
+            return null;
+        }
+
+        if initializer->kind == ASTExpressionKind::Path {
+            let path = (initializer as *ASTPathExpression)->path;
+            if path->segments.Length() < 2 || !path->segments.Back().types.Empty() { return null; }
+
+            let mut prefix = ASTPath(path->absolute, path->span);
+            for i in 0..path->segments.Length() - 1 { prefix.segments.PushBack(path->segments[i]); }
+
+            for symbol in this.scope_manager.ResolveType(&prefix, true) {
+                if symbol->kind != SymbolKind::Type || symbol->_type == null || !symbol->_type->IsEnumeration() { continue; }
+                let declaration = (symbol->_type as *HIREnumerationType)->declaration;
+
+                for member in declaration->members {
+                    if member->name == path->segments.Back().name { return symbol->_type; }
+                }
+            }
+
+            return null;
+        }
+
+        let mut literal = initializer;
+        let mut negated = false;
+
+        if initializer->kind == ASTExpressionKind::Unary && (initializer as *ASTUnaryExpression)->kind == ASTUnaryKind::Negate {
+            literal = (initializer as *ASTUnaryExpression)->operand;
+            negated = true;
+        }
+
+        if literal->kind != ASTExpressionKind::Literal { return null; }
+
+        match (literal as *ASTLiteral)->kind {
+            ASTLiteralKind::Boolean => if negated { null } else { this.context.BooleanType() as *HIRType },
+            ASTLiteralKind::Integer => {
+                let integer = literal as *ASTIntegerLiteral;
+
+                if integer->suffix.Empty() {
+                    let limit: HostUnsigned = if negated { 0x80000000 } else { 0x7FFFFFFF };
+                    if integer->value > limit { null } else { this.context.IntegerType(32, true) as *HIRType }
+                } else if negated && !integer->suffix.StartsWith('i') {
+                    null
+                } else {
+                    this.IntegerSuffixType(integer)
+                }
+            },
+#[if !SVAROG]
+            ASTLiteralKind::Float => {
+                let float = literal as *ASTFloatLiteral;
+                if float->suffix == "f32" { this.context.FloatType(32) as *HIRType } else { this.context.FloatType(64) as *HIRType }
+            },
+#[endif]
+            _ => null
+        }
+    }
+
+    fn IsAliasAnnotation(&this, annotation: *ASTType, _type: *HIRType) -> bool {
+        if annotation->kind != ASTTypeKind::Path { return false; }
+        let path = (annotation as *ASTPathType)->path;
+        !_type->Name().StartsWith(path->segments.Back().name)
+    }
+
+    fn LowerFieldType(&mut this, field: *ASTFieldDeclaration) -> *HIRType {
+        if field->_type != null {
+            let _type = this.LowerType(field->_type);
+
+            if _type != null && field->initializer != null && !this.IsAliasAnnotation(field->_type, _type) && this.annotated_fields.Insert(field) {
+                let inferred = this.InferFieldType(field->initializer);
+
+                if inferred != null && inferred->IsSame(_type) {
+                    Logger::Log("Unnecessary type annotation for field '" + field->name + "', type can be inferred from initializer.", field->_type, LogSeverity::Warning);
+                }
+            }
+
+            return _type;
+        }
+
+        let initializer = field->initializer;
+
+        if initializer == null || this.IsUndef(initializer) {
+            Logger::Log("A type annotation is required for field '" + field->name + "'.", field, LogSeverity::Error);
+            return null;
+        }
+
+        let inferred = this.InferFieldType(initializer);
+        if inferred != null { return inferred; }
+
+        if initializer->kind == ASTExpressionKind::Literal || initializer->kind == ASTExpressionKind::Path || initializer->kind == ASTExpressionKind::Cast || initializer->kind == ASTExpressionKind::Unary {
+            let value = this.LowerExpression(initializer);
+            if value == null { return null; }
+            return value->_type;
+        }
+
+        Logger::Log("The type of field '" + field->name + "' cannot be inferred from its initializer, add a type annotation.", initializer, LogSeverity::Error);
+        null
+    }
+
     pub fn LowerClassDeclarationSecondPass(&mut this, declaration: *mut HIRClassDeclaration, _class: *ASTClassDeclaration, scope: *mut Scope) {
         let (previous_type, previous_scope) = (this.current_type, this.scope_manager.current);
         (this.current_type, this.scope_manager.current) = (declaration->_type, scope);
 
         if _class->parent != null {
             let parent = this.LowerType(_class->parent);
-            let mut visited = Vector<*HIRType>();
+            let mut visited = Set<*HIRType>();
 
             if parent != null && !parent->IsClass() {
                 Logger::Log("The parent of class '" + declaration->name + "' must be a class.", _class->parent, LogSeverity::Error);
@@ -1112,7 +1225,7 @@ class HIRLowerer {
         }
 
         for field in _class->fields {
-            let field_type = this.LowerType(field->_type);
+            let field_type = this.LowerFieldType(field);
             if field_type == null { continue; }
 
             if this.HasField(declaration->fields, field->name) {
@@ -1508,32 +1621,35 @@ class HIRLowerer {
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
     }
 
-    fn LowerFieldConstructors(&mut this, this_dereferenced: *HIRExpression, fields: &Vector<*HIRFieldDeclaration>) {
+    fn LowerFieldConstructors(&mut this, this_dereferenced: *HIRExpression, fields: &Vector<*HIRFieldDeclaration>, defaults: &mut Vector<*HIRFieldDeclaration>) -> Vector<*HIRFieldDeclaration> {
+        let mut unconstructed = Vector<*HIRFieldDeclaration>();
+
         for field in fields {
             let this_field = this.builder.FieldAccess(this_dereferenced, field);
 
-            if field->initializer != null {
+            if this.IsUndef(field->initializer) {
+                this.LowerUndef(field->_type, field->initializer);
+            } else if field->initializer != null {
                 let initializer = this.Validate(this.LowerExpression(field->initializer), field->_type, "Incompatible field initializer types", field->initializer);
 
                 if initializer != null {
-                    this.builder.BuildExpressionStatement(this.builder.Assignment(this_field, initializer));
-                }
-            } else if field->_type->IsClass() {
-                let mut values = Vector<*HIRExpression>();
-                values.PushBack(this_field);
-                let candidates = this.Constructors(field->_type);
-                let function = this.ResolveOverload(candidates, values, null, true);
+                    let value = this.LowerCopyOrMoveValue(initializer);
+                    if value == null { continue; }
+                    let assignment = this.builder.Assignment(this_field, value);
+                    assignment->defaulting = true;
+                    assignment->initializing = field->_type->HasSpecialMembers() && !field->_type->IsTrivial();
+                    this.builder.BuildExpressionStatement(assignment);
 
-                if function == null {
-                    Logger::Log("Field '" + field->name + "' of type '" + field->_type->Name() + "' has no default constructor, it must be initialized explicitly.", LogSeverity::Error);
-                    continue;
+                    if field->_type->IsTrivial() && this.IsConstantExpression(initializer) {
+                        defaults.PushBack(field);
+                    }
                 }
-
-                let call = this.LowerResolvedCallExpression(function, values, null);
-                if call == null { continue; }
-                this.builder.BuildExpressionStatement(call);
+            } else if !field->_type->IsUnit() {
+                unconstructed.PushBack(field);
             }
         }
+
+        unconstructed
     }
 
     fn LowerFieldCopyConstructor(&mut this, this_field: *HIRExpression, other_field: *HIRExpression, _type: *HIRType, node: *ASTNode) {
@@ -1570,7 +1686,9 @@ class HIRLowerer {
             for field in (_type as *HIRStructureType)->declaration->fields {
                 let element = this.builder.FieldAccess(target, field);
 
-                if field->initializer != null {
+                if this.IsUndef(field->initializer) {
+                    if this.LowerUndef(field->_type, field->initializer) == null { return false; }
+                } else if field->initializer != null {
                     let mut value = this.Validate(this.LowerExpression(field->initializer), field->_type, "Incompatible field initializer types", field->initializer);
                     if value == null { return false; }
                     value = this.LowerCopyOrMoveValue(value);
@@ -1796,7 +1914,21 @@ class HIRLowerer {
 
         this.LowerParentConstructor(this_reference, parent, function->constructors, function);
         this.LowerVTableStore(this_reference);
-        this.LowerFieldConstructors(this_dereferenced, fields);
+        let mut defaults = Vector<*HIRFieldDeclaration>();
+        let unconstructed = this.LowerFieldConstructors(this_dereferenced, fields, &mut defaults);
+        declaration->uninitialized_fields.Clear();
+        declaration->default_fields.Clear();
+
+        for field in defaults {
+            declaration->default_fields.Insert(field);
+        }
+
+        for field in unconstructed {
+            declaration->uninitialized_fields.Insert(field);
+        }
+
+        let (previous_this, previous_fields) = (this.constructor_this, this.constructor_fields);
+        (this.constructor_this, this.constructor_fields) = (this_parameter, declaration->uninitialized_fields);
 
         for statement in function->body->statements {
             this.LowerStatement(statement);
@@ -1806,8 +1938,39 @@ class HIRLowerer {
             this.LowerBlockTail(function->body->tail, HIRBlockTail::Discard, block, null);
         }
 
+        (this.constructor_this, this.constructor_fields) = (previous_this, previous_fields);
         this.BuildDestructors(this.scope_manager.current, null);
         this.scope_manager.PopScope();
+    }
+
+    fn ConvertByConstructor(&mut this, value: *HIRExpression, _type: *HIRType, node: *ASTNode) -> *HIRExpression {
+        if !_type->IsClass() || this.ImplicitDereference(value)->_type->IsSame(_type) { return value; }
+        let mut values = Vector<*HIRExpression>();
+        values.PushBack(this.builder.NullLiteral());
+        values.PushBack(value);
+        let function = this.ResolveOverload(this.Constructors(_type), values, null, true);
+        if function == null { return value; }
+        let callee = this.builder.ReferenceDeclaration(function, false);
+        if !this.ValidateCallArguments(callee, values, node) { return null; }
+        values.RemoveAt(0);
+        let constructor = this.builder.Constructor(callee, values, _type);
+        this.temporaries.PushBack(constructor);
+        constructor
+    }
+
+    fn IsInitializationTarget(&this, expression: *HIRExpression) -> bool {
+        match expression->kind {
+            HIRExpressionKind::BindingReference => (expression as *HIRBindingReference)->binding->value == null,
+            HIRExpressionKind::FieldAccess => {
+                let access = expression as *HIRFieldAccessExpression;
+                if this.constructor_this == null || !this.constructor_fields.Has(access->field) { return false; }
+                let instance = access->instance;
+                if instance->kind != HIRExpressionKind::Unary || (instance as *HIRUnaryExpression)->kind != HIRUnaryKind::Dereference { return false; }
+                let reference = (instance as *HIRUnaryExpression)->operand;
+                reference->kind == HIRExpressionKind::DeclarationReference && (reference as *HIRDeclarationReference)->declaration == this.constructor_this as *HIRTypedDeclaration
+            },
+            _ => false
+        }
     }
 
     fn LowerDestructorDeclaration(&mut this, declaration: *mut HIRFunctionDeclaration, function: *ASTFunctionDeclaration, parent: *HIRType, fields: &Vector<*HIRFieldDeclaration>) {
@@ -1886,7 +2049,10 @@ class HIRLowerer {
             let this_dereferenced = this.builder.Dereference(this_reference);
             this.LowerParentConstructor(this_reference, parent, Vector<*ASTCallExpression>(), _class);
             this.LowerVTableStore(this_reference);
-            this.LowerFieldConstructors(this_dereferenced, fields);
+
+            let mut defaults = Vector<*HIRFieldDeclaration>();
+            this.LowerFieldConstructors(this_dereferenced, fields, &mut defaults);
+
             this.scope_manager.PopScope();
         }
 
@@ -2014,7 +2180,7 @@ class HIRLowerer {
         (this.current_type, this.scope_manager.current) = (declaration->_type, scope);
 
         for field in structure->fields {
-            let field_type = this.LowerType(field->_type);
+            let field_type = this.LowerFieldType(field);
             if field_type == null { continue; }
 
             if this.HasField(declaration->fields, field->name) {
@@ -2570,7 +2736,20 @@ class HIRLowerer {
 
         let mut initializer: *HIRExpression = null;
 
-        if _let->initializer != null {
+        if this.IsUndefInitializer(_let->initializer) {
+            if _type == null {
+                Logger::Log("A type annotation is required for a 'let' statement initialized with 'undefined'.", _let, LogSeverity::Error);
+                return;
+            }
+
+            if _let->pattern->kind != ASTPatternKind::Identifier && _let->pattern->kind != ASTPatternKind::Tuple {
+                Logger::Log("'undefined' can only initialize a binding or a tuple of bindings.", _let->pattern, LogSeverity::Error);
+                return;
+            }
+
+            initializer = this.LowerUndef(_type, _let->initializer);
+            if initializer == null { return; }
+        } else if _let->initializer != null {
             initializer = this.LowerExpectedExpression(_let->initializer, _type);
             if initializer == null { return; }
 
@@ -3029,7 +3208,9 @@ class HIRLowerer {
                 for symbol in symbols {
                     match symbol->kind {
                         SymbolKind::Pattern => {
-                            return this.builder.ReferenceBinding(symbol->pattern as *HIRIdentifierPattern);
+                            let reference = this.builder.ReferenceBinding(symbol->pattern as *HIRIdentifierPattern);
+                            reference->node = expression;
+                            return reference;
                         },
                         SymbolKind::Expression => {
                             return symbol->expression;
@@ -3126,39 +3307,116 @@ class HIRLowerer {
         }
     }
 
+    fn IntegerSuffixType(&mut this, integer: *ASTIntegerLiteral) -> *HIRType {
+        let signed = integer->suffix.StartsWith('i');
+        let suffix = integer->suffix.SubString(1);
+
+        if suffix == "size" {
+            return this.context.IntegerPointerType(signed);
+        }
+
+        let width = suffix.ToUnsignedInteger().Unwrap() as u32;
+
+        if width == 128 || width == 64 || width == 32 || width == 16 || width == 8 {
+#[if SVAROG]
+            if width > 32 {
+                Logger::Log("Integer widths above 32 bits are not supported by the Svarog compiler.", integer, LogSeverity::Error);
+                return null;
+            }
+#[endif]
+            this.context.IntegerType(width, signed)
+        } else {
+            Logger::Log("Invalid integer suffix '" + integer->suffix +  "'.", integer, LogSeverity::Error);
+            null
+        }
+    }
+
+    fn IntegerMagnitudeLimit(&this, _type: *HIRType, negated: bool) -> HostUnsigned {
+        let bits = (size_of<HostUnsigned>() * 8) as u32;
+        let width = _type->Width();
+
+        if _type->IsSigned() {
+            if width > bits { return (-1 as HostSigned) as HostUnsigned; }
+            let magnitude = 1 as HostUnsigned << (width - 1);
+            if negated { magnitude } else { magnitude - 1 }
+        } else if negated {
+            0
+        } else if width >= bits {
+            (-1 as HostSigned) as HostUnsigned
+        } else {
+            (1 as HostUnsigned << width) - 1
+        }
+    }
+
+    fn CheckIntegerRange(&mut this, value: HostUnsigned, negated: bool, _type: *HIRType, defaulted: bool, node: *ASTNode) -> bool {
+        if value <= this.IntegerMagnitudeLimit(_type, negated) { return true; }
+        let text = (if negated { "-" } else { "" }) + String::FromInteger(value);
+
+        if defaulted {
+            Logger::Log("Integer literal " + text + " is out of range for the default type '" + _type->Name() + "'; add a suffix such as 'i64' to use a wider type.", node, LogSeverity::Error);
+        } else {
+            Logger::Log("Integer literal " + text + " is out of range for type '" + _type->Name() + "'.", node, LogSeverity::Error);
+        }
+
+        false
+    }
+
+    fn CheckIntegerLiteral(&mut this, expression: *HIRExpression, _type: *HIRType, defaulted: bool) {
+        if expression->kind != HIRExpressionKind::Literal || (expression as *HIRLiteral)->kind != HIRLiteralKind::Integer { return; }
+        let literal = expression as *HIRIntegerLiteral;
+        if literal->node == null { return; }
+        this.CheckIntegerRange(literal->value, false, _type, defaulted, literal->node);
+    }
+
+    fn LowerNegatedIntegerLiteral(&mut this, integer: *ASTIntegerLiteral, target: *HIRType, node: *ASTNode) -> *HIRExpression {
+        let mut _type: *HIRType = null;
+        let mut defaulted = false;
+
+        if !integer->suffix.Empty() {
+            _type = this.IntegerSuffixType(integer);
+            if _type == null { return null; }
+        } else if target != null && target->IsInteger() && !target->IsLiteral() {
+            _type = target;
+        } else {
+            (_type, defaulted) = (this.context.IntegerType(32, true), true);
+        }
+
+        if !_type->IsSigned() {
+            Logger::Log("Cannot negate unsigned type '" + _type->Name() + "'.", node, LogSeverity::Error);
+            return null;
+        }
+
+        this.CheckIntegerRange(integer->value, true, _type, defaulted, node);
+        this.builder.Unary(HIRUnaryKind::Negate, this.builder.IntegerLiteral(integer->value, _type))
+    }
+
+    fn DeferredTarget(&mut this, _type: *HIRType, target: *HIRType) -> *HIRType {
+        if _type->IsInteger() {
+            if target != null && target->IsInteger() && !target->IsLiteral() { target } else { this.context.IntegerType(32, true) }
+        } else if target != null && target->IsFloat() && !target->IsLiteral() {
+            target
+        } else {
+            this.context.FloatType(64)
+        }
+    }
+
     fn LowerLiteral(&mut this, literal: *ASTLiteral) -> *HIRExpression {
         match literal->kind {
             ASTLiteralKind::Boolean => this.builder.BooleanLiteral((literal as *ASTBooleanLiteral)->value, this.context.BooleanType()),
             ASTLiteralKind::Character => this.builder.CharacterLiteral((literal as *ASTCharacterLiteral)->value, this.context.IntegerType(8, true)),
             ASTLiteralKind::Integer => {
                 let integer = literal as *ASTIntegerLiteral;
-                let mut _type = this.context.IntegerLiteralType();
+                let mut _type: *HIRType = this.context.IntegerLiteralType();
 
                 if !integer->suffix.Empty() {
-                    let signed = integer->suffix.StartsWith("i");
-                    let suffix = integer->suffix.SubString(1);
-
-                    if suffix == "size" {
-                        _type = this.context.IntegerPointerType(signed);
-                    } else {
-                        let width = suffix.ToUnsignedInteger().Unwrap() as u32;
-
-                        if width == 128 || width == 64 || width == 32 || width == 16 || width == 8 {
-#[if SVAROG]
-                            if width > 32 {
-                                Logger::Log("Integer widths above 32 bits are not supported by the Svarog compiler.", literal, LogSeverity::Error);
-                                return null;
-                            }
-#[endif]
-                            _type = this.context.IntegerType(width, signed);
-                        } else {
-                            Logger::Log("Invalid integer suffix '" + integer->suffix +  "'.", literal, LogSeverity::Error);
-                            return null;
-                        }
-                    }
+                    _type = this.IntegerSuffixType(integer);
+                    if _type == null { return null; }
+                    this.CheckIntegerRange(integer->value, false, _type, false, literal);
                 }
 
-                this.builder.IntegerLiteral(integer->value, _type)
+                let result = this.builder.IntegerLiteral(integer->value, _type);
+                result->node = literal;
+                result
             },
             ASTLiteralKind::Float => {
 #[if SVAROG]
@@ -3263,7 +3521,7 @@ class HIRLowerer {
                     let _type = symbol->_type as *HIRStructureType;
                     let fields = _type->Fields();
                     let mut values = Vector<*HIRExpression>();
-                    let mut initialized_fields = Vector<usize>();
+                    let mut initialized_fields = Set<usize>();
                     values.Resize(fields.Length());
                     let mut base: *HIRExpression = null;
 
@@ -3308,18 +3566,17 @@ class HIRLowerer {
                         value = this.LowerCopyOrMoveValue(value);
                         if value == null { return null; }
 
-                        if initialized_fields.Contains(index as usize) {
+                        if !initialized_fields.Insert(index as usize) {
                             Logger::Log("Structure '" + path->ToString() + "' field '" + field.0 + "' was initialized more than once.", literal, LogSeverity::Error);
                             return null;
                         }
 
-                        initialized_fields.PushBack(index as usize);
                         values[index as usize] = value;
                     }
 
                     if base != null {
                         for i in 0..fields.Length() {
-                            if initialized_fields.Contains(i) { continue; }
+                            if initialized_fields.Has(i) { continue; }
 
                             if !fields[i]->public && (this.current_type == null || *this.current_type != *_type) {
                                 Logger::Log("Field '" + fields[i]->name + "' of structure '" + path->ToString() + "' is private and cannot be copied by a structure update.", structure->base, LogSeverity::Error);
@@ -3358,7 +3615,7 @@ class HIRLowerer {
                     }
 
                     let mut values = Vector<*HIRExpression>();
-                    let mut initialized_fields = Vector<usize>();
+                    let mut initialized_fields = Set<usize>();
                     values.Resize(member->fields.Length());
 
                     if structure->fields.Length() != member->fields.Length() {
@@ -3387,12 +3644,11 @@ class HIRLowerer {
                         value = this.LowerCopyOrMoveValue(value);
                         if value == null { return null; }
 
-                        if initialized_fields.Contains(index as usize) {
+                        if !initialized_fields.Insert(index as usize) {
                             Logger::Log("Variant member '" + path->ToString() + "' field '" + field.0 + "' was initialized more than once.", literal, LogSeverity::Error);
                             return null;
                         }
 
-                        initialized_fields.PushBack(index as usize);
                         values[index as usize] = value;
                     }
 
@@ -3404,7 +3660,11 @@ class HIRLowerer {
                 Logger::Log("Symbol '" + path->ToString() + "' is not a structure.", literal, LogSeverity::Error);
                 null
             },
-            ASTLiteralKind::Null => this.builder.NullLiteral()
+            ASTLiteralKind::Null => this.builder.NullLiteral(),
+            ASTLiteralKind::Undef => {
+                Logger::Log("'undefined' can only be the initializer of a 'let' binding or the right side of an assignment.", literal, LogSeverity::Error);
+                null
+            }
         }
     }
 
@@ -3423,6 +3683,78 @@ class HIRLowerer {
         }
     }
 
+    fn IsUndef(&this, expression: *ASTExpression) -> bool {
+        expression != null && expression->kind == ASTExpressionKind::Literal && (expression as *ASTLiteral)->kind == ASTLiteralKind::Undef
+    }
+
+    fn IsUndefInitializer(&this, expression: *ASTExpression) -> bool {
+        if this.IsUndef(expression) { return true; }
+        if expression == null || expression->kind != ASTExpressionKind::Literal || (expression as *ASTLiteral)->kind != ASTLiteralKind::Tuple { return false; }
+        let tuple = expression as *ASTTupleLiteral;
+        if tuple->elements.Empty() { return false; }
+
+        for element in tuple->elements {
+            if !this.IsUndefInitializer(element) { return false; }
+        }
+
+        true
+    }
+
+    fn IsUndefValue(&this, expression: *HIRExpression) -> bool {
+        expression != null && expression->kind == HIRExpressionKind::Literal && (expression as *HIRLiteral)->kind == HIRLiteralKind::Undef
+    }
+
+    fn IsPlain(&mut this, _type: *HIRType) -> bool {
+        if _type->IsTrivial() { return true; }
+        this.CompleteType(_type);
+
+        if _type->IsArray() {
+            this.IsPlain(_type->Element())
+        } else if _type->IsTuple() {
+            for element in (_type as *HIRTupleType)->elements {
+                if !this.IsPlain(element) { return false; }
+            }
+
+            true
+        } else if _type->IsStructure() {
+            for field in (_type as *HIRStructureType)->declaration->fields {
+                if !this.IsPlain(field->_type) { return false; }
+            }
+
+            true
+        } else if _type->IsClass() {
+            let declaration = (_type as *HIRClassType)->declaration;
+            if declaration->parent != null && !this.IsPlain(declaration->parent) { return false; }
+            if declaration->destructor != null && declaration->destructor->node != null { return false; }
+
+            for constructor in declaration->constructors {
+                if constructor->node != null && this.IsCopyConstructor(constructor, _type) { return false; }
+            }
+
+            for method in declaration->methods {
+                if method->_virtual || method->_override { return false; }
+                if method->node != null && this.IsCopyAssignment(method, _type) { return false; }
+            }
+
+            for field in declaration->fields {
+                if !this.IsPlain(field->_type) { return false; }
+            }
+
+            true
+        } else {
+            false
+        }
+    }
+
+    fn LowerUndef(&mut this, _type: *HIRType, node: *ASTNode) -> *HIRExpression {
+        if !this.IsPlain(_type) {
+            Logger::Log("'undefined' cannot initialize a value of type '" + _type->Name() + "' because it has a destructor, a copy constructor, a copy assignment or virtual methods.", node, LogSeverity::Error);
+            return null;
+        }
+
+        this.builder.UndefLiteral(_type)
+    }
+
     fn LowerAssignmentExpression(&mut this, assignment: *ASTAssignmentExpression) -> *HIRExpression {
         let mut left = this.ImplicitDereference(this.LowerExpression(assignment->left));
         if left == null { return null; }
@@ -3435,6 +3767,17 @@ class HIRLowerer {
         if !left->mutable {
             Logger::Log("Cannot assign to immutable value.", assignment, LogSeverity::Error);
             return null;
+        }
+
+        if this.IsUndef(assignment->right) {
+            if assignment->kind != ASTAssignmentKind::Assign {
+                Logger::Log("'undefined' can only be used in a plain assignment.", assignment->right, LogSeverity::Error);
+                return null;
+            }
+
+            let right = this.LowerUndef(left->_type, assignment->right);
+            if right == null { return null; }
+            return this.builder.Assignment(left, right);
         }
 
         let mut right = this.LowerExpression(assignment->right);
@@ -3450,6 +3793,24 @@ class HIRLowerer {
             right = this.Coerce(right, this.context.IntegerPointerType(false));
         } else {
             right = this.Coerce(right, left->_type);
+        }
+
+        if assignment->kind == ASTAssignmentKind::Assign && left->_type->HasSpecialMembers() && !left->_type->IsTrivial() && this.IsInitializationTarget(left) {
+            right = this.ConvertByConstructor(right, left->_type, assignment);
+            if right == null { return null; }
+            right = this.Validate(this.ImplicitDereference(right), left->_type, "Incompatible assignment types", assignment);
+            if right == null { return null; }
+            right = this.LowerCopyOrMoveValue(right);
+            if right == null { return null; }
+            let result = this.builder.Assignment(left, right);
+            result->initializing = true;
+            let function = this.GetDestructor(left->_type);
+
+            if function != null {
+                result->drop = this.builder.Destructor(this.builder.AddressOf(left), this.builder.ReferenceDeclaration(function, false));
+            }
+
+            return result;
         }
 
         if left->_type->HasSpecialMembers() && !left->_type->IsTrivial() {
@@ -3976,6 +4337,28 @@ class HIRLowerer {
         this.LowerResolvedCallExpression(value, values, call)
     }
 
+    fn CheckImplicitDefaultConstructor(&mut this, function: *HIRFunctionDeclaration, node: *ASTNode) {
+        if function->node != null || function->parameters.Length() != 1 { return; }
+        let _type = function->parameters[0]->_type;
+        if !_type->IsPointer() { return; }
+        let pointee: *HIRType = _type->Pointee();
+        if !pointee->IsClass() { return; }
+        let declaration = (pointee as *HIRClassType)->declaration;
+        let mut constructor = false;
+
+        for candidate in declaration->constructors {
+            if candidate == function { constructor = true; }
+        }
+
+        if !constructor { return; }
+
+        for field in declaration->fields {
+            if field->initializer == null && !field->_type->IsUnit() {
+                Logger::Log("Class '" + declaration->name + "' cannot be default constructed because field '" + field->name + "' has no default value.", node, LogSeverity::Error);
+            }
+        }
+    }
+
     fn ResolveOverload(&mut this, candidates: &Vector<*HIRFunctionDeclaration>, values: &Vector<*HIRExpression>, node: *ASTNode, test: bool) -> *HIRFunctionDeclaration {
         let mut index: usize = 0;
         let mut best: usize = 0;
@@ -4012,7 +4395,9 @@ class HIRLowerer {
         }
 
         if best != 0 {
-            candidates[index]
+            let function = candidates[index];
+            if node != null { this.CheckImplicitDefaultConstructor(function, node); }
+            function
         } else {
             if !test {
                 if !candidates.Empty() {
@@ -4540,7 +4925,9 @@ class HIRLowerer {
                 return null;
             }
 
-            this.builder.FieldAccess(instance, field)
+            let access = this.builder.FieldAccess(instance, field);
+            access->node = member_access;
+            access
         } else {
             Logger::Log("Field '" + member_access->member + "' not found in type '" + instance->_type->Name() + "'.", member_access->member_span, LogSeverity::Error);
             null
@@ -4548,6 +4935,10 @@ class HIRLowerer {
     }
 
     fn LowerUnaryExpression(&mut this, unary: *ASTUnaryExpression, target: *HIRType) -> *HIRExpression {
+        if unary->kind == ASTUnaryKind::Negate && unary->operand->kind == ASTExpressionKind::Literal && (unary->operand as *ASTLiteral)->kind == ASTLiteralKind::Integer {
+            return this.LowerNegatedIntegerLiteral(unary->operand as *ASTIntegerLiteral, target, unary);
+        }
+
         let mut value = this.ImplicitDereference(this.LowerExpression(unary->operand));
         if value == null { return null; }
 
@@ -5769,15 +6160,6 @@ class HIRLowerer {
 
                     value = this.LowerCopyOrMoveValue(value);
                     if value == null { return null; }
-                } else if target_type->IsClass() {
-                    let mut values = Vector<*HIRExpression>();
-                    values.Insert(0, this.builder.NullLiteral());
-                    let candidates = this.Constructors(target_type);
-                    let function = this.ResolveOverload(candidates, values, pattern, true);
-                    if function == null { return null; }
-                    values.RemoveAt(0);
-                    let callee = this.builder.ReferenceDeclaration(function, false);
-                    value = this.builder.Constructor(callee, values, target_type);
                 }
 
                 let lowered = this.builder.IdentifierPattern(identifier->name, target_type, value, identifier->mutable);
@@ -5832,7 +6214,7 @@ class HIRLowerer {
 
                     let mut element_type: *HIRType = null;
                     if target_type != null { element_type = tuple_type->elements[i]; }
-                    let element = if value != null { this.builder.TupleAccess(value, i) } else { null };
+                    let element = if value == null { null } else if this.IsUndefValue(value) { this.builder.UndefLiteral(tuple_type->elements[i]) as *HIRExpression } else { this.builder.TupleAccess(value, i) as *HIRExpression };
                     let lowered_pattern = this.LowerPattern(expanded[i], element_type, element, mode);
                     if lowered_pattern == null { return null; }
                     patterns.PushBack(lowered_pattern);

@@ -14,27 +14,27 @@
  * limitations under the License.
  */
 
-#[include "std/file", "std/io", "std/str", "std/map", "std/vec", "vendor/clang-c/Index.zir", "src/Lexer.zir", "src/Logger.zir" : *]
+#[include "std/file", "std/io", "std/str", "std/map", "std/set", "std/vec", "vendor/clang-c/Index.zir", "src/Lexer.zir", "src/Logger.zir" : *]
 
 enum TranspileState: i32 {
     None, Declared, Defined
 }
 
 class FileState {
-    pub path: String,
-    pub name: String,
-    pub relative_path: String,
-    pub macros: String,
-    pub declarations: String,
-    pub extern_functions: String,
-    pub includes: Map<String, String>,
-    pub imports: Vector<String>,
+    pub path = String(),
+    pub name = String(),
+    pub relative_path = String(),
+    pub macros = String(),
+    pub declarations = String(),
+    pub extern_functions = String(),
+    pub includes = Map<String, String>(),
+    pub imports = Set<String>(),
     pub count: u64 = 0
 }
 
 class PendingMacro {
     pub name: String,
-    pub file_state: *mut FileState = null;
+    pub file_state: *mut FileState;
 
     PendingMacro(&mut this, name: &String, file_state: *mut FileState) {
         (this.name, this.file_state) = (name, file_state);
@@ -42,17 +42,17 @@ class PendingMacro {
 }
 
 class GlobalState {
-    pub files: Map<String, *mut FileState>,
-    pub transpile_states: Map<String, TranspileState>,
-    pub included_from: Map<String, *mut FileState>,
-    pub external: Map<String, String>,
-    pub modules: Map<String, String>,
-    pub enum_constants: Map<String, String>,
-    pub pending: Vector<PendingMacro>,
+    pub files = Map<String, *mut FileState>(),
+    pub transpile_states = Map<String, TranspileState>(),
+    pub included_from = Map<String, *mut FileState>(),
+    pub external = Map<String, String>(),
+    pub modules = Map<String, String>(),
+    pub enum_constants = Map<String, String>(),
+    pub pending = Vector<PendingMacro>(),
     pub translation_unit: CXTranslationUnit = null,
-    pub output_directory: String,
-    pub root_directory: String,
-    pub last_anonymous_enum: CXCursor
+    pub output_directory = String(),
+    pub root_directory = String(),
+    pub last_anonymous_enum: CXCursor = clang_getNullCursor()
 }
 
 fn EnsureBlankLine(string: &mut String) {
@@ -318,6 +318,10 @@ extern "C" {
 
         if value < 0 {
             expression = String::FromInteger(value);
+
+            if type_name.StartsWith('u') {
+                expression += "i" + type_name.SubString(1) + " as " + type_name;
+            }
         }
 
         expression = QualifyConstants(visitor_data->state, expression, visitor_data->name, type_name);
@@ -325,10 +329,6 @@ extern "C" {
 
         if !expression.Empty() {
             file_state->declarations += "    " + name + " = " + expression;
-
-            if type_name.StartsWith('u') && expression.StartsWith('-') {
-                file_state->declarations += " as " + type_name;
-            }
         } else {
             file_state->declarations += "    " + name;
         }
@@ -409,15 +409,15 @@ extern "C" {
 }
 
 class FunctionBodyData {
-    pub body: String,
-    pub valid: bool = true
+    pub body = String(),
+    pub valid = true
 }
 
 class StructVisitorData {
     pub state: *mut GlobalState,
     pub file_state: *mut FileState,
     pub name: String,
-    pub body: String,
+    pub body = String(),
     pub count: u64 = 0,
     pub bitfield_start: i64 = -1,
     pub bitfield_size: i64 = 0;
@@ -485,7 +485,7 @@ fn EmitEnum(state: *mut GlobalState, file_state: *mut FileState, cursor: CXCurso
 fn EmitRecord(state: *mut GlobalState, file_state: *mut FileState, cursor: CXCursor, name: &String) {
     if state->external.Has(name) {
         let module = state->external[name];
-        if !file_state->imports.Contains(module) { file_state->imports.PushBack(module); }
+        file_state->imports.Insert(module);
         return;
     }
 
@@ -790,8 +790,7 @@ fn EvaluateMacros(state: *mut GlobalState, header: &String, clang_args: &Vector<
         source += "static const __auto_type zirgen_value_" + String::FromInteger(i as u64) + " = (" + state->pending[i].name + ");\n";
     }
 
-    let mut unsaved: CXUnsavedFile;
-    (unsaved.Filename, unsaved.Contents, unsaved.Length) = (probe.Data(), source.Data(), source.Length() as u32);
+    let mut unsaved = CXUnsavedFile { Filename: probe.Data(), Contents: source.Data(), Length: source.Length() as u32 };
     let index = clang_createIndex(0, 0);
     let unit = clang_parseTranslationUnit(index, probe.Data(), clang_args.Data(), clang_args.Length() as i32, &mut unsaved, 1, CXTranslationUnit_Flags::CXTranslationUnit_None as u32);
 
@@ -1057,7 +1056,7 @@ extern "C" {
                     let module = ModuleOf(state, path);
 
                     if !module.Empty() {
-                        if !file_state->imports.Contains(module) { file_state->imports.PushBack(module); }
+                        file_state->imports.Insert(module);
                     } else if extension == ".def" || extension == ".inc" {
                         if !state->included_from.Has(path) {
                             state->included_from[path] = file_state;
@@ -1278,7 +1277,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
     let input = args[1];
     let mut output_directory = String();
     let mut ignored_files = Vector<String>();
-    let mut state: GlobalState;
+    let mut state = GlobalState();
     let mut i: usize = 2;
 
     while i < args.Length() {
@@ -1412,9 +1411,12 @@ fn Main(args: &mut Vector<String>) -> i32 {
         if !file_state->imports.Empty() {
             content += "#[include ";
 
-            for j in 0..file_state->imports.Length() {
-                if j > 0 { content += ", "; }
-                content += "\"" + file_state->imports[j] + "\"";
+            let mut first = true;
+
+            for module in file_state->imports {
+                if !first { content += ", "; }
+                content += "\"" + module + "\"";
+                first = false;
             }
 
             content += " : *]\n";

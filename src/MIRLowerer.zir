@@ -14,28 +14,35 @@
  * limitations under the License.
  */
 
-#[include "std/map", "std/arena", "src/HIR.zir", "src/MIR.zir", "src/Mangler.zir", "src/ABI.zir" : *]
+#[include "std/map", "std/set", "std/arena", "src/HIR.zir", "src/MIR.zir", "src/MIRInitialization.zir", "src/Mangler.zir", "src/ABI.zir" : *]
 
 class MIRLowerer {
-    pub context: MIRContext,
-    builder: MIRBuilder,
+    pub context = MIRContext(),
+    builder: MIRBuilder = undefined,
     target_info: TargetInfo,
-    bindings: Map<*HIRIdentifierPattern, *MIRValue>,
-    parameters: Map<*HIRDeclaration, *MIRValue>,
-    temporaries: Map<*HIRExpression, *MIRValue>,
-    namespaces: Vector<String>,
-    strings: Map<String, *MIRStaticDeclaration>,
-    vtables: Map<*HIRDeclaration, *mut MIRStaticDeclaration>,
-    declarations: Map<*HIRDeclaration, *mut MIRTypedDeclaration>,
-    types: Map<*HIRType, *mut MIRTypedDeclaration>,
-    runtime_functions: Map<String, *MIRFunctionDeclaration>,
-    break_blocks: Vector<*mut MIRBlock>,
-    continue_blocks: Vector<*mut MIRBlock>,
-    break_destinations: Vector<*MIRValue>,
-    indirect_return: *MIRValue,
-    current_return: *HIRType,
-    return_abi: ABIValue,
-    module: *mut MIRModule;
+    bindings = Map<*HIRIdentifierPattern, *MIRValue>(),
+    parameters = Map<*HIRDeclaration, *MIRValue>(),
+    temporaries = Map<*HIRExpression, *MIRValue>(),
+    namespaces = Vector<String>(),
+    strings = Map<String, *MIRStaticDeclaration>(),
+    vtables = Map<*HIRDeclaration, *mut MIRStaticDeclaration>(),
+    declarations = Map<*HIRDeclaration, *mut MIRTypedDeclaration>(),
+    types = Map<*HIRType, *mut MIRTypedDeclaration>(),
+    runtime_functions = Map<String, *MIRFunctionDeclaration>(),
+    break_blocks = Vector<*mut MIRBlock>(),
+    continue_blocks = Vector<*mut MIRBlock>(),
+    break_destinations = Vector<*MIRValue>(),
+    indirect_return: *MIRValue = null,
+    current_return: *HIRType = null,
+    return_abi = ABIValue(),
+    initialization_places = Vector<*MIRInitializationPlace>(),
+    initialization_markers = Vector<*MIRInitializationMarker>(),
+    tracked_bindings = Map<*HIRIdentifierPattern, usize>(),
+    tracked_fields = Map<*HIRFieldDeclaration, usize>(),
+    constructor_this: *HIRDeclaration = null,
+    default_fields = Map<*HIRFieldDeclaration, bool>(),
+    field_instance = false,
+    module: *mut MIRModule = null;
 
     MIRLowerer(&mut this, target_info: &TargetInfo) {
         this.target_info = target_info;
@@ -45,6 +52,13 @@ class MIRLowerer {
         this.module = this.context.arena.New<MIRModule>();
         this.builder = MIRBuilder(&mut this.context, this.module);
         this.LowerModule(module);
+
+        for (field, redundant) in this.default_fields {
+            if redundant {
+                Logger::Log("The default value of field '" + field->name + "' is never used, every constructor initializes it.", field->initializer, LogSeverity::Warning);
+            }
+        }
+
         this.AnnotatePackedAccesses();
         this.module
     }
@@ -479,6 +493,25 @@ class MIRLowerer {
             }
         }
 
+        let constructor = (!function->uninitialized_fields.Empty() || !function->default_fields.Empty()) && !function->parameters.Empty();
+
+        if constructor {
+            this.constructor_this = function->parameters[0];
+
+            for field in function->uninitialized_fields {
+                this.tracked_fields[field] = this.TrackPlace(field->name, true, field->_type);
+            }
+
+            for field in function->default_fields {
+                let probe = this.context.arena.New<MIRInitializationPlace>(field->name, true, null as *MIRValue);
+                probe->probe = true;
+                this.initialization_places.PushBack(probe);
+                let place = this.initialization_places.Length() - 1;
+                this.tracked_fields[field] = place;
+                this.MarkInitialization(MIRInitializationEvent::Initialize, place, null);
+            }
+        }
+
         this.LowerBlockExpression(function->body, null);
 
         if !this.builder.GetCurrentBlock()->HasTerminator() {
@@ -489,9 +522,101 @@ class MIRLowerer {
             }
         }
 
+        if !this.initialization_places.Empty() {
+            let type_name = if constructor { function->parameters[0]->_type->Pointee().Name() } else { String() };
+            let mut analysis = MIRInitializationAnalysis();
+            analysis.Run(this.builder.GetCurrentFunction(), this.initialization_places, this.initialization_markers, constructor, type_name, function->node);
+
+            for field in function->default_fields {
+                let place = this.tracked_fields[field];
+                let redundant = place < analysis.redundant.Length() && analysis.redundant[place];
+                let previous = this.default_fields.Get(field, true);
+                this.default_fields[field] = previous && redundant;
+            }
+        }
+
         this.temporaries.Clear();
         this.parameters.Clear();
         this.bindings.Clear();
+        this.initialization_places.Clear();
+        this.initialization_markers.Clear();
+        this.tracked_bindings.Clear();
+        this.tracked_fields.Clear();
+        this.constructor_this = null;
+    }
+
+    fn TrackPlace(&mut this, name: String, field: bool, _type: *HIRType) -> usize {
+        let mut flag: *MIRValue = null;
+
+        if _type->HasSpecialMembers() && !_type->IsTrivial() {
+            let boolean = this.context.IntegerType(1);
+            flag = this.builder.BuildAlloca(name + ".initialized", boolean);
+            this.builder.BuildStore(this.builder.ConstantInteger(0, boolean), flag);
+        }
+
+        this.initialization_places.PushBack(this.context.arena.New<MIRInitializationPlace>(name, field, flag));
+        this.initialization_places.Length() - 1
+    }
+
+    fn MarkInitialization(&mut this, event: MIRInitializationEvent, place: usize, node: *ASTNode) {
+        let block = this.builder.GetCurrentBlock();
+        if block == null { return; }
+        this.initialization_markers.PushBack(this.context.arena.New<MIRInitializationMarker>(block, event, place, node));
+    }
+
+    fn MarkInitialized(&mut this, place: usize) {
+        let flag = this.initialization_places[place]->flag;
+
+        if flag != null {
+            this.builder.BuildStore(this.builder.ConstantInteger(1, this.context.IntegerType(1)), flag);
+        }
+
+        this.MarkInitialization(MIRInitializationEvent::Initialize, place, null);
+    }
+
+    fn IsConstructorThis(&this, expression: *HIRExpression) -> bool {
+        if this.constructor_this == null || expression->kind != HIRExpressionKind::Unary || (expression as *HIRUnaryExpression)->kind != HIRUnaryKind::Dereference { return false; }
+        let reference = (expression as *HIRUnaryExpression)->operand;
+        reference->kind == HIRExpressionKind::DeclarationReference && (reference as *HIRDeclarationReference)->declaration as *HIRDeclaration == this.constructor_this
+    }
+
+    fn MarkEscape(&mut this, declaration: *HIRDeclaration) {
+        if this.constructor_this == null || declaration != this.constructor_this { return; }
+
+        if this.field_instance {
+            this.field_instance = false;
+            return;
+        }
+
+        for place in 0..this.initialization_places.Length() {
+            if this.initialization_places[place]->probe {
+                this.MarkInitialization(MIRInitializationEvent::Use, place, null);
+            }
+        }
+    }
+
+    fn TrackedPlace(&this, expression: *HIRExpression) -> usize {
+        match expression->kind {
+            HIRExpressionKind::BindingReference => this.tracked_bindings.Get((expression as *HIRBindingReference)->binding, MIR_NO_PLACE),
+            HIRExpressionKind::FieldAccess => {
+                if this.constructor_this == null { return MIR_NO_PLACE; }
+                let access = expression as *HIRFieldAccessExpression;
+                let instance = access->instance;
+                if instance->kind != HIRExpressionKind::Unary || (instance as *HIRUnaryExpression)->kind != HIRUnaryKind::Dereference { return MIR_NO_PLACE; }
+                let reference = (instance as *HIRUnaryExpression)->operand;
+                if reference->kind != HIRExpressionKind::DeclarationReference || (reference as *HIRDeclarationReference)->declaration as *HIRDeclaration != this.constructor_this { return MIR_NO_PLACE; }
+                this.tracked_fields.Get(access->field, MIR_NO_PLACE)
+            },
+            _ => MIR_NO_PLACE
+        }
+    }
+
+    fn LowerTrackedPlace(&mut this, expression: *HIRExpression) -> *MIRValue {
+        if expression->kind == HIRExpressionKind::BindingReference {
+            this.bindings.Get((expression as *HIRBindingReference)->binding, null)
+        } else {
+            this.LowerFieldAccessPlace(expression as *HIRFieldAccessExpression)
+        }
     }
 
     fn LowerClassDeclarationFirstPass(&mut this, _class: *HIRClassDeclaration) {
@@ -772,14 +897,21 @@ class MIRLowerer {
         }
 
         let mut outputs = Vector<*MIRAssemblyOperand>();
+        let mut initialized = Vector<usize>();
 
         for output in assembly->outputs {
-            let value = this.LowerPlaceExpression(output->expression);
+            let tracked = this.TrackedPlace(output->expression);
+            let value = if tracked != MIR_NO_PLACE { this.LowerTrackedPlace(output->expression) } else { this.LowerPlaceExpression(output->expression) };
             if value == null { continue; }
             outputs.PushBack(this.builder.BuildAssemblyOperand(output->name, value));
+            if tracked != MIR_NO_PLACE { initialized.PushBack(tracked); }
         }
 
         this.builder.BuildAssembly(assembly->_volatile, assembly->text, inputs, outputs, assembly->clobbers);
+
+        for place in initialized {
+            this.MarkInitialized(place);
+        }
     }
 
     fn EnsureReachable(&mut this) {
@@ -1078,7 +1210,7 @@ class MIRLowerer {
             return false;
         }
 
-        let mask = if width >= 64 { -1 as HostUnsigned } else { ((1 as HostUnsigned) << (width as HostUnsigned)) - 1 };
+        let mask = if width >= 64 { (-1 as HostSigned) as HostUnsigned } else { ((1 as HostUnsigned) << (width as HostUnsigned)) - 1 };
         let masked = (value as *MIRConstantInteger)->value & mask;
         if masked >= 0x80000000 { return false; }
         values.PushBack(masked);
@@ -1112,13 +1244,13 @@ class MIRLowerer {
         let merge_block = this.builder.BuildBlock("match.merge".ToString());
         let default_block = if fallback != null { this.builder.BuildBlock("match.default".ToString()) } else if _match->IsExhaustive() { this.builder.BuildBlock("match.unreachable".ToString()) } else { merge_block };
         let switch = this.builder.BuildSwitch(value, default_block);
-        let mut seen = Vector<HostUnsigned>();
+        let mut seen = Set<HostUnsigned>();
 
         for i in 0..arm_values.Length() {
-            let mut fresh = Vector<HostUnsigned>();
+            let mut fresh = Set<HostUnsigned>();
 
             for case_value in arm_values[i] {
-                if !seen.Contains(case_value) && !fresh.Contains(case_value) { fresh.PushBack(case_value); }
+                if !seen.Has(case_value) { fresh.Insert(case_value); }
             }
 
             if fresh.Empty() { continue; }
@@ -1127,7 +1259,7 @@ class MIRLowerer {
 
             for case_value in fresh {
                 switch->AddCase(case_value, body_block);
-                seen.PushBack(case_value);
+                seen.Insert(case_value);
             }
 
             this.builder.SetCurrentBlock(body_block);
@@ -1366,10 +1498,18 @@ class MIRLowerer {
         } else {
             match expression->kind {
                 HIRExpressionKind::BindingReference => {
-                    return this.bindings.Get((expression as *HIRBindingReference)->binding, null);
+                    let reference = expression as *HIRBindingReference;
+                    let place = this.tracked_bindings.Get(reference->binding, MIR_NO_PLACE);
+
+                    if place != MIR_NO_PLACE {
+                        this.MarkInitialization(MIRInitializationEvent::Use, place, reference->node);
+                    }
+
+                    return this.bindings.Get(reference->binding, null);
                 },
                 HIRExpressionKind::DeclarationReference => {
                     let declaration = (expression as *HIRDeclarationReference)->declaration;
+                    this.MarkEscape(declaration);
 
                     if this.declarations.Has(declaration) {
                         return this.builder.ReferenceDeclaration(this.declarations[declaration]);
@@ -1447,6 +1587,7 @@ class MIRLowerer {
     fn LowerExpression(&mut this, expression: *HIRExpression) -> *MIRValue {
         if expression->kind == HIRExpressionKind::DeclarationReference {
             let declaration = (expression as *HIRDeclarationReference)->declaration;
+            this.MarkEscape(declaration);
 
             if declaration->kind == HIRDeclarationKind::Parameter && !(declaration as *HIRParameterDeclaration)->addressable && !this.IsAggregate((declaration as *HIRParameterDeclaration)->_type) {
                 return this.parameters.Get(declaration, null);
@@ -1501,6 +1642,7 @@ class MIRLowerer {
                 this.builder.BuildCast("string.cast".ToString(), MIRCastKind::Bitcast, reference, _type)
             },
             HIRLiteralKind::Null => this.builder.ConstantNull(_type),
+            HIRLiteralKind::Undef => this.builder.ConstantUndef(_type),
             _ => null
         }
     }
@@ -1614,7 +1756,44 @@ class MIRLowerer {
         this.builder.ConstantInteger(value as HostUnsigned, this.LowerType((intrinsic as *HIRExpression)->_type))
     }
 
+    fn IsUndef(&this, expression: *HIRExpression) -> bool {
+        expression->kind == HIRExpressionKind::Literal && (expression as *HIRLiteral)->kind == HIRLiteralKind::Undef
+    }
+
     fn LowerAssignmentExpression(&mut this, assignment: *HIRAssignmentExpression) -> *MIRValue {
+        let tracked = this.TrackedPlace(assignment->left);
+
+        if this.IsUndef(assignment->right) {
+            if tracked != MIR_NO_PLACE {
+                this.MarkInitialized(tracked);
+            } else if this.LowerPlaceExpression(assignment->left) == null {
+                return null;
+            }
+
+            return this.UnitConstant();
+        }
+
+        if tracked != MIR_NO_PLACE {
+            let value = this.LowerExpression(assignment->right);
+            if value == null { return null; }
+
+            if assignment->drop != null {
+                this.LowerExpression(assignment->drop);
+            }
+
+            let place = this.LowerTrackedPlace(assignment->left);
+            if place == null { return null; }
+            this.builder.BuildStore(value, place);
+
+            if assignment->defaulting {
+                this.MarkInitialization(MIRInitializationEvent::Uninitialize, tracked, null);
+            } else {
+                this.MarkInitialized(tracked);
+            }
+
+            return this.UnitConstant();
+        }
+
         let place = this.LowerPlaceExpression(assignment->left);
         let value = this.LowerExpression(assignment->right);
         if place == null || value == null { return null; }
@@ -1750,11 +1929,27 @@ class MIRLowerer {
     }
 
     fn LowerDestructorExpression(&mut this, destructor: *HIRDestructorExpression) -> *MIRValue {
-        let instance = this.LowerExpression(destructor->instance);
+        let mut tracked = MIR_NO_PLACE;
+        let target = destructor->instance;
+
+        if target->kind == HIRExpressionKind::Unary && (target as *HIRUnaryExpression)->kind == HIRUnaryKind::AddressOf {
+            tracked = this.TrackedPlace((target as *HIRUnaryExpression)->operand);
+        }
+
+        let instance = if tracked != MIR_NO_PLACE { this.LowerTrackedPlace((target as *HIRUnaryExpression)->operand) } else { this.LowerExpression(target) };
         if instance == null { return null; }
         let mut callee = this.LowerExpression(destructor->callee);
         if callee == null { return null; }
         let _type: *HIRType = destructor->instance->_type->Pointee();
+        let flag = if tracked != MIR_NO_PLACE { this.initialization_places[tracked]->flag } else { null };
+        let mut continue_block: *mut MIRBlock = null;
+
+        if flag != null {
+            let drop_block = this.builder.BuildBlock("drop".ToString());
+            continue_block = this.builder.BuildBlock("drop.continue".ToString());
+            this.builder.BuildConditionalBranch(this.builder.BuildLoad("drop.flag".ToString(), flag), drop_block, continue_block);
+            this.builder.SetCurrentBlock(drop_block);
+        }
 
         if destructor->dynamic && this.IsPolymorphic(_type) {
             callee = this.LowerVirtualCallee(instance, _type, 0, callee->_type);
@@ -1763,6 +1958,13 @@ class MIRLowerer {
         let mut arguments = Vector<*MIRValue>();
         arguments.PushBack(instance);
         this.builder.BuildCall("destructor".ToString(), callee, arguments);
+
+        if continue_block != null {
+            this.builder.BuildStore(this.builder.ConstantInteger(0, this.context.IntegerType(1)), flag);
+            this.builder.BuildBranch(continue_block);
+            this.builder.SetCurrentBlock(continue_block);
+        }
+
         this.UnitConstant()
     }
 
@@ -2174,7 +2376,20 @@ class MIRLowerer {
     }
 
     fn LowerFieldAccessExpression(&mut this, field_access: *HIRFieldAccessExpression) -> *MIRValue {
+        let place = this.TrackedPlace(field_access);
+
+        if place != MIR_NO_PLACE {
+            this.MarkInitialization(MIRInitializationEvent::Use, place, field_access->node);
+        }
+
+        this.LowerFieldAccessPlace(field_access)
+    }
+
+    fn LowerFieldAccessPlace(&mut this, field_access: *HIRFieldAccessExpression) -> *MIRValue {
+        let previous = this.field_instance;
+        this.field_instance = this.IsConstructorThis(field_access->instance);
         let instance = this.LowerPlaceExpression(field_access->instance);
+        this.field_instance = previous;
         if instance == null { return null; }
         let field_type = this.context.PointerType(this.LowerType(field_access->_type));
         this.builder.BuildStructGEP("field.access".ToString(), instance, field_access->field->index as u32 + this.VPtrOffset(field_access->instance->_type), field_type)
@@ -2636,7 +2851,18 @@ class MIRLowerer {
                 let alloca = this.builder.BuildAlloca(identifier->name, _type);
                 this.bindings[identifier] = alloca;
 
-                if identifier->value != null {
+                if identifier->value == null {
+                    let mut place = this.tracked_bindings.Get(identifier, MIR_NO_PLACE);
+
+                    if place == MIR_NO_PLACE {
+                        place = this.TrackPlace(identifier->name, false, identifier->_type);
+                        this.tracked_bindings[identifier] = place;
+                    } else if this.initialization_places[place]->flag != null {
+                        this.builder.BuildStore(this.builder.ConstantInteger(0, this.context.IntegerType(1)), this.initialization_places[place]->flag);
+                    }
+
+                    this.MarkInitialization(MIRInitializationEvent::Uninitialize, place, null);
+                } else if !this.IsUndef(identifier->value) {
                     this.LowerExpressionTo(identifier->value, alloca);
                 }
             },
