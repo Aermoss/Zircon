@@ -2672,32 +2672,15 @@ class HIRLowerer {
                 this.LowerLetStatement(statement as *ASTLetStatement);
             },
             ASTStatementKind::Expression => {
-                let expression = (statement as *ASTExpressionStatement)->expression;
+                let expression = this.LowerExpression((statement as *ASTExpressionStatement)->expression);
 
-                if expression->kind == ASTExpressionKind::Assignment {
-                    let mut assignment = expression as *ASTAssignmentExpression;
-
-                    while assignment != null {
-                        let expression = this.LowerAssignmentExpression(assignment);
-
-                        if expression != null {
-                            this.builder.BuildExpressionStatement(expression);
-                        } else {
-                            this.MarkErroneous();
-                        }
-
-                        this.BuildTemporaryDestructors(null);
-                        assignment = assignment->next;
-                    }
+                if expression != null {
+                    this.builder.BuildExpressionStatement(expression);
                 } else {
-                    let expression = this.LowerExpression(expression);
-
-                    if expression != null {
-                        this.builder.BuildExpressionStatement(expression);
-                    } else {
-                        this.MarkErroneous();
-                    } this.BuildTemporaryDestructors(null);
+                    this.MarkErroneous();
                 }
+
+                this.BuildTemporaryDestructors(null);
             },
             ASTStatementKind::Assembly => {
                 this.LowerAssemblyStatement(statement as *ASTAssemblyStatement);
@@ -2769,6 +2752,13 @@ class HIRLowerer {
             initializer = this.LowerExpectedExpression(_let->initializer, _type);
             if initializer == null { return; }
 
+            if !_let->assignees.Empty() {
+                let target = this.DestructuringTarget(_let, initializer->_type);
+                if target == null { return; }
+                initializer = this.Coerce(initializer, target);
+                if initializer == null { return; }
+            }
+
             if _type != null {
                 let original_type = initializer->_type;
                 initializer = this.Coerce(initializer, _type);
@@ -2787,8 +2777,20 @@ class HIRLowerer {
         if pattern == null { return; }
 
         if !pattern->IsIrrefutable() {
-            Logger::Log("A refutable pattern cannot be used in a 'let' statement.", _let->pattern, LogSeverity::Error);
+            Logger::Log(if _let->parameter { "A refutable pattern cannot be used as a function parameter." } else { "A refutable pattern cannot be used in a 'let' statement." }, _let->pattern, LogSeverity::Error);
             return;
+        }
+
+        if pattern->kind == HIRPatternKind::Wildcard && initializer != null {
+            let discarded = this.Coerce(initializer);
+            if discarded == null { return; }
+            this.builder.BuildExpressionStatement(discarded);
+            this.BuildTemporaryDestructors(null);
+            return;
+        }
+
+        if initializer == null {
+            this.MarkDeferred(pattern);
         }
 
         let statement = this.builder.BuildLetStatement(pattern, _type, initializer);
@@ -2796,6 +2798,17 @@ class HIRLowerer {
 
         if initializer != null {
             this.BuildTemporaryDestructors(null);
+        }
+    }
+
+    fn MarkDeferred(&mut this, pattern: *HIRPattern) {
+        match pattern->kind {
+            HIRPatternKind::Identifier => { (pattern as *mut HIRIdentifierPattern)->deferred = true; },
+            HIRPatternKind::Tuple => { for child in (pattern as *HIRTuplePattern)->patterns { this.MarkDeferred(child); } },
+            HIRPatternKind::Array => { for child in (pattern as *HIRArrayPattern)->patterns { this.MarkDeferred(child); } },
+            HIRPatternKind::Structure => { for child in (pattern as *HIRStructurePattern)->patterns { this.MarkDeferred(child); } },
+            HIRPatternKind::Field => { this.MarkDeferred((pattern as *HIRFieldPattern)->pattern); },
+            _ => {}
         }
     }
 
@@ -3219,7 +3232,8 @@ class HIRLowerer {
             ASTExpressionKind::Literal => this.LowerLiteral(expression as *ASTLiteral),
             ASTExpressionKind::Path => {
                 let path = (expression as *ASTPathExpression)->path;
-                let symbols = this.scope_manager.Resolve(path, false);
+                let hidden = !path->absolute && path->segments.Length() == 1 && path->segments[0].name.StartsWith('<');
+                let symbols = this.scope_manager.Resolve(path, hidden);
                 if symbols.Empty() { return null; }
 
                 for symbol in symbols {
@@ -3333,6 +3347,10 @@ class HIRLowerer {
             ASTExpressionKind::Break => this.LowerBreakExpression(expression as *ASTBreakExpression),
             ASTExpressionKind::Continue => this.LowerContinueExpression(expression as *ASTContinueExpression),
             ASTExpressionKind::Try => this.LowerTryExpression(expression as *ASTTryExpression),
+            ASTExpressionKind::Range => {
+                Logger::Log("'..' can only be used in a range, a slice or a destructuring assignment.", expression, LogSeverity::Error);
+                null
+            },
             _ => {
                 Logger::Log("Unknown expression '" + expression->kind.ToString() + "'.", expression, LogSeverity::Error);
                 null
@@ -3538,6 +3556,11 @@ class HIRLowerer {
             },
             ASTLiteralKind::Structure => {
                 let structure = literal as *ASTStructureLiteral;
+
+                if structure->rest {
+                    Logger::Log("'..' without a base value can only be used in a destructuring assignment.", literal, LogSeverity::Error);
+                    return null;
+                }
 
                 if structure->target->kind != ASTExpressionKind::Path {
                     Logger::Log("Structure literal target must be a path.", literal, LogSeverity::Error);
@@ -3788,7 +3811,359 @@ class HIRLowerer {
         this.builder.UndefLiteral(_type)
     }
 
+    fn IsDestructuringAssignee(&this, expression: *ASTExpression) -> bool {
+        if expression->kind != ASTExpressionKind::Literal { return false; }
+        let kind = (expression as *ASTLiteral)->kind;
+        kind == ASTLiteralKind::Tuple || kind == ASTLiteralKind::Structure || (kind == ASTLiteralKind::Array && (expression as *ASTArrayLiteral)->count == null)
+    }
+
+    fn IsRestExpression(&this, expression: *ASTExpression) -> bool {
+        expression->kind == ASTExpressionKind::Range && (expression as *ASTRangeExpression)->start == null && (expression as *ASTRangeExpression)->end == null
+    }
+
+    fn SimpleName(&this, expression: *ASTExpression) -> String {
+        if expression->kind != ASTExpressionKind::Path { return String(); }
+        let path = (expression as *ASTPathExpression)->path;
+        if path->absolute || path->segments.Length() != 1 || !path->segments[0].types.Empty() { return String(); }
+        path->segments[0].name
+    }
+
+    fn AssigneePattern(&mut this, assignee: *ASTExpression, places: &mut Vector<(*ASTExpression, String)>) -> *ASTPattern {
+        if this.SimpleName(assignee) == "_" {
+            return this.context.arena.New<ASTWildcardPattern>(assignee->span);
+        }
+
+        if this.IsRestExpression(assignee) {
+            Logger::Log("'..' can only be used as an element of a tuple or an array in a destructuring assignment.", assignee, LogSeverity::Error);
+            return null;
+        }
+
+        if !this.IsDestructuringAssignee(assignee) {
+            let name = "<assign." + String::FromInteger(places.Length() as HostUnsigned) + ">";
+            places.PushBack((assignee, name));
+            return this.context.arena.New<ASTIdentifierPattern>(name, false, false, assignee->span);
+        }
+
+        let literal = assignee as *ASTLiteral;
+
+        if literal->kind == ASTLiteralKind::Tuple || literal->kind == ASTLiteralKind::Array {
+            let elements = if literal->kind == ASTLiteralKind::Tuple { &(literal as *ASTTupleLiteral)->elements } else { &(literal as *ASTArrayLiteral)->elements };
+            let mut patterns = Vector<*ASTPattern>();
+
+            for element in elements {
+                let pattern = if this.IsRestExpression(element) { this.context.arena.New<ASTRestPattern>(element->span) as *ASTPattern } else { this.AssigneePattern(element, places) };
+                if pattern == null { return null; }
+                patterns.PushBack(pattern);
+            }
+
+            if literal->kind == ASTLiteralKind::Tuple {
+                let tuple = this.context.arena.New<ASTTuplePattern>(assignee->span);
+                tuple->patterns = patterns;
+                return tuple;
+            }
+
+            let array = this.context.arena.New<ASTArrayPattern>(assignee->span);
+            array->patterns = patterns;
+            return array;
+        }
+
+        let structure = literal as *ASTStructureLiteral;
+
+        if structure->base != null {
+            Logger::Log("A destructuring assignment cannot have a base value, use '..' to ignore the remaining fields.", structure->base, LogSeverity::Error);
+            return null;
+        }
+
+        if structure->target->kind != ASTExpressionKind::Path {
+            Logger::Log("Structure literal target must be a path.", assignee, LogSeverity::Error);
+            return null;
+        }
+
+        let pattern = this.context.arena.New<ASTStructurePattern>((structure->target as *ASTPathExpression)->path, assignee->span);
+
+        for name in structure->order {
+            let value = structure->fields.Get(name, null);
+            let field = this.AssigneePattern(value, places);
+            if field == null { return null; }
+            pattern->patterns.PushBack(this.context.arena.New<ASTFieldPattern>(name, field, value->span));
+        }
+
+        if structure->rest {
+            pattern->patterns.PushBack(this.context.arena.New<ASTRestPattern>(assignee->span));
+        }
+
+        pattern
+    }
+
+    fn DestructuringTarget(&mut this, _let: *ASTLetStatement, _type: *HIRType) -> *HIRType {
+        let mut types = Vector<*HIRType>();
+        let temporaries = this.temporaries.Length();
+
+        for assignee in _let->assignees {
+            let place = this.ImplicitDereference(this.LowerExpression(assignee));
+            if place == null { this.temporaries.Resize(temporaries); return null; }
+            types.PushBack(place->_type);
+        }
+
+        this.temporaries.Resize(temporaries);
+        let mut index = 0usize;
+        this.DestructuringTarget(_let->pattern, _type, types, index)
+    }
+
+    fn DestructuringTarget(&mut this, pattern: *ASTPattern, _type: *HIRType, types: &Vector<*HIRType>, index: &mut usize) -> *HIRType {
+        match pattern->kind {
+            ASTPatternKind::Identifier => {
+                let place = types[index];
+                index += 1;
+                place
+            },
+            ASTPatternKind::Tuple => {
+                let patterns = &(pattern as *ASTTuplePattern)->patterns;
+
+                if !_type->IsTuple() {
+                    for element in patterns { this.DestructuringTarget(element, _type, types, index); }
+                    return _type;
+                }
+
+                let mut elements = (_type as *HIRTupleType)->elements;
+                let mut rest = patterns.Length();
+
+                for i in 0..patterns.Length() {
+                    if patterns[i]->kind == ASTPatternKind::Rest { rest = i; }
+                }
+
+                for i in 0..patterns.Length() {
+                    if i == rest { continue; }
+                    let position = if i < rest { i } else { elements.Length() + i - patterns.Length() };
+
+                    if position < elements.Length() {
+                        elements[position] = this.DestructuringTarget(patterns[i], elements[position], types, index);
+                    } else {
+                        this.DestructuringTarget(patterns[i], _type, types, index);
+                    }
+                }
+
+                this.context.TupleType(elements)
+            },
+            ASTPatternKind::Array => {
+                let mut element: *HIRType = null;
+
+                for child in (pattern as *ASTArrayPattern)->patterns {
+                    if child->kind == ASTPatternKind::Rest { continue; }
+                    let mut child_target = _type;
+                    if _type->IsArray() { child_target = _type->Element(); }
+                    let child_type = this.DestructuringTarget(child, child_target, types, index);
+                    if element == null { element = child_type; }
+                }
+
+                if element == null || !_type->IsArray() { return _type; }
+                this.context.ArrayType(element, _type->Length())
+            },
+            ASTPatternKind::Structure => {
+                for field in (pattern as *ASTStructurePattern)->patterns {
+                    if field->kind == ASTPatternKind::Field {
+                        this.DestructuringTarget((field as *ASTFieldPattern)->pattern, _type, types, index);
+                    }
+                }
+
+                _type
+            },
+            _ => _type
+        }
+    }
+
+    fn FlattenAssignment(&this, left: *ASTExpression, right: *ASTExpression, pairs: &mut Vector<(*ASTExpression, *ASTExpression)>) {
+        if left->kind == ASTExpressionKind::Literal && right->kind == ASTExpressionKind::Literal {
+            let (left_kind, right_kind) = ((left as *ASTLiteral)->kind, (right as *ASTLiteral)->kind);
+            let tuples = left_kind == ASTLiteralKind::Tuple && right_kind == ASTLiteralKind::Tuple;
+            let arrays = left_kind == ASTLiteralKind::Array && right_kind == ASTLiteralKind::Array && (left as *ASTArrayLiteral)->count == null && (right as *ASTArrayLiteral)->count == null;
+
+            if tuples || arrays {
+                let lefts = if tuples { &(left as *ASTTupleLiteral)->elements } else { &(left as *ASTArrayLiteral)->elements };
+                let rights = if tuples { &(right as *ASTTupleLiteral)->elements } else { &(right as *ASTArrayLiteral)->elements };
+                let (mut rest, mut rests) = (lefts.Length(), 0usize);
+
+                for i in 0..lefts.Length() {
+                    if this.IsRestExpression(lefts[i]) { (rest, rests) = (i, rests + 1); }
+                }
+
+                for element in rights {
+                    if this.IsRestExpression(element) { rests = 2; }
+                }
+
+                if (rests == 0 && lefts.Length() == rights.Length()) || (rests == 1 && rights.Length() + 1 >= lefts.Length()) {
+                    let tail = lefts.Length() - rest - (if rests == 1 { 1 } else { 0 });
+
+                    for i in 0..rights.Length() {
+                        if i < rest {
+                            this.FlattenAssignment(lefts[i], rights[i], pairs);
+                        } else if i >= rights.Length() - tail {
+                            this.FlattenAssignment(lefts[lefts.Length() - (rights.Length() - i)], rights[i], pairs);
+                        } else {
+                            pairs.PushBack((null, rights[i]));
+                        }
+                    }
+
+                    return;
+                }
+            }
+        }
+
+        pairs.PushBack((left, right));
+    }
+
+    fn IsLocalValue(&this, expression: *ASTExpression) -> bool {
+        let symbols = this.scope_manager.Resolve((expression as *ASTPathExpression)->path, true);
+        if symbols.Length() != 1 { return false; }
+        let symbol = symbols[0];
+
+        if symbol->kind == SymbolKind::Pattern {
+            let _type = (symbol->pattern as *HIRIdentifierPattern)->_type;
+            return _type != null && !_type->IsReference();
+        }
+
+        symbol->kind == SymbolKind::Declaration && symbol->declaration->kind == HIRDeclarationKind::Parameter && !(symbol->declaration as *HIRParameterDeclaration)->_type->IsReference()
+    }
+
+    fn IsDirectValue(&this, expression: *ASTExpression, names: &mut Set<String>) -> bool {
+        match expression->kind {
+            ASTExpressionKind::Literal => {
+                let kind = (expression as *ASTLiteral)->kind;
+                kind != ASTLiteralKind::Array && kind != ASTLiteralKind::Tuple && kind != ASTLiteralKind::Structure
+            },
+            ASTExpressionKind::Unary => (expression as *ASTUnaryExpression)->kind != ASTUnaryKind::Dereference && this.IsDirectValue((expression as *ASTUnaryExpression)->operand, names),
+            ASTExpressionKind::Cast => this.IsDirectValue((expression as *ASTCastExpression)->expression, names),
+            ASTExpressionKind::Path => {
+                let name = this.SimpleName(expression);
+                if name.Empty() || name == "this" || !this.IsLocalValue(expression) { return false; }
+                names.Insert(name);
+                true
+            },
+            _ => false
+        }
+    }
+
+    fn DirectPlaceRoot(&this, expression: *ASTExpression) -> String {
+        match expression->kind {
+            ASTExpressionKind::Path => {
+                let name = this.SimpleName(expression);
+                if name == "this" || (!name.Empty() && this.IsLocalValue(expression)) { name } else { String() }
+            },
+            ASTExpressionKind::MemberAccess => {
+                let access = expression as *ASTMemberAccessExpression;
+                if access->arrow || !access->types.Empty() { String() } else { this.DirectPlaceRoot(access->expression) }
+            },
+            ASTExpressionKind::TupleAccess => {
+                let access = expression as *ASTTupleAccessExpression;
+                if access->arrow { String() } else { this.DirectPlaceRoot(access->expression) }
+            },
+            _ => String()
+        }
+    }
+
+    fn IsDirectPlace(&this, expression: *HIRExpression) -> bool {
+        if expression->_type->IsReference() { return false; }
+
+        match expression->kind {
+            HIRExpressionKind::BindingReference => true,
+            HIRExpressionKind::DeclarationReference => (expression as *HIRDeclarationReference)->declaration->kind == HIRDeclarationKind::Parameter,
+            HIRExpressionKind::TupleAccess => this.IsDirectPlace((expression as *HIRTupleAccessExpression)->instance),
+            HIRExpressionKind::FieldAccess => {
+                let instance = (expression as *HIRFieldAccessExpression)->instance;
+
+                if instance->kind == HIRExpressionKind::Unary && (instance as *HIRUnaryExpression)->kind == HIRUnaryKind::Dereference {
+                    let operand = (instance as *HIRUnaryExpression)->operand;
+                    return operand->kind == HIRExpressionKind::DeclarationReference && (operand as *HIRDeclarationReference)->declaration->kind == HIRDeclarationKind::Parameter && (operand as *HIRDeclarationReference)->declaration->name == "this";
+                }
+
+                this.IsDirectPlace(instance)
+            },
+            _ => false
+        }
+    }
+
+    fn CanAssignDirectly(&mut this, pairs: &Vector<(*ASTExpression, *ASTExpression)>, valid: &mut bool) -> bool {
+        let (mut reads, mut roots) = (Set<String>(), Set<String>());
+
+        for pair in pairs {
+            if this.IsRestExpression(pair.1) || !this.IsDirectValue(pair.1, reads) { return false; }
+            if pair.0 == null || this.SimpleName(pair.0) == "_" { continue; }
+            if this.IsDestructuringAssignee(pair.0) || this.IsRestExpression(pair.0) { return false; }
+            let root = this.DirectPlaceRoot(pair.0);
+            if root.Empty() { return false; }
+            roots.Insert(root);
+        }
+
+        for root in roots {
+            if reads.Has(root) { return false; }
+        }
+
+        let temporaries = this.temporaries.Length();
+
+        for pair in pairs {
+            if pair.0 == null || this.SimpleName(pair.0) == "_" { continue; }
+            let place = this.LowerExpression(pair.0);
+            this.temporaries.Resize(temporaries);
+
+            if place == null {
+                valid = false;
+                return false;
+            }
+
+            if !this.IsDirectPlace(place) { return false; }
+        }
+
+        true
+    }
+
+    fn LowerDestructuringAssignment(&mut this, assignment: *ASTAssignmentExpression) -> *HIRExpression {
+        if assignment->kind != ASTAssignmentKind::Assign {
+            Logger::Log("Compound assignment cannot destructure, use '=' with a tuple, an array or a structure on the left.", assignment, LogSeverity::Error);
+            return null;
+        }
+
+        let block = this.context.arena.New<ASTBlockExpression>(assignment->span);
+        let mut pairs = Vector<(*ASTExpression, *ASTExpression)>();
+        let mut valid = true;
+
+        this.FlattenAssignment(assignment->left, assignment->right, pairs);
+
+        if this.CanAssignDirectly(pairs, valid) {
+            for pair in pairs {
+                if pair.0 == null || this.SimpleName(pair.0) == "_" { continue; }
+                let direct = this.context.arena.New<ASTAssignmentExpression>(ASTAssignmentKind::Assign, pair.0, pair.1, pair.0->span);
+                block->statements.PushBack(this.context.arena.New<ASTExpressionStatement>(direct, pair.0->span));
+            }
+        } else {
+            if !valid { return null; }
+            let mut places = Vector<(*ASTExpression, String)>();
+
+            for pair in pairs {
+                let start = places.Length();
+                let pattern = if pair.0 == null { this.context.arena.New<ASTWildcardPattern>(pair.1->span) as *ASTPattern } else { this.AssigneePattern(pair.0, places) };
+                if pattern == null { return null; }
+                let binding = this.context.arena.New<ASTLetStatement>(pattern, null, pair.1, null, pair.1->span);
+                for i in start..places.Length() { binding->assignees.PushBack(places[i].0); }
+                block->statements.PushBack(binding);
+            }
+
+            for place in places {
+                let path = this.context.arena.New<ASTPath>(false, place.0->span);
+                path->segments.PushBack(ASTPathSegment(place.1));
+                let value = this.context.arena.New<ASTPathExpression>(path, place.0->span);
+                let direct = this.context.arena.New<ASTAssignmentExpression>(ASTAssignmentKind::Assign, place.0, value, place.0->span);
+                block->statements.PushBack(this.context.arena.New<ASTExpressionStatement>(direct, place.0->span));
+            }
+        }
+
+        this.LowerExpression(block)
+    }
+
     fn LowerAssignmentExpression(&mut this, assignment: *ASTAssignmentExpression) -> *HIRExpression {
+        if this.IsDestructuringAssignee(assignment->left) {
+            return this.LowerDestructuringAssignment(assignment);
+        }
+
         let mut left = this.ImplicitDereference(this.LowerExpression(assignment->left));
         if left == null { return null; }
 
@@ -3797,7 +4172,9 @@ class HIRLowerer {
             return null;
         }
 
-        if !left->mutable {
+        let deferred = assignment->kind == ASTAssignmentKind::Assign && left->kind == HIRExpressionKind::BindingReference && (left as *HIRBindingReference)->binding->deferred;
+
+        if !left->mutable && !deferred {
             Logger::Log("Cannot assign to immutable value.", assignment, LogSeverity::Error);
             return null;
         }

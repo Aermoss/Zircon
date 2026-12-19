@@ -499,7 +499,7 @@ class MIRLowerer {
             this.constructor_this = function->parameters[0];
 
             for field in function->uninitialized_fields {
-                this.tracked_fields[field] = this.TrackPlace(field->name, true, field->_type);
+                this.tracked_fields[field] = this.TrackPlace(field->name, true, field->_type, false);
             }
 
             for field in function->default_fields {
@@ -545,7 +545,7 @@ class MIRLowerer {
         this.constructor_this = null;
     }
 
-    fn TrackPlace(&mut this, name: String, field: bool, _type: *HIRType) -> usize {
+    fn TrackPlace(&mut this, name: String, field: bool, _type: *HIRType, immutable: bool) -> usize {
         let mut flag: *MIRValue = null;
 
         if _type->HasSpecialMembers() && !_type->IsTrivial() {
@@ -554,7 +554,9 @@ class MIRLowerer {
             this.builder.BuildStore(this.builder.ConstantInteger(0, boolean), flag);
         }
 
-        this.initialization_places.PushBack(this.context.arena.New<MIRInitializationPlace>(name, field, flag));
+        let place = this.context.arena.New<MIRInitializationPlace>(name, field, flag);
+        place->immutable = immutable;
+        this.initialization_places.PushBack(place);
         this.initialization_places.Length() - 1
     }
 
@@ -565,13 +567,17 @@ class MIRLowerer {
     }
 
     fn MarkInitialized(&mut this, place: usize) {
+        this.MarkInitialized(place, null);
+    }
+
+    fn MarkInitialized(&mut this, place: usize, node: *ASTNode) {
         let flag = this.initialization_places[place]->flag;
 
         if flag != null {
             this.builder.BuildStore(this.builder.ConstantInteger(1, this.context.IntegerType(1)), flag);
         }
 
-        this.MarkInitialization(MIRInitializationEvent::Initialize, place, null);
+        this.MarkInitialization(MIRInitializationEvent::Initialize, place, node);
     }
 
     fn IsConstructorThis(&this, expression: *HIRExpression) -> bool {
@@ -1762,10 +1768,11 @@ class MIRLowerer {
 
     fn LowerAssignmentExpression(&mut this, assignment: *HIRAssignmentExpression) -> *MIRValue {
         let tracked = this.TrackedPlace(assignment->left);
+        let node = if assignment->left->kind == HIRExpressionKind::BindingReference { (assignment->left as *HIRBindingReference)->node } else { null as *ASTNode };
 
         if this.IsUndef(assignment->right) {
             if tracked != MIR_NO_PLACE {
-                this.MarkInitialized(tracked);
+                this.MarkInitialized(tracked, node);
             } else if this.LowerPlaceExpression(assignment->left) == null {
                 return null;
             }
@@ -1788,7 +1795,7 @@ class MIRLowerer {
             if assignment->defaulting {
                 this.MarkInitialization(MIRInitializationEvent::Uninitialize, tracked, null);
             } else {
-                this.MarkInitialized(tracked);
+                this.MarkInitialized(tracked, node);
             }
 
             return this.UnitConstant();
@@ -2855,7 +2862,7 @@ class MIRLowerer {
                     let mut place = this.tracked_bindings.Get(identifier, MIR_NO_PLACE);
 
                     if place == MIR_NO_PLACE {
-                        place = this.TrackPlace(identifier->name, false, identifier->_type);
+                        place = this.TrackPlace(identifier->name, false, identifier->_type, !identifier->mutable);
                         this.tracked_bindings[identifier] = place;
                     } else if this.initialization_places[place]->flag != null {
                         this.builder.BuildStore(this.builder.ConstantInteger(0, this.context.IntegerType(1)), this.initialization_places[place]->flag);

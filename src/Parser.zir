@@ -22,6 +22,7 @@ class Parser {
     tokens = Vector<Token>(),
     previous = SourceSpan { file: 0, start: 0, end: 0 },
     index: usize = 0,
+    parameter_patterns: usize = 0,
     type_arguments: usize = 0;
 
     fn New<T>(&mut this, args...) -> *mut T {
@@ -34,11 +35,6 @@ class Parser {
         if node != null && node->span.file == this.previous.file && this.previous.end > node->span.end {
             node->span.end = this.previous.end;
         }
-    }
-
-    fn Rewind(&mut this, index: usize) {
-        this.index = index;
-        this.previous = if index > 0 { this.tokens[index - 1].span } else { this.tokens[0].span };
     }
 
     fn ExpectedAt(&this, token: &Token) -> SourceSpan {
@@ -329,6 +325,10 @@ class Parser {
                 this.New<ASTUndefLiteral>(token.span)
             },
             TokenType::Identifier | TokenType::This | TokenType::Operator | TokenType::DoubleColon => this.New<ASTPathExpression>(this.ParsePath(), token.span),
+            TokenType::TwoDot if this.Peek(1)._type == TokenType::Comma || this.Peek(1)._type == TokenType::RightParen || this.Peek(1)._type == TokenType::RightBracket => {
+                this.Advance();
+                this.New<ASTRangeExpression>(null, null, token.span)
+            },
             TokenType::LeftBracket => {
                 this.Advance();
                 let array = this.New<ASTArrayLiteral>(token.span);
@@ -533,6 +533,8 @@ class Parser {
                             if this.Current()._type != TokenType::RightBrace {
                                 structure->base = this.ParseExpression();
                                 if structure->base == null { return null; }
+                            } else {
+                                structure->rest = true;
                             }
 
                             break;
@@ -544,6 +546,7 @@ class Parser {
                         let expression = this.ParseExpression();
                         if expression == null { return null; }
                         structure->fields[field_identifier.Text()] = expression;
+                        structure->order.PushBack(field_identifier.Text());
                         if !this.Match(TokenType::Comma) { break; }
                     }
 
@@ -938,6 +941,7 @@ class Parser {
                     if this.Current()._type == TokenType::Mut || this.Peek(1usize)._type == TokenType::Colon || this.Peek(1usize)._type == TokenType::LeftBracket {
                         let parameter = this.ParseParameter();
                         if parameter == null { return null; }
+                        if parameter->pattern != null && parameter->pattern->kind != ASTPatternKind::Wildcard { Logger::Log("Patterns are not allowed in parameters of a function type.", parameter->pattern, LogSeverity::Error); }
                         function->parameters.PushBack(parameter->_type);
                     } else {
                         let _type = this.ParseType();
@@ -1041,45 +1045,6 @@ class Parser {
                 statement
             },
             _ => {
-                let index = this.index;
-
-                if this.Peek(1)._type != TokenType::RightParen && this.Match(TokenType::LeftParen) {
-                    let mut current: *mut ASTAssignmentExpression = null;
-                    let mut root: *mut ASTAssignmentExpression = null;
-
-                    while root == null || this.Match(TokenType::Comma) {
-                        let _expression = this.ParseExpression();
-                        if _expression == null { return null; }
-                        let assignment = this.New<ASTAssignmentExpression>(ASTAssignmentKind::Assign, _expression, null, token.span);
-
-                        if root != null {
-                            current->next = assignment;
-                        } else {
-                            root = assignment;
-                        } current = assignment;
-                    }
-
-                    if root->next != null && this.Match(TokenType::RightParen) && this.Match(TokenType::Assign) {
-                        if !this.ExpectSuccess(TokenType::LeftParen) { return null; }
-                        current = root;
-
-                        while current != null {
-                            current->right = this.ParseExpression();
-                            if current->right == null { return null; }
-
-                            if current->next != null {
-                                if !this.ExpectSuccess(TokenType::Comma) { return null; }
-                            } current = current->next;
-                        }
-
-                        if !this.ExpectSuccess(TokenType::RightParen) { return null; }
-                        if !this.ExpectSuccess(TokenType::Semicolon) { return null; }
-                        return this.New<ASTExpressionStatement>(root, token.span);
-                    } else {
-                        this.Rewind(index);
-                    }
-                }
-
                 let left = this.ParseExpression();
                 if left == null { return null; }
                 let _operator = this.Current();
@@ -1659,15 +1624,56 @@ class Parser {
         if this.Current()._type == TokenType::LeftBrace {
             let body = this.ParseBlock();
             if body == null { return null; }
+            this.BindParameterPatterns(function, body);
             function->body = body;
         } else if !this.ExpectSuccess(TokenType::Semicolon) {
             return null;
         }
 
+        if function->body == null {
+            for parameter in function->parameters {
+                if parameter->pattern != null {
+                    Logger::Log("Patterns are not allowed in parameters of a function without a body.", parameter->pattern, LogSeverity::Error);
+                }
+            }
+        }
+
         function
     }
 
+    fn BindParameterPatterns(&mut this, function: *ASTFunctionDeclaration, body: *mut ASTBlockExpression) {
+        let mut index = 0usize;
+
+        for parameter in function->parameters {
+            if parameter->pattern == null { continue; }
+            let path = this.arena.New<ASTPath>(false, parameter->span);
+            path->segments.PushBack(ASTPathSegment(parameter->name));
+            let initializer = this.arena.New<ASTPathExpression>(path, parameter->span);
+            let binding = this.arena.New<ASTLetStatement>(parameter->pattern, null, initializer, null, parameter->pattern->span);
+            binding->parameter = true;
+            body->statements.Insert(index, binding);
+            index += 1;
+        }
+    }
+
     fn ParseParameter(&mut this) -> *ASTParameterDeclaration {
+        let start = this.Current();
+        let simple = (start._type == TokenType::Identifier && start.Text() != "_" && this.Peek(1)._type == TokenType::Colon)
+            || (start._type == TokenType::Mut && this.Peek(1)._type == TokenType::Identifier && this.Peek(2)._type == TokenType::Colon);
+
+        if !simple {
+            let pattern = this.ParsePattern();
+            if pattern == null { return null; }
+            if !this.ExpectSuccess(TokenType::Colon) { return null; }
+            let _type = this.ParseType();
+            if _type == null { return null; }
+            let name = "<parameter." + String::FromInteger(this.parameter_patterns as HostUnsigned) + ">";
+            this.parameter_patterns += 1;
+            let parameter = this.New<ASTParameterDeclaration>(name, _type, false, start.span);
+            parameter->pattern = pattern;
+            return parameter;
+        }
+
         let mutable = this.Match(TokenType::Mut);
         let token = this.Expect(TokenType::Identifier);
         if token._type == TokenType::Unknown { return null; }
