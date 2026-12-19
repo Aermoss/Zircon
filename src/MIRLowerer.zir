@@ -354,7 +354,7 @@ class MIRLowerer {
         let mut types = Vector<*HIRType>();
         for parameter in function->parameters { types.PushBack(parameter->_type); }
         if function->caller_location != null { types.PushBack(function->caller_location->_type); }
-        this.Classify(function->abi, function->_return, types, types.Length())
+        this.Classify(function->abi, function->_return, &types, types.Length())
     }
 
     fn NativeABI(&mut this, _type: *HIRType) -> ABIValue {
@@ -379,7 +379,7 @@ class MIRLowerer {
     }
 
     fn ABIReturnType(&mut this, abi: &ABIFunction, _type: *HIRType) -> *MIRType {
-        if abi._return.mode == ABIPassMode::Indirect || _type->IsUnit() { this.context.VoidType() } else { this.ABIType(abi._return, _type) }
+        if abi._return.mode == ABIPassMode::Indirect || _type->IsUnit() { this.context.VoidType() } else { this.ABIType(&abi._return, _type) }
     }
 
     fn ABIAttributes(&mut this, value: &ABIValue, _type: *HIRType) -> MIRAttributes {
@@ -412,12 +412,12 @@ class MIRLowerer {
         if function->abi == HIRDeclarationABI::Native && !function->no_mangle {
             let mut types = Vector<*HIRType>();
             if function->instance != null { types = function->instance->types; }
-            name = Mangler::MangleFunction(name, function->_type, types, this.namespaces);
+            name = Mangler::MangleFunction(&name, function->_type, &types, this.namespaces);
         }
 
         let abi = this.ClassifyDeclaration(function);
         let mut _parameters = Vector<*MIRParameter>();
-        let _return = this.ABIReturnType(abi, function->_return);
+        let _return = this.ABIReturnType(&abi, function->_return);
         if _return == null { return; }
 
         if abi._return.mode == ABIPassMode::Indirect {
@@ -428,7 +428,7 @@ class MIRLowerer {
             _parameters.PushBack(lowered_parameter);
         }
 
-        let mut parameters = Vector<*HIRParameterDeclaration>(function->parameters);
+        let mut parameters = Vector<*HIRParameterDeclaration>(&function->parameters);
 
         if function->caller_location != null {
             parameters.PushBack(function->caller_location);
@@ -436,9 +436,9 @@ class MIRLowerer {
 
         for i in 0..parameters.Length() {
             let parameter = parameters[i];
-            let lowered_type = this.ABIType(abi.parameters[i], parameter->_type);
+            let lowered_type = this.ABIType(&abi.parameters[i], parameter->_type);
             let lowered_parameter = this.builder.BuildParameter(parameter->name, _parameters.Length() as u32, lowered_type);
-            lowered_parameter->attributes = this.ABIAttributes(abi.parameters[i], parameter->_type);
+            lowered_parameter->attributes = this.ABIAttributes(&abi.parameters[i], parameter->_type);
             _parameters.PushBack(lowered_parameter);
         }
 
@@ -461,7 +461,7 @@ class MIRLowerer {
             this.indirect_return = null;
         }
 
-        let mut parameters = Vector<*HIRParameterDeclaration>(function->parameters);
+        let mut parameters = Vector<*HIRParameterDeclaration>(&function->parameters);
 
         if function->caller_location != null {
             parameters.PushBack(function->caller_location);
@@ -479,8 +479,8 @@ class MIRLowerer {
                     this.parameters[parameter] = this.builder.BuildLoad(parameter->name, lowered);
                 }
             } else if value.mode == ABIPassMode::Cast {
-                let slot = this.ABISlot(parameter->name, parameter->_type, value);
-                this.builder.BuildStore(lowered, this.ABICastPointer(slot, value))->alignment = this.ABIAlignment(parameter->_type, value);
+                let slot = this.ABISlot(parameter->name, parameter->_type, &value);
+                this.builder.BuildStore(lowered, this.ABICastPointer(slot, &value))->alignment = this.ABIAlignment(parameter->_type, &value);
                 this.parameters[parameter] = slot;
             } else if parameter->addressable {
                 let alloca = this.builder.BuildAlloca(parameter->name, this.LowerType(parameter->_type));
@@ -522,7 +522,7 @@ class MIRLowerer {
         if !this.initialization_places.Empty() {
             let type_name = if constructor { function->parameters[0]->_type->Pointee().Name() } else { String() };
             let mut analysis = MIRInitializationAnalysis();
-            analysis.Run(this.builder.GetCurrentFunction(), this.initialization_places, this.initialization_markers, constructor, type_name, function->node);
+            analysis.Run(this.builder.GetCurrentFunction(), &this.initialization_places, &this.initialization_markers, constructor, &type_name, function->node);
 
             for field in function->default_fields {
                 let place = this.tracked_fields[field];
@@ -650,7 +650,7 @@ class MIRLowerer {
     fn LowerClassDeclarationThirdPass(&mut this, _class: *HIRClassDeclaration) {
         let mut types = Vector<*HIRType>();
         if _class->instance != null { types = _class->instance->types; }
-        this.namespaces.PushBack(Mangler::MangleName(_class->name, types, this.namespaces));
+        this.namespaces.PushBack(Mangler::MangleName(&_class->name, &types, this.namespaces));
 
         if !_class->vtable.Empty() {
             let _type = this.context.ArrayType(this.context.PointerType(this.context.IntegerType(8)), _class->vtable.Length());
@@ -724,7 +724,7 @@ class MIRLowerer {
     fn LowerStructureDeclarationThirdPass(&mut this, structure: *HIRStructureDeclaration) {
         let mut types = Vector<*HIRType>();
         if structure->instance != null { types = structure->instance->types; }
-        this.namespaces.PushBack(Mangler::MangleName(structure->name, types, this.namespaces));
+        this.namespaces.PushBack(Mangler::MangleName(&structure->name, &types, this.namespaces));
 
         if structure->copy_constructor != null {
             this.LowerFunctionDeclarationFirstPass(structure->copy_constructor);
@@ -777,7 +777,7 @@ class MIRLowerer {
     fn LowerVariantDeclarationThirdPass(&mut this, variant: *HIRVariantDeclaration) {
         let mut types = Vector<*HIRType>();
         if variant->instance != null { types = variant->instance->types; }
-        this.namespaces.PushBack(Mangler::MangleName(variant->name, types, this.namespaces));
+        this.namespaces.PushBack(Mangler::MangleName(&variant->name, &types, this.namespaces));
 
         if variant->copy_constructor != null {
             this.LowerFunctionDeclarationFirstPass(variant->copy_constructor);
@@ -817,7 +817,7 @@ class MIRLowerer {
     }
 
     fn LowerExtendDeclarationFirstPass(&mut this, _extend: *HIRExtendDeclaration) {
-        this.namespaces.PushBack(Mangler::MangleName(_extend->name, Vector<*HIRType>(), this.namespaces));
+        this.namespaces.PushBack(Mangler::MangleName(&_extend->name, Vector<*HIRType>(), this.namespaces));
 
         for method in _extend->methods {
             this.LowerFunctionDeclarationFirstPass(method);
@@ -1236,7 +1236,7 @@ class MIRLowerer {
             }
 
             let mut values = Vector<HostUnsigned>();
-            if !this.SwitchCaseValue(arm->pattern, width, values) { return false; }
+            if !this.SwitchCaseValue(arm->pattern, width, &mut values) { return false; }
             count += values.Length();
             arm_values.PushBack(values);
         }
@@ -1349,11 +1349,11 @@ class MIRLowerer {
             for destructor in _return->destructors { this.LowerExpression(destructor); }
             this.builder.BuildReturn(null);
         } else if this.return_abi.mode == ABIPassMode::Cast {
-            let slot = this.ABISlot("abi.aggregate".ToString(), this.current_return, this.return_abi);
+            let slot = this.ABISlot("abi.aggregate".ToString(), this.current_return, &this.return_abi);
             if slot == null { return; }
             this.LowerExpressionTo(_return->value, slot);
-            let load = this.builder.BuildLoad("abi.value".ToString(), this.ABICastPointer(slot, this.return_abi));
-            load->alignment = this.ABIAlignment(this.current_return, this.return_abi);
+            let load = this.builder.BuildLoad("abi.value".ToString(), this.ABICastPointer(slot, &this.return_abi));
+            load->alignment = this.ABIAlignment(this.current_return, &this.return_abi);
             for destructor in _return->destructors { this.LowerExpression(destructor); }
             this.builder.BuildReturn(load);
         } else {
@@ -1429,7 +1429,7 @@ class MIRLowerer {
                         return this.builder.ConstantString((literal as *HIRStringLiteral)->value, _type);
                     }
 
-                    return this.builder.ReferenceDeclaration(this.StringStatic((literal as *HIRStringLiteral)->value));
+                    return this.builder.ReferenceDeclaration(this.StringStatic(&(literal as *HIRStringLiteral)->value));
                 },
                 HIRLiteralKind::Array if (literal as *HIRArrayLiteral)->repeat => {
                     let value = this.LowerConstantExpression((literal as *HIRArrayLiteral)->elements[0]);
@@ -1640,7 +1640,7 @@ class MIRLowerer {
             HIRLiteralKind::Float => this.builder.ConstantFloat((literal as *HIRFloatLiteral)->value, _type),
 #[endif]
             HIRLiteralKind::String => {
-                let reference = this.builder.ReferenceDeclaration(this.StringStatic((literal as *HIRStringLiteral)->value));
+                let reference = this.builder.ReferenceDeclaration(this.StringStatic(&(literal as *HIRStringLiteral)->value));
                 this.builder.BuildCast("string.cast".ToString(), MIRCastKind::Bitcast, reference, _type)
             },
             HIRLiteralKind::Null => this.builder.ConstantNull(_type),
@@ -1807,7 +1807,7 @@ class MIRLowerer {
     fn LowerCallArguments(&mut this, arguments: Vector<*HIRExpression>, types: Vector<*HIRType>) -> Vector<*MIRValue> {
         let mut values = Vector<ABIValue>();
         for _type in types { values.PushBack(this.NativeABI(_type)); }
-        this.LowerCallArguments(arguments, types, values)
+        this.LowerCallArguments(arguments, types, &values)
     }
 
     fn LowerCallArguments(&mut this, arguments: Vector<*HIRExpression>, types: Vector<*HIRType>, values: &Vector<ABIValue>) -> Vector<*MIRValue> {
@@ -1827,11 +1827,11 @@ class MIRLowerer {
                 this.LowerExpressionTo(argument, alloca);
                 lowered_arguments.PushBack(alloca);
             } else {
-                let slot = this.ABISlot("abi.aggregate".ToString(), _type, value);
+                let slot = this.ABISlot("abi.aggregate".ToString(), _type, &value);
                 if slot == null { return Vector<*MIRValue>(); }
                 this.LowerExpressionTo(argument, slot);
-                let load = this.builder.BuildLoad("abi.value".ToString(), this.ABICastPointer(slot, value));
-                load->alignment = this.ABIAlignment(_type, value);
+                let load = this.builder.BuildLoad("abi.value".ToString(), this.ABICastPointer(slot, &value));
+                load->alignment = this.ABIAlignment(_type, &value);
                 lowered_arguments.PushBack(load);
             }
         }
@@ -1850,7 +1850,7 @@ class MIRLowerer {
             parameters.PushBack(call->arguments[i]->_type);
         }
 
-        let mut call_arguments = Vector<*HIRExpression>(call->arguments);
+        let mut call_arguments = Vector<*HIRExpression>(&call->arguments);
 
         if call->location != null {
             call_arguments.PushBack(call->location);
@@ -1863,11 +1863,11 @@ class MIRLowerer {
             function = (call->callee as *HIRDeclarationReference)->declaration as *HIRFunctionDeclaration;
         }
 
-        let abi = this.Classify(if function != null { function->abi } else { HIRDeclarationABI::Native }, _return, parameters, fixed);
+        let abi = this.Classify(if function != null { function->abi } else { HIRDeclarationABI::Native }, _return, &parameters, fixed);
         let indirect_return = abi._return.mode == ABIPassMode::Indirect;
         let mut arguments = Vector<*MIRValue>();
         if indirect_return { arguments.PushBack(destination); }
-        arguments += this.LowerCallArguments(call_arguments, parameters, abi.parameters);
+        arguments += this.LowerCallArguments(call_arguments, parameters, &abi.parameters);
 
         if function != null && function->virtual_index > 0 && !call->direct {
             let receiver = arguments[if indirect_return { 1 } else { 0 }];
@@ -1884,7 +1884,7 @@ class MIRLowerer {
         }
 
         for i in 0..abi.parameters.Length() {
-            result->attributes.PushBack(this.ABIAttributes(abi.parameters[i], parameters[i]));
+            result->attributes.PushBack(this.ABIAttributes(&abi.parameters[i], parameters[i]));
         }
 
         while !result->attributes.Empty() && result->attributes.Back().Empty() {
@@ -2003,7 +2003,7 @@ class MIRLowerer {
         let mut parameters = Vector<*MIRType>();
         let size_type = this.context.IntegerType(this.target_info.pointer_size as u32 * 8);
         parameters.PushBack(size_type);
-        let malloc = this.LowerRuntimeFunction("malloc".ToString(), parameters, this.context.PointerType(this.context.VoidType()));
+        let malloc = this.LowerRuntimeFunction("malloc".ToString(), &parameters, this.context.PointerType(this.context.VoidType()));
         let mut allocation_size: *MIRValue = this.builder.ConstantInteger(_new->_type->Size() as HostUnsigned, size_type);
         let callee = this.builder.ReferenceDeclaration(malloc);
         let mut pointer: *MIRValue = null;
@@ -2072,7 +2072,7 @@ class MIRLowerer {
         if pointer == null { return null; }
         let mut parameters = Vector<*MIRType>();
         parameters.PushBack(this.context.PointerType(this.context.VoidType()));
-        let free = this.LowerRuntimeFunction("free".ToString(), parameters, this.context.VoidType());
+        let free = this.LowerRuntimeFunction("free".ToString(), &parameters, this.context.VoidType());
         let callee = this.builder.ReferenceDeclaration(free);
         let pointer_type = pointer->_type as *MIRPointerType;
         let mut raw_pointer = pointer;
@@ -2332,7 +2332,7 @@ class MIRLowerer {
             types.PushBack(argument->_type);
         }
 
-        let function = this.LowerRuntimeFunction(name, types, this.context.VoidType());
+        let function = this.LowerRuntimeFunction(name, &types, this.context.VoidType());
         this.builder.BuildCall("bounds.panic".ToString(), this.builder.ReferenceDeclaration(function), arguments);
         this.builder.BuildUnreachable();
         this.builder.SetCurrentBlock(success_block);
@@ -2939,7 +2939,7 @@ class MIRLowerer {
             let types = _type->Parameters();
             let abi = this.Classify(HIRDeclarationABI::Native, _type->Return(), types, types.Length());
             let mut parameters = Vector<*MIRType>();
-            let _return = this.ABIReturnType(abi, _type->Return());
+            let _return = this.ABIReturnType(&abi, _type->Return());
             if _return == null { return null; }
 
             if abi._return.mode == ABIPassMode::Indirect {
@@ -2949,7 +2949,7 @@ class MIRLowerer {
             }
 
             for i in 0..types.Length() {
-                let lowered_parameter = this.ABIType(abi.parameters[i], types[i]);
+                let lowered_parameter = this.ABIType(&abi.parameters[i], types[i]);
                 if lowered_parameter == null { return null; }
                 parameters.PushBack(lowered_parameter);
             }

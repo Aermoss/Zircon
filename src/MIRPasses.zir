@@ -321,7 +321,7 @@ class MIRPromoteAllocas {
                     let target = this.control_flow.frontier[k];
                     if has_phi[target] { continue; }
                     has_phi[target] = true;
-                    let phi = this.context->arena.New<MIRPhiInstruction>(this.function->GetUniqueName(alloca->name), alloca->_type);
+                    let phi = this.context->arena.New<MIRPhiInstruction>(this.function->GetUniqueName(&alloca->name), alloca->_type);
                     this.function->blocks[target]->instructions.Insert(0, phi);
                     this.phis.PushBack(phi);
                     this.phi_slots.PushBack(slot);
@@ -724,11 +724,11 @@ fn MIRRemapFunction(context: *mut MIRContext, function: *mut MIRFunctionDeclarat
 
     for block in function->blocks {
         for instruction in block->instructions {
-            MIRRemapOperands(context, instruction, values, blocks);
+            MIRRemapOperands(context, instruction, values, &blocks);
         }
 
         if block->terminator != null {
-            MIRRemapOperands(context, block->terminator as *mut MIRInstruction, values, blocks);
+            MIRRemapOperands(context, block->terminator as *mut MIRInstruction, values, &blocks);
         }
     }
 }
@@ -900,7 +900,7 @@ class MIRInlineFunctions {
 
                         if size <= budget {
                             budget -= size;
-                            this.InlineCall(function, block, i, call, callee, replacements);
+                            this.InlineCall(function, block, i, call, callee, &mut replacements);
                             changed = true;
                             break;
                         }
@@ -914,7 +914,7 @@ class MIRInlineFunctions {
         }
 
         if changed {
-            MIRRemapFunction(this.context, function, replacements);
+            MIRRemapFunction(this.context, function, &replacements);
         }
 
         changed
@@ -1106,11 +1106,11 @@ class MIRInlineFunctions {
         }
 
         for clone in clones {
-            MIRRemapOperands(this.context, clone, values, blocks);
+            MIRRemapOperands(this.context, clone, &values, &blocks);
         }
 
         if has_result && slot == null {
-            replacements[call as *MIRValue] = if single != null { MIRResolveValue(values, single) } else { this.context->arena.New<MIRConstantUndef>(result_type) as *MIRValue };
+            replacements[call as *MIRValue] = if single != null { MIRResolveValue(&values, single) } else { this.context->arena.New<MIRConstantUndef>(result_type) as *MIRValue };
         }
 
         block->SetTerminator(this.context->arena.New<MIRBranchInstruction>(blocks[callee->blocks[0]], void_type));
@@ -1160,7 +1160,7 @@ class MIRFoldConstants {
         let width = this.Width(binary->left->_type);
         if width == 0 || width > 32 { return null; }
         let (mut a, mut b) = (0 as HostUnsigned, 0 as HostUnsigned);
-        if !this.ConstantValue(binary->left, a) || !this.ConstantValue(binary->right, b) { return null; }
+        if !this.ConstantValue(binary->left, &mut a) || !this.ConstantValue(binary->right, &mut b) { return null; }
         let (ua, ub) = (this.Mask(a, width), this.Mask(b, width));
         let (sa, sb) = (this.Signed(a, width), this.Signed(b, width));
         let mut result: HostUnsigned = 0;
@@ -1204,7 +1204,7 @@ class MIRFoldConstants {
         let (source_width, target_width) = (this.Width(cast->value->_type), this.Width((cast as *MIRValue)->_type));
         if source_width == 0 || target_width == 0 || source_width > 32 || target_width > 32 { return null; }
         let mut value = 0 as HostUnsigned;
-        if !this.ConstantValue(cast->value, value) { return null; }
+        if !this.ConstantValue(cast->value, &mut value) { return null; }
 
         let result = match cast->kind {
             MIRCastKind::Trunc | MIRCastKind::ZExt | MIRCastKind::Bitcast => this.Mask(value, if source_width < target_width { source_width } else { target_width }),
@@ -1222,7 +1222,7 @@ class MIRFoldConstants {
             MIRInstructionKind::Select => {
                 let select = instruction as *MIRSelectInstruction;
                 let mut condition = 0 as HostUnsigned;
-                if !this.ConstantValue(select->condition, condition) { return null; }
+                if !this.ConstantValue(select->condition, &mut condition) { return null; }
                 if condition != 0 { select->then_value } else { select->else_value }
             },
             MIRInstructionKind::Phi => {
@@ -1230,7 +1230,7 @@ class MIRFoldConstants {
                 let mut unique: *MIRValue = null;
 
                 for incoming in phi->incomings {
-                    let value = MIRResolveValue(this.replacements, incoming.value);
+                    let value = MIRResolveValue(&this.replacements, incoming.value);
                     if value == phi as *MIRValue { continue; }
                     if unique != null && unique != value { return null; }
                     unique = value;
@@ -1264,7 +1264,7 @@ class MIRFoldConstants {
         if terminator->kind == MIRTerminatorKind::ConditionalBranch {
             let branch = terminator as *MIRConditionalBranchInstruction;
             let mut condition = 0 as HostUnsigned;
-            if !this.ConstantValue(MIRResolveValue(this.replacements, branch->condition), condition) { return false; }
+            if !this.ConstantValue(MIRResolveValue(&this.replacements, branch->condition), &mut condition) { return false; }
             let (taken, dropped) = if condition != 0 { (branch->then_target, branch->else_target) } else { (branch->else_target, branch->then_target) };
             if dropped != taken { this.RemoveIncoming(dropped, block); }
             block->terminator = this.context->arena.New<MIRBranchInstruction>(taken, void_type);
@@ -1274,8 +1274,8 @@ class MIRFoldConstants {
         if terminator->kind == MIRTerminatorKind::Switch {
             let switch = terminator as *MIRSwitchInstruction;
             let mut value = 0 as HostUnsigned;
-            let resolved = MIRResolveValue(this.replacements, switch->value);
-            if !this.ConstantValue(resolved, value) { return false; }
+            let resolved = MIRResolveValue(&this.replacements, switch->value);
+            if !this.ConstantValue(resolved, &mut value) { return false; }
             value = this.Mask(value, this.Width(resolved->_type));
             let mut taken = switch->default_target;
 
@@ -1307,7 +1307,7 @@ class MIRFoldConstants {
                 let mut kept = Vector<*mut MIRInstruction>();
 
                 for instruction in block->instructions {
-                    MIRRemapOperands(this.context, instruction, this.replacements, no_blocks);
+                    MIRRemapOperands(this.context, instruction, &this.replacements, &no_blocks);
                     let folded = this.Fold(instruction);
 
                     if folded != null && folded != instruction as *MIRValue {
@@ -1324,7 +1324,7 @@ class MIRFoldConstants {
             }
 
             if progress {
-                MIRRemapFunction(this.context, function, this.replacements);
+                MIRRemapFunction(this.context, function, &this.replacements);
                 changed = true;
             }
         }
@@ -1355,12 +1355,12 @@ class MIRRemoveDeadCode {
 
         for block in function->blocks {
             for instruction in block->instructions {
-                if !this.IsRemovable(instruction) { this.Mark(live, worklist, instruction as *MIRValue); }
+                if !this.IsRemovable(instruction) { this.Mark(&mut live, &mut worklist, instruction as *MIRValue); }
             }
 
             if block->terminator != null {
                 for operand in MIROperands(block->terminator as *MIRInstruction) {
-                    this.Mark(live, worklist, operand);
+                    this.Mark(&mut live, &mut worklist, operand);
                 }
             }
         }
@@ -1370,7 +1370,7 @@ class MIRRemoveDeadCode {
             worklist.PopBack();
 
             for operand in MIROperands(value as *MIRInstruction) {
-                this.Mark(live, worklist, operand);
+                this.Mark(&mut live, &mut worklist, operand);
             }
         }
 
@@ -1525,7 +1525,7 @@ class MIRRemoveRedundantLoads {
             let mut kept = Vector<*mut MIRInstruction>();
 
             for instruction in block->instructions {
-                MIRRemapOperands(this.context, instruction, this.replacements, no_blocks);
+                MIRRemapOperands(this.context, instruction, &this.replacements, &no_blocks);
                 let mut replacement: *MIRValue = null;
 
                 match instruction->kind {
@@ -1533,19 +1533,19 @@ class MIRRemoveRedundantLoads {
                         let load = instruction as *MIRLoadInstruction;
 
                         if load->_volatile {
-                            this.Forget(available);
+                            this.Forget(&mut available);
                         } else {
-                            replacement = this.Find(available, load->pointer, (load as *MIRValue)->_type);
-                            if replacement == null { this.Remember(available, load->pointer, load as *MIRValue); }
+                            replacement = this.Find(&available, load->pointer, (load as *MIRValue)->_type);
+                            if replacement == null { this.Remember(&mut available, load->pointer, load as *MIRValue); }
                         }
                     },
                     MIRInstructionKind::Store => {
                         let store = instruction as *MIRStoreInstruction;
-                        this.Forget(available);
-                        if !store->_volatile { this.Remember(available, store->pointer, store->value); }
+                        this.Forget(&mut available);
+                        if !store->_volatile { this.Remember(&mut available, store->pointer, store->value); }
                     },
                     MIRInstructionKind::Call | MIRInstructionKind::Assembly => {
-                        this.Forget(available);
+                        this.Forget(&mut available);
                     },
                     MIRInstructionKind::StructGEP | MIRInstructionKind::ArrayGEP | MIRInstructionKind::Cast => {
                         for expression in available.expressions {
@@ -1573,7 +1573,7 @@ class MIRRemoveRedundantLoads {
             states[i] = available;
         }
 
-        if changed { MIRRemapFunction(this.context, function, this.replacements); }
+        if changed { MIRRemapFunction(this.context, function, &this.replacements); }
         changed
     }
 }
@@ -1694,7 +1694,7 @@ class MIRThreadBranches {
                 continue;
             }
 
-            if predecessor->terminator != null && this.Known(incoming.value, predecessor, merge, known) {
+            if predecessor->terminator != null && this.Known(incoming.value, predecessor, merge, &mut known) {
                 let target = if known { then_target } else { else_target };
 
                 if !(this.HasPhis(target) && this.Branches(predecessor, target)) {

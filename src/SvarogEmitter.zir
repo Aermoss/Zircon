@@ -129,10 +129,10 @@ class SvarogEmitter {
         for function in module->functions {
             for block in function->blocks {
                 for instruction in block->instructions {
-                    this.AddExterns(instruction, defined, seen, externs);
+                    this.AddExterns(instruction, &defined, &mut seen, &mut externs);
 
                     for inner in instruction->body {
-                        this.AddExterns(inner, defined, seen, externs);
+                        this.AddExterns(inner, &defined, &mut seen, &mut externs);
                     }
                 }
             }
@@ -256,12 +256,12 @@ class SvarogEmitter {
     fn Control(&mut this, kind: u32, word: u32, target: *LIROperand) {
         let offset = this.Start();
         let name = this.Target(target);
-        this.Relocate(offset, kind, name);
+        this.Relocate(offset, kind, &name);
 
         if target->kind == LIROperandKind::Block {
             this.block_fixups.PushBack(SvarogFixup(offset, kind, (target as *LIRBlockOperand)->block, String()));
         } else {
-            this.fixups.PushBack(SvarogFixup(offset, kind, null, name));
+            this.fixups.PushBack(SvarogFixup(offset, kind, null, &name));
         }
 
         this.Word(word);
@@ -316,33 +316,33 @@ class SvarogEmitter {
 
     pub fn WriteObject(&mut this, path: &String) -> bool {
         let mut bytes = Vector<u8>();
-        this.PutWord(bytes, SVAROG_OBJECT_MAGIC);
+        this.PutWord(&mut bytes, SVAROG_OBJECT_MAGIC);
 
         for s in 0usize..2 {
             let &section = this.sections[s];
-            this.PutWord(bytes, (section.Length() / 4) as u32);
+            this.PutWord(&mut bytes, (section.Length() / 4) as u32);
 
             for i in 0..section.Length() {
                 bytes.PushBack(section[i]);
             }
         }
 
-        this.PutWord(bytes, this.symbols.Length() as u32);
+        this.PutWord(&mut bytes, this.symbols.Length() as u32);
 
         for symbol in this.symbols {
-            this.PutString(bytes, symbol.name);
-            this.PutWord(bytes, symbol.section);
-            this.PutWord(bytes, symbol.offset);
-            this.PutWord(bytes, if symbol.global { 1 } else { 0 });
+            this.PutString(&mut bytes, &symbol.name);
+            this.PutWord(&mut bytes, symbol.section);
+            this.PutWord(&mut bytes, symbol.offset);
+            this.PutWord(&mut bytes, if symbol.global { 1 } else { 0 });
         }
 
-        this.PutWord(bytes, this.relocations.Length() as u32);
+        this.PutWord(&mut bytes, this.relocations.Length() as u32);
 
         for relocation in this.relocations {
-            this.PutWord(bytes, relocation.section);
-            this.PutWord(bytes, relocation.offset);
-            this.PutWord(bytes, relocation.kind);
-            this.PutString(bytes, relocation.symbol);
+            this.PutWord(&mut bytes, relocation.section);
+            this.PutWord(&mut bytes, relocation.offset);
+            this.PutWord(&mut bytes, relocation.kind);
+            this.PutString(&mut bytes, &relocation.symbol);
         }
 
         let mut file = File();
@@ -390,7 +390,7 @@ class SvarogEmitter {
                 String::FromInteger(memory->offset as HostSigned) + '(' + this.Operand(memory->base) + ')'
             },
             LIROperandKind::Block => this.Label((operand as *LIRBlockOperand)->block),
-            LIROperandKind::Symbol => this.Symbol((operand as *LIRSymbolOperand)->name)
+            LIROperandKind::Symbol => this.Symbol(&(operand as *LIRSymbolOperand)->name)
         }
     }
 
@@ -416,7 +416,7 @@ class SvarogEmitter {
 
     fn Target(&mut this, operand: *LIROperand) -> String {
         if operand->kind == LIROperandKind::Block { return this.Label((operand as *LIRBlockOperand)->block); }
-        if operand->kind == LIROperandKind::Symbol { return this.Symbol((operand as *LIRSymbolOperand)->name); }
+        if operand->kind == LIROperandKind::Symbol { return this.Symbol(&(operand as *LIRSymbolOperand)->name); }
         Logger::Log("Expected a label operand in '" + this.function->name + "'.", LogSeverity::Error);
         String()
     }
@@ -588,8 +588,8 @@ class SvarogEmitter {
         if this.return_emitted {
             if this.binary {
                 let offset = this.Start();
-                this.Relocate(offset, SVAROG_RELOCATION_BRANCH26, label);
-                this.fixups.PushBack(SvarogFixup(offset, SVAROG_RELOCATION_BRANCH26, null, label));
+                this.Relocate(offset, SVAROG_RELOCATION_BRANCH26, &label);
+                this.fixups.PushBack(SvarogFixup(offset, SVAROG_RELOCATION_BRANCH26, null, &label));
                 this.Word(11u32 << SVAROG_OPCODE_SHIFT);
             } else {
                 this.Line("b " + label);
@@ -602,7 +602,7 @@ class SvarogEmitter {
 
         if this.binary {
             this.function_offsets[label] = this.Size();
-            this.Define(label, false);
+            this.Define(&label, false);
         } else {
             this.output += label + ":\n";
         }
@@ -704,14 +704,14 @@ class SvarogEmitter {
 
         this.writes_stack = this.WritesStackPointer(function);
         this.ThreadBranches(function);
-        let name = this.Symbol(function->name);
+        let name = this.Symbol(&function->name);
         this.table_index = 0;
         this.shared_return = this.has_frame && this.CountReturns(function) > 1 && this.EpilogueSize(function) >= 5;
         this.return_emitted = false;
 
         if this.binary {
             this.function_offsets[name] = this.Size();
-            this.Define(name, function->global);
+            this.Define(&name, function->global);
             this.block_offsets.Clear();
             this.block_fixups.Clear();
         } else {
@@ -1029,11 +1029,11 @@ class SvarogEmitter {
 
                 if this.binary {
                     this.Raw((SVAROG_SLLI << SVAROG_OPCODE_SHIFT) | ((LIR_T6 as u32) << SVAROG_REG0_SHIFT) | (this.Index(instruction->uses[0]) << SVAROG_REG1_SHIFT) | 2);
-                    this.LoadAddress(LIR_T6 as u32 - 1, table);
+                    this.LoadAddress(LIR_T6 as u32 - 1, &table);
                     this.Raw((SVAROG_ADD << SVAROG_OPCODE_SHIFT) | ((LIR_T6 as u32 - 1) << SVAROG_REG0_SHIFT) | ((LIR_T6 as u32 - 1) << SVAROG_REG1_SHIFT) | ((LIR_T6 as u32) << SVAROG_REG2_SHIFT));
                     this.Raw((SVAROG_LW << SVAROG_OPCODE_SHIFT) | ((LIR_T6 as u32 - 1) << SVAROG_REG0_SHIFT) | ((LIR_T6 as u32 - 1) << SVAROG_REG1_SHIFT));
                     this.Raw((SVAROG_BR << SVAROG_OPCODE_SHIFT) | ((LIR_T6 as u32 - 1) << SVAROG_REG0_SHIFT));
-                    this.Define(table, false);
+                    this.Define(&table, false);
 
                     for i in 1..instruction->uses.Length() {
                         this.WordSymbol(this.Target(instruction->uses[i]));
@@ -1089,11 +1089,11 @@ class SvarogEmitter {
             first = false;
         }
 
-        this.Line(text);
+        this.Line(&text);
     }
 
     fn EmitGlobal(&mut this, global: *LIRGlobal) {
-        let name = this.Symbol(global->name);
+        let name = this.Symbol(&global->name);
 
         if this.binary {
             if global->alignment > 1 {
@@ -1104,7 +1104,7 @@ class SvarogEmitter {
                 }
             }
 
-            this.Define(name, global->global);
+            this.Define(&name, global->global);
             let mut offset: usize = 0;
 
             while offset < global->data.Length() {
@@ -1118,7 +1118,7 @@ class SvarogEmitter {
                 }
 
                 if relocation >= 0 {
-                    this.WordSymbol(this.Symbol(global->relocations[relocation as usize].symbol));
+                    this.WordSymbol(this.Symbol(&global->relocations[relocation as usize].symbol));
                     offset += 4;
                     continue;
                 }
@@ -1146,7 +1146,7 @@ class SvarogEmitter {
             }
 
             if relocation >= 0 {
-                this.output += "\t.word\t" + this.Symbol(global->relocations[relocation as usize].symbol) + '\n';
+                this.output += "\t.word\t" + this.Symbol(&global->relocations[relocation as usize].symbol) + '\n';
                 offset += 4;
                 continue;
             }

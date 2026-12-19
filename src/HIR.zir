@@ -306,7 +306,7 @@ class HIRType {
             let mut score: usize = 100;
 
             for i in 0..left->elements.Length() {
-                let element_score = left->elements[i]->ScoreParameter(*right->elements[i]);
+                let element_score = left->elements[i]->ScoreParameter(&*right->elements[i]);
                 if element_score == 0 { return 0; }
                 if element_score < score { score = element_score; }
             } return score;
@@ -548,7 +548,7 @@ class HIRType {
             Logger::Log("HIRType", "Not a function!", LogSeverity::Fatal);
         }
 
-        (this as *HIRFunctionType)->parameters
+        &(this as *HIRFunctionType)->parameters
     }
 
     pub fn IsVariadic(&this) -> bool {
@@ -601,9 +601,9 @@ class HIRType {
         }
 
         if this.IsClass() {
-            (this as *HIRClassType)->declaration->fields
+            &(this as *HIRClassType)->declaration->fields
         } else {
-            (this as *HIRStructureType)->declaration->fields
+            &(this as *HIRStructureType)->declaration->fields
         }
     }
 
@@ -633,11 +633,11 @@ class HIRType {
         }
 
         if this.IsClass() {
-            (this as *HIRClassType)->declaration->methods
+            &(this as *HIRClassType)->declaration->methods
         } else if this.IsStructure() {
-            (this as *HIRStructureType)->declaration->methods
+            &(this as *HIRStructureType)->declaration->methods
         } else {
-            (this as *HIRVariantType)->declaration->methods
+            &(this as *HIRVariantType)->declaration->methods
         }
     }
 
@@ -663,7 +663,7 @@ class HIRType {
             }
         }
 
-        this.CollectMethods(name, result, found);
+        this.CollectMethods(name, &mut result, &mut found);
 
         if result.Empty() && !test {
             if found {
@@ -828,9 +828,9 @@ class HIRType {
 
                 result
             },
-            HIRTypeKind::Class => this.GenericName((this as *HIRClassType)->declaration->name, (this as *HIRClassType)->declaration->instance),
-            HIRTypeKind::Structure => this.GenericName((this as *HIRStructureType)->declaration->name, (this as *HIRStructureType)->declaration->instance),
-            HIRTypeKind::Variant => this.GenericName((this as *HIRVariantType)->declaration->name, (this as *HIRVariantType)->declaration->instance),
+            HIRTypeKind::Class => this.GenericName(&(this as *HIRClassType)->declaration->name, (this as *HIRClassType)->declaration->instance),
+            HIRTypeKind::Structure => this.GenericName(&(this as *HIRStructureType)->declaration->name, (this as *HIRStructureType)->declaration->instance),
+            HIRTypeKind::Variant => this.GenericName(&(this as *HIRVariantType)->declaration->name, (this as *HIRVariantType)->declaration->instance),
             HIRTypeKind::Enumeration => (this as *HIREnumerationType)->declaration->name,
             _ => this.ToString()
         }
@@ -2388,7 +2388,7 @@ class HIRPatternChecker {
             let head = this.Normalize(row[0]);
             if head == null { continue; }
             let (mut start, mut end): (HostUnsigned, HostUnsigned) = (0, 0);
-            if !this.RangeOf(head, _type, start, end) { continue; }
+            if !this.RangeOf(head, _type, &mut start, &mut end) { continue; }
             if start > low && start <= high && !points.Contains(start) { points.PushBack(start); }
             if end < high && end + 1 > low && !points.Contains(end + 1) { points.PushBack(end + 1); }
         }
@@ -2415,7 +2415,7 @@ class HIRPatternChecker {
 
             if head != null {
                 let (mut start, mut end): (HostUnsigned, HostUnsigned) = (0, 0);
-                if !this.RangeOf(head, _type, start, end) || start > low || end < high { continue; }
+                if !this.RangeOf(head, _type, &mut start, &mut end) || start > low || end < high { continue; }
             }
 
             let mut rest = Vector<*HIRPattern>();
@@ -2436,13 +2436,13 @@ class HIRPatternChecker {
     fn UsefulRange(&this, rows: &Vector<Vector<*HIRPattern>>, vector: &Vector<*HIRPattern>, types: &Vector<*HIRType>, _type: *HIRType) -> bool {
         let head = this.Normalize(vector[0]);
         let (mut low, mut high): (HostUnsigned, HostUnsigned) = (0, this.RangeMax(_type));
-        if head != null && !this.RangeOf(head, _type, low, high) { return true; }
+        if head != null && !this.RangeOf(head, _type, &mut low, &mut high) { return true; }
         let mut rest = Vector<*HIRPattern>();
         for i in 1..vector.Length() { rest.PushBack(vector[i]); }
         let points = this.Split(rows, _type, low, high);
 
         for i in 0..points.Length() {
-            if this.Useful(this.SpecializeRange(rows, _type, points[i], this.PieceEnd(points, i, high)), rest, this.Tail(types)) {
+            if this.Useful(this.SpecializeRange(rows, _type, points[i], this.PieceEnd(&points, i, high)), &rest, this.Tail(types)) {
                 return true;
             }
         }
@@ -2455,10 +2455,10 @@ class HIRPatternChecker {
         let points = this.Split(rows, _type, 0, high);
 
         for i in 0..points.Length() {
-            let end = this.PieceEnd(points, i, high);
+            let end = this.PieceEnd(&points, i, high);
             let mut inner = Vector<String>();
 
-            if this.Missing(this.SpecializeRange(rows, _type, points[i], end), this.Tail(types), inner) {
+            if this.Missing(this.SpecializeRange(rows, _type, points[i], end), this.Tail(types), &mut inner) {
                 witness.PushBack(this.FormatRange(_type, points[i], end));
                 for value in inner { witness.PushBack(value); }
                 return true;
@@ -2583,7 +2583,7 @@ class HIRPatternChecker {
 
                 if variant->member->structure {
                     for field in variant->member->fields {
-                        fields.PushBack(this.FindField(variant->patterns, field->name));
+                        fields.PushBack(this.FindField(&variant->patterns, &field->name));
                     }
                 } else {
                     for field in variant->patterns {
@@ -2595,7 +2595,7 @@ class HIRPatternChecker {
                 let structure = pattern as *HIRStructurePattern;
 
                 for field in structure->declaration->fields {
-                    fields.PushBack(this.FindField(structure->patterns, field->name));
+                    fields.PushBack(this.FindField(&structure->patterns, &field->name));
                 }
             },
             HIRPatternKind::Tuple => {
@@ -2625,7 +2625,7 @@ class HIRPatternChecker {
             for alternative in (head as *HIROrPattern)->patterns {
                 let mut expanded: Vector<*HIRPattern> = row;
                 expanded[0] = alternative;
-                this.ExpandRow(expanded, rows);
+                this.ExpandRow(&expanded, rows);
             }
         } else {
             rows.PushBack(row);
@@ -2636,7 +2636,7 @@ class HIRPatternChecker {
         let mut expanded = Vector<Vector<*HIRPattern>>();
 
         for row in rows {
-            this.ExpandRow(row, expanded);
+            this.ExpandRow(row, &mut expanded);
         }
 
         expanded
@@ -2727,24 +2727,24 @@ class HIRPatternChecker {
             for alternative in (head as *HIROrPattern)->patterns {
                 let mut candidate: Vector<*HIRPattern> = vector;
                 candidate[0] = alternative;
-                if this.Useful(expanded, candidate, types) { return true; }
+                if this.Useful(&expanded, &candidate, types) { return true; }
             } return false;
         }
 
         if this.IsRange(_type) {
-            return this.UsefulRange(expanded, vector, types, _type);
+            return this.UsefulRange(&expanded, vector, types, _type);
         }
 
         if head != null {
             let key = this.Key(head);
-            let mut field_types = this.FieldTypes(_type, key);
+            let mut field_types = this.FieldTypes(_type, &key);
             let mut fields = this.Fields(head, field_types.Length());
             for i in 1..vector.Length() { fields.PushBack(vector[i]); }
             for i in 1..types.Length() { field_types.PushBack(types[i]); }
-            return this.Useful(this.Specialize(expanded, key, this.FieldTypes(_type, key).Length()), fields, field_types);
+            return this.Useful(this.Specialize(&expanded, &key, this.FieldTypes(_type, &key).Length()), &fields, &field_types);
         }
 
-        if this.IsComplete(this.Heads(expanded), _type) {
+        if this.IsComplete(this.Heads(&expanded), _type) {
             for key in this.Constructors(_type) {
                 let mut field_types = this.FieldTypes(_type, key);
                 let arity = field_types.Length();
@@ -2752,13 +2752,13 @@ class HIRPatternChecker {
                 while fields.Length() < arity { fields.PushBack(null); }
                 for i in 1..vector.Length() { fields.PushBack(vector[i]); }
                 for i in 1..types.Length() { field_types.PushBack(types[i]); }
-                if this.Useful(this.Specialize(expanded, key, arity), fields, field_types) { return true; }
+                if this.Useful(this.Specialize(&expanded, key, arity), &fields, &field_types) { return true; }
             } return false;
         }
 
         let mut rest = Vector<*HIRPattern>();
         for i in 1..vector.Length() { rest.PushBack(vector[i]); }
-        this.Useful(this.Default(expanded), rest, this.Tail(types))
+        this.Useful(this.Default(&expanded), &rest, this.Tail(types))
     }
 
     pub fn Missing(&this, rows: &Vector<Vector<*HIRPattern>>, types: &Vector<*HIRType>, witness: &mut Vector<String>) -> bool {
@@ -2767,22 +2767,22 @@ class HIRPatternChecker {
         let _type = this.NormalizeType(types[0]);
 
         if this.IsRange(_type) {
-            return this.MissingRange(expanded, types, _type, witness);
+            return this.MissingRange(&expanded, types, _type, witness);
         }
 
-        let heads = this.Heads(expanded);
+        let heads = this.Heads(&expanded);
 
-        if this.IsComplete(heads, _type) {
+        if this.IsComplete(&heads, _type) {
             for key in this.Constructors(_type) {
                 let mut field_types = this.FieldTypes(_type, key);
                 let arity = field_types.Length();
                 for i in 1..types.Length() { field_types.PushBack(types[i]); }
                 let mut inner = Vector<String>();
 
-                if this.Missing(this.Specialize(expanded, key, arity), field_types, inner) {
+                if this.Missing(this.Specialize(&expanded, key, arity), &field_types, &mut inner) {
                     let mut fields = Vector<String>();
                     for i in 0..arity { fields.PushBack(inner[i]); }
-                    witness.PushBack(this.Format(_type, key, fields));
+                    witness.PushBack(this.Format(_type, key, &fields));
                     for i in arity..inner.Length() { witness.PushBack(inner[i]); }
                     return true;
                 }
@@ -2790,7 +2790,7 @@ class HIRPatternChecker {
         }
 
         let mut inner = Vector<String>();
-        if !this.Missing(this.Default(expanded), this.Tail(types), inner) { return false; }
+        if !this.Missing(this.Default(&expanded), this.Tail(types), &mut inner) { return false; }
 
         if heads.Empty() || !this.IsFinite(_type) {
             witness.PushBack('_'.ToString());
@@ -2803,7 +2803,7 @@ class HIRPatternChecker {
                     fields.PushBack('_'.ToString());
                 }
 
-                witness.PushBack(this.Format(_type, key, fields));
+                witness.PushBack(this.Format(_type, key, &fields));
                 break;
             }
         }
@@ -2856,7 +2856,7 @@ class HIRPatternChecker {
             if member->structure {
                 let mut names = Vector<String>();
                 for field in member->fields { names.PushBack(field->name); }
-                return result + this.FormatFields(names, fields);
+                return result + this.FormatFields(&names, fields);
             }
 
             result += "(";
@@ -2869,7 +2869,7 @@ class HIRPatternChecker {
             let declaration = (_type as *HIRStructureType)->declaration;
             let mut names = Vector<String>();
             for field in declaration->fields { names.PushBack(field->name); }
-            return declaration->name + this.FormatFields(names, fields);
+            return declaration->name + this.FormatFields(&names, fields);
         } else if _type->IsTuple() {
             let mut result = "(".ToString();
 
@@ -2931,14 +2931,14 @@ class HIRMatchExpression : HIRExpression {
         let _type = checker.NormalizeType(this.target->_type);
 
         if _type->IsBoolean() || _type->IsEnumeration() || _type->IsVariant() {
-            let expanded = checker.Expand(rows);
+            let expanded = checker.Expand(&rows);
 
             for key in checker.Constructors(_type) {
                 let field_types = checker.FieldTypes(_type, key);
                 let mut fields = Vector<String>();
 
-                if checker.Missing(checker.Specialize(expanded, key, field_types.Length()), field_types, fields) {
-                    missing.PushBack(checker.Format(_type, key, fields));
+                if checker.Missing(checker.Specialize(&expanded, key, field_types.Length()), &field_types, &mut fields) {
+                    missing.PushBack(checker.Format(_type, key, &fields));
                 }
             } return missing;
         }
@@ -2947,7 +2947,7 @@ class HIRMatchExpression : HIRExpression {
         types.PushBack(this.target->_type);
         let mut witness = Vector<String>();
 
-        if checker.Missing(rows, types, witness) {
+        if checker.Missing(&rows, &types, &mut witness) {
             missing.PushBack(witness[0]);
         }
 
@@ -2979,7 +2979,7 @@ class HIRReturnExpression : HIRExpression {
     }
 
     pub override fn ToString(&this, indent: usize) -> String {
-        let result = DestructorsToString(this.destructors, indent) + "return";
+        let result = DestructorsToString(&this.destructors, indent) + "return";
 
         if this.value != null {
             return result + ' ' + this.value->ToString(indent);
@@ -3000,7 +3000,7 @@ class HIRBreakExpression : HIRExpression {
     }
 
     pub override fn ToString(&this, indent: usize) -> String {
-        let mut result = DestructorsToString(this.destructors, indent) + "break";
+        let mut result = DestructorsToString(&this.destructors, indent) + "break";
 
         if !this.label.Empty() {
             result += " '" + this.label;
@@ -3024,7 +3024,7 @@ class HIRContinueExpression : HIRExpression {
     }
 
     pub override fn ToString(&this, indent: usize) -> String {
-        DestructorsToString(this.destructors, indent) + "continue" + (if this.label.Empty() { String() } else { " '" + this.label })
+        DestructorsToString(&this.destructors, indent) + "continue" + (if this.label.Empty() { String() } else { " '" + this.label })
     }
 }
 
