@@ -251,7 +251,7 @@ class HIRLowerer {
         }
 
         for binding in this.declared_bindings {
-            if !this.used_bindings.Has(binding.0) {
+            if !Logger::HasError() && !this.used_bindings.Has(binding.0) {
                 Logger::Log("Unused variable '" + binding.1 + "', prefix it with '_' if this is intentional.", binding.0, LogSeverity::Warning);
             }
         }
@@ -1303,7 +1303,7 @@ class HIRLowerer {
 
             if !this.ValidateFieldType(field->name, field_type, declaration->_type, field) { continue; }
             let index = (if declaration->parent != null { 1 } else { 0 }) + declaration->fields.Length();
-            declaration->fields.PushBack(this.builder.BuildFieldDeclaration(field->name, field_type, index, field->initializer, field->public));
+            declaration->fields.PushBack(this.builder.BuildFieldDeclaration(field->name, field_type, index, field->initializer, field->public, this.scope_manager.current));
         }
 
         declaration->vptr = _class->parent == null && _class->destructor != null && _class->destructor->_virtual;
@@ -1689,6 +1689,14 @@ class HIRLowerer {
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
     }
 
+    fn LowerFieldInitializer(&mut this, field: *HIRFieldDeclaration) -> *HIRExpression {
+        let previous_scope = this.scope_manager.current;
+        if field->scope != null { this.scope_manager.current = field->scope; }
+        let value = this.Validate(this.LowerExpression(field->initializer), field->_type, "Incompatible field initializer types", field->initializer);
+        this.scope_manager.current = previous_scope;
+        value
+    }
+
     fn LowerFieldConstructors(&mut this, this_dereferenced: *HIRExpression, fields: &Vector<*HIRFieldDeclaration>, defaults: &mut Vector<*HIRFieldDeclaration>) -> Vector<*HIRFieldDeclaration> {
         let mut unconstructed = Vector<*HIRFieldDeclaration>();
 
@@ -1698,7 +1706,7 @@ class HIRLowerer {
             if this.IsUndef(field->initializer) {
                 this.LowerUndef(field->_type, field->initializer);
             } else if field->initializer != null {
-                let initializer = this.Validate(this.LowerExpression(field->initializer), field->_type, "Incompatible field initializer types", field->initializer);
+                let initializer = this.LowerFieldInitializer(field);
 
                 if initializer != null {
                     let value = this.LowerCopyOrMoveValue(initializer);
@@ -1757,7 +1765,7 @@ class HIRLowerer {
                 if this.IsUndef(field->initializer) {
                     if this.LowerUndef(field->_type, field->initializer) == null { return false; }
                 } else if field->initializer != null {
-                    let mut value = this.Validate(this.LowerExpression(field->initializer), field->_type, "Incompatible field initializer types", field->initializer);
+                    let mut value = this.LowerFieldInitializer(field);
                     if value == null { return false; }
                     value = this.LowerCopyOrMoveValue(value);
                     if value == null { return false; }
@@ -2259,7 +2267,7 @@ class HIRLowerer {
             }
 
             if !this.ValidateFieldType(field->name, field_type, declaration->_type, field) { continue; }
-            declaration->fields.PushBack(this.builder.BuildFieldDeclaration(field->name, field_type, declaration->fields.Length(), field->initializer, field->public));
+            declaration->fields.PushBack(this.builder.BuildFieldDeclaration(field->name, field_type, declaration->fields.Length(), field->initializer, field->public, this.scope_manager.current));
         }
 
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
