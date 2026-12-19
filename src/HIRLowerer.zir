@@ -533,7 +533,7 @@ class HIRLowerer {
                 if element == null {
                     element = array->elements[0]->_type;
 
-                    if (target->IsArray() || target->IsSlice()) && target->Element().IsCompatible(element) {
+                    if (target->IsArray() || target->IsSlice()) && target->Element().IsCompatible(&*element) {
                         element = target->Element();
                     }
                 }
@@ -633,7 +633,7 @@ class HIRLowerer {
     fn CoerceNull(&mut this, _expression: *HIRExpression, target: *HIRType) -> *HIRExpression {
         let expression = unsafe { _expression as *mut HIRExpression };
 
-        if expression == null || !expression->_type->IsNullPointer() || target->IsNullPointer() || !target->IsCompatible(expression->_type) {
+        if expression == null || !expression->_type->IsNullPointer() || target->IsNullPointer() || !target->IsCompatible(&*expression->_type) {
             return expression;
         } else if expression->kind != HIRExpressionKind::Literal {
             return this.builder.Cast(expression, target);
@@ -774,7 +774,7 @@ class HIRLowerer {
             }
         }
 
-        if target->IsClass() && expression->_type->IsClass() && *target != *expression->_type && expression->_type->IsDerivedFrom(target) {
+        if target->IsClass() && expression->_type->IsClass() && *target != *expression->_type && expression->_type->IsDerivedFrom(&*target) {
             return this.builder.Dereference(this.builder.Cast(this.builder.AddressOf(expression), this.context.ReferenceType(target, false)));
         }
 
@@ -789,7 +789,7 @@ class HIRLowerer {
             expression = this.CoerceToSlice(expression, target);
         }
 
-        if target->IsReference() && target->Pointee().IsCompatible(expression->_type) {
+        if target->IsReference() && target->Pointee().IsCompatible(&*expression->_type) {
             expression = this.builder.AddressOf(expression);
         }
 
@@ -797,12 +797,12 @@ class HIRLowerer {
             expression = this.builder.Dereference(expression);
         }
 
-        if !target->IsCompatible(expression->_type) {
+        if !target->IsCompatible(&*expression->_type) {
             Logger::Log(message.ToString() + " ('" + target->Name() + "' != '" + expression->_type->Name() + "').", node, LogSeverity::Error);
             return null;
         }
 
-        if !target->IsMutabilityCompatible(expression->_type) {
+        if !target->IsMutabilityCompatible(&*expression->_type) {
             if target->IsSlice() && !expression->_type->IsMutable() {
                 Logger::Log("Cannot create a mutable slice of an immutable value.", node, LogSeverity::Error);
             } else {
@@ -1248,7 +1248,7 @@ class HIRLowerer {
             if _type != null && field->initializer != null && !this.IsAliasAnnotation(field->_type, _type) && this.annotated_fields.Insert(field) {
                 let inferred = this.InferFieldType(field->initializer);
 
-                if inferred != null && inferred->IsSame(_type) {
+                if inferred != null && inferred->IsSame(&*_type) {
                     Logger::Log("Unnecessary type annotation for field '" + field->name + "', type can be inferred from initializer.", field->_type, LogSeverity::Warning);
                 }
             }
@@ -2023,7 +2023,7 @@ class HIRLowerer {
     }
 
     fn ConvertByConstructor(&mut this, value: *HIRExpression, _type: *HIRType, node: *ASTNode) -> *HIRExpression {
-        if !_type->IsClass() || this.ImplicitDereference(value)->_type->IsSame(_type) { return value; }
+        if !_type->IsClass() || this.ImplicitDereference(value)->_type->IsSame(&*_type) { return value; }
         let mut values = Vector<*HIRExpression>();
         values.PushBack(this.builder.NullLiteral());
         values.PushBack(value);
@@ -2487,11 +2487,11 @@ class HIRLowerer {
                 value = this.Coerce(this.LowerExpression(member->value), underlying_type);
                 if value == null { continue; }
 
-                if underlying_type->IsSame(value->_type) {
+                if underlying_type->IsSame(&*value->_type) {
                     value = this.builder.Cast(value, _type);
                 }
 
-                if !_type->IsCompatible(value->_type) {
+                if !_type->IsCompatible(&*value->_type) {
                     Logger::Log("Expected an expression of type '" + underlying_type->Name() + "'.", member->value, LogSeverity::Error);
                     continue;
                 }
@@ -2923,7 +2923,7 @@ class HIRLowerer {
                 initializer = this.Coerce(initializer, _type);
                 if initializer == null { return; }
 
-                if _type->IsSame(initializer->_type) && !this.LiteralNeedsExplicitType(original_type, _type) && !initializer->IsBlockLike() && !this.IsAliasAnnotation(_let->_type, _type) {
+                if _type->IsSame(&*initializer->_type) && !this.LiteralNeedsExplicitType(original_type, _type) && !initializer->IsBlockLike() && !this.IsAliasAnnotation(_let->_type, _type) {
                     Logger::Log("Unnecessary type annotation, type can be inferred from initializer.", _let->_type, LogSeverity::Warning);
                 }
             }
@@ -3020,7 +3020,7 @@ class HIRLowerer {
     }
 
     fn CommonType(&mut this, left: *HIRType, right: *HIRType) -> *HIRType {
-        if left->IsSame(right) || right->IsNever() {
+        if left->IsSame(&*right) || right->IsNever() {
             left
         } else if left->IsNever() {
             right
@@ -3125,7 +3125,7 @@ class HIRLowerer {
 
             if concrete != null {
                 common = this.CommonType(_type, branch->_type);
-            } else if branch->_type->IsSame(_type) {
+            } else if branch->_type->IsSame(&*_type) {
                 common = _type;
             }
 
@@ -4730,6 +4730,7 @@ class HIRLowerer {
                     let mut invalid = false;
                     let mut values = this.LowerCallArguments(&call->arguments, call, &mut invalid);
                     if invalid { return null; }
+                    this.argument_nodes[values[0]] = null;
 
                     let target = this.ImplicitDereference(values[0]);
 
@@ -4951,7 +4952,7 @@ class HIRLowerer {
             let (mut _match, mut score) = (true, 1usize);
 
             for j in 0..parameters.Length() {
-                let mut parameter_score = parameters[j]->ScoreParameter(values[j]->_type);
+                let mut parameter_score = parameters[j]->ScoreParameter(&*values[j]->_type);
 
                 if parameter_score != 0 && (parameters[j]->IsReference() || (parameters[j]->IsSlice() && values[j]->_type->IsArray())) && !values[j]->_type->IsPointer() && values[j]->category == HIRExpressionCategory::Place {
                     if parameters[j]->IsMutable() && !values[j]->mutable {
@@ -5010,8 +5011,19 @@ class HIRLowerer {
 
     fn CheckExplicitReference(&mut this, value: *HIRExpression, target: *HIRType, node: *ASTNode) {
         if node == null || value->_type->IsReference() { return; }
+
+        if target->IsReference() && value->_type->IsPointer() && target->IsCompatible(&*value->_type) {
+            if value->_type->IsNullPointer() {
+                Logger::Log("A reference cannot be null.", node, LogSeverity::Error);
+            } else if target->IsMutable() {
+                Logger::Log("Expected '&mut *' here, a pointer does not convert to a reference implicitly.", node, LogSeverity::Error);
+            } else {
+                Logger::Log("Expected '&*' here, a pointer does not convert to a reference implicitly.", node, LogSeverity::Error);
+            } return;
+        }
+
         let slice = target->IsSlice() && value->_type->IsArray();
-        if !slice && !(target->IsReference() && target->Pointee().IsCompatible(value->_type)) { return; }
+        if !slice && !(target->IsReference() && target->Pointee().IsCompatible(&*value->_type)) { return; }
 
         if target->IsMutable() {
             Logger::Log("Expected '&mut' here, this value is passed by mutable reference.", node, LogSeverity::Error);
@@ -5250,9 +5262,9 @@ class HIRLowerer {
             false
         } else if _type->IsLiteral() {
             if _type->IsInteger() {
-                target->IsInteger() && !target->IsSame(this.context.IntegerType(32, true))
+                target->IsInteger() && !target->IsSame(&*this.context.IntegerType(32, true))
             } else if _type->IsFloat() {
-                target->IsFloat() && !target->IsSame(this.context.FloatType(64))
+                target->IsFloat() && !target->IsSame(&*this.context.FloatType(64))
             } else {
                 false
             }
@@ -5615,7 +5627,9 @@ class HIRLowerer {
                     return null;
                 }
 
-                this.builder.AddressOf(value, unary->mutable)
+                let address = this.builder.AddressOf(value, unary->mutable);
+                if address->_type->IsReference() { return address; }
+                this.builder.Cast(address, this.context.ReferenceType(address->_type->Pointee(), address->_type->IsMutable()))
             },
             ASTUnaryKind::Dereference => {
                 if !value->_type->IsPointer() {
@@ -6801,7 +6815,7 @@ class HIRLowerer {
         let lowered = this.Coerce(this.LowerExpression(bound), _type);
         if lowered == null { return null; }
 
-        if lowered->kind != HIRExpressionKind::Literal || ((lowered as *HIRLiteral)->kind != HIRLiteralKind::Integer && (lowered as *HIRLiteral)->kind != HIRLiteralKind::Character) || !lowered->_type->IsSame(_type) {
+        if lowered->kind != HIRExpressionKind::Literal || ((lowered as *HIRLiteral)->kind != HIRLiteralKind::Integer && (lowered as *HIRLiteral)->kind != HIRLiteralKind::Character) || !lowered->_type->IsSame(&*_type) {
             Logger::Log("Range pattern bounds must be integer or character literals of type '" + _type->Name() + "'.", bound, LogSeverity::Error);
             return null;
         }
@@ -6830,7 +6844,7 @@ class HIRLowerer {
 
                 if literal == null { return null; }
 
-                if expected != null && !literal->_type->IsSame(expected) {
+                if expected != null && !literal->_type->IsSame(&*expected) {
                     Logger::Log("Mismatched pattern type, expected '" + expected->Name() + "' but found '" + literal->_type->Name() + "'.", pattern, LogSeverity::Error);
                     return null;
                 }
@@ -7069,7 +7083,7 @@ class HIRLowerer {
                     let declaration = (symbol->_type as *HIRStructureType)->declaration;
                     let description = "structure '" + structure->path->ToString() + "'";
 
-                    if value != null && !value->_type->IsSame(symbol->_type) {
+                    if value != null && !value->_type->IsSame(&*symbol->_type) {
                         Logger::Log("Mismatched pattern type, expected '" + value->_type->Name() + "' but found " + description + ".", pattern, LogSeverity::Error);
                         return null;
                     }
@@ -7115,7 +7129,7 @@ class HIRLowerer {
                         return null;
                     }
 
-                    if value != null && !value->_type->IsSame(member->_type) {
+                    if value != null && !value->_type->IsSame(&*member->_type) {
                         Logger::Log("Mismatched pattern type, expected '" + value->_type->Name() + "' but found " + description + ".", pattern, LogSeverity::Error);
                         return null;
                     }
@@ -7169,7 +7183,7 @@ class HIRLowerer {
                         return null;
                     }
 
-                    if value != null && !value->_type->IsSame(member->_type) {
+                    if value != null && !value->_type->IsSame(&*member->_type) {
                         Logger::Log("Mismatched pattern type, expected '" + value->_type->Name() + "' but found '" + member->_type->Name() + "'.", pattern, LogSeverity::Error);
                         return null;
                     }
@@ -7212,7 +7226,7 @@ class HIRLowerer {
                         HIRDeclarationKind::EnumerationMember => {
                             let member = symbol->declaration as *HIREnumerationMember;
 
-                            if value != null && !value->_type->IsSame(member->_type) {
+                            if value != null && !value->_type->IsSame(&*member->_type) {
                                 Logger::Log("Mismatched pattern type, expected '" + value->_type->Name() + "' but found '" + member->_type->Name() + "'.", pattern, LogSeverity::Error);
                                 return null;
                             }
@@ -7227,7 +7241,7 @@ class HIRLowerer {
                                 return null;
                             }
 
-                            if value != null && !value->_type->IsSame(member->_type) {
+                            if value != null && !value->_type->IsSame(&*member->_type) {
                                 Logger::Log("Mismatched pattern type, expected '" + value->_type->Name() + "' but found '" + member->_type->Name() + "'.", pattern, LogSeverity::Error);
                                 return null;
                             }
