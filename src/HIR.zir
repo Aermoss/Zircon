@@ -155,7 +155,18 @@ class HIRType {
             }
         }
 
+        if this.IsUpcastReference(other) {
+            return true;
+        }
+
         this == other
+    }
+
+    pub fn IsUpcastReference(&this, other: &HIRType) -> bool {
+        if !this.IsReference() || !other.IsReference() || this.IsMutable() { return false; }
+        let (left, right) = (this.Pointee(), other.Pointee());
+        if !left.IsPointer() || !right.IsPointer() || left.IsReference() || right.IsReference() { return false; }
+        left.Pointee().IsClass() && right.Pointee().IsClass() && right.Pointee().IsDerivedFrom(left.Pointee())
     }
 
     pub fn IsMutabilityCompatible(&this, other: &HIRType) -> bool {
@@ -831,13 +842,13 @@ class HIRType {
             HIRTypeKind::Class => this.GenericName(&(this as *HIRClassType)->declaration->name, (this as *HIRClassType)->declaration->instance),
             HIRTypeKind::Structure => this.GenericName(&(this as *HIRStructureType)->declaration->name, (this as *HIRStructureType)->declaration->instance),
             HIRTypeKind::Variant => this.GenericName(&(this as *HIRVariantType)->declaration->name, (this as *HIRVariantType)->declaration->instance),
-            HIRTypeKind::Enumeration => (this as *HIREnumerationType)->declaration->name,
+            HIRTypeKind::Enumeration => (this as *HIREnumerationType)->declaration->name.Copy(),
             _ => this.ToString()
         }
     }
 
     fn GenericName(&this, name: &String, instance: *GenericInstance) -> String {
-        if instance == null || instance->types.Empty() { return name; }
+        if instance == null || instance->types.Empty() { return name.Copy(); }
         let mut result = name + '<';
 
         for i in 0..instance->types.Length() {
@@ -965,7 +976,6 @@ class HIRArrayType : HIRType {
     pub element: *HIRType,
     pub length: usize,
     pub copy_constructor: *mut HIRFunctionDeclaration = null,
-    pub copy_assign: *mut HIRFunctionDeclaration = null,
     pub destructor: *mut HIRFunctionDeclaration = null;
 
     HIRArrayType(&mut this, element: *HIRType, length: usize) : HIRType(HIRTypeKind::Array) {
@@ -980,7 +990,6 @@ class HIRArrayType : HIRType {
 class HIRTupleType : HIRType {
     pub elements: Vector<*HIRType>,
     pub copy_constructor: *mut HIRFunctionDeclaration = null,
-    pub copy_assign: *mut HIRFunctionDeclaration = null,
     pub destructor: *mut HIRFunctionDeclaration = null;
 
     HIRTupleType(&mut this, elements: Vector<*HIRType>) : HIRType(HIRTypeKind::Tuple) {
@@ -1196,7 +1205,8 @@ class HIRIdentifierPattern : HIRPattern {
     pub _type: *HIRType,
     pub value: *HIRExpression,
     pub mutable: bool,
-    pub deferred = false;
+    pub deferred = false,
+    pub moved = false;
 
     HIRIdentifierPattern(&mut this, name: String, _type: *HIRType, value: *HIRExpression, mutable: bool) : HIRPattern(HIRPatternKind::Identifier) {
         (this.name, this._type, this.value, this.mutable) = (name, _type, value, mutable);
@@ -1290,7 +1300,7 @@ class HIREnumerationPattern : HIRPattern {
     }
 
     pub override fn ToString(&this) -> String {
-        this.member->name
+        this.member->name.Copy()
     }
 }
 
@@ -1600,7 +1610,8 @@ class HIRUndefLiteral : HIRLiteral {
 
 class HIRBindingReference : HIRExpression {
     pub binding: *HIRIdentifierPattern,
-    pub node: *ASTNode = null;
+    pub node: *ASTNode = null,
+    pub moving = false;
 
     HIRBindingReference(&mut this, binding: *HIRIdentifierPattern) : HIRExpression(HIRExpressionKind::BindingReference, binding->_type, HIRExpressionCategory::Place, binding->mutable) {
         this.binding = binding;
@@ -1612,7 +1623,9 @@ class HIRBindingReference : HIRExpression {
 }
 
 class HIRDeclarationReference : HIRExpression {
-    pub declaration: *HIRTypedDeclaration;
+    pub declaration: *HIRTypedDeclaration,
+    pub node: *ASTNode = null,
+    pub moving = false;
 
     HIRDeclarationReference(&mut this, declaration: *HIRTypedDeclaration, mutable: bool) : HIRExpression(HIRExpressionKind::DeclarationReference, declaration->_type, HIRExpressionCategory::Place, mutable) {
         this.declaration = declaration;
@@ -2239,10 +2252,13 @@ class HIRWhileExpression : HIRExpression {
     pub condition: *HIRCondition,
     pub destructors: Vector<*HIRExpression>,
     pub while_body: *HIRBlockExpression,
-    pub else_body: *HIRBlockExpression;
+    pub else_body: *HIRBlockExpression,
+    pub prelude: *HIRStatement,
+    pub exit_destructors: Vector<*HIRExpression>;
 
-    HIRWhileExpression(&mut this, condition: *HIRCondition, destructors: Vector<*HIRExpression>, while_body: *HIRBlockExpression, else_body: *HIRBlockExpression, _type: *HIRType) : HIRExpression(HIRExpressionKind::While, _type) {
+    HIRWhileExpression(&mut this, condition: *HIRCondition, destructors: Vector<*HIRExpression>, while_body: *HIRBlockExpression, else_body: *HIRBlockExpression, prelude: *HIRStatement, exit_destructors: Vector<*HIRExpression>, _type: *HIRType) : HIRExpression(HIRExpressionKind::While, _type) {
         (this.condition, this.destructors, this.while_body, this.else_body) = (condition, destructors, while_body, else_body);
+        (this.prelude, this.exit_destructors) = (prelude, exit_destructors);
     }
 
     pub override fn ToString(&this, indent: usize) -> String {
@@ -2389,7 +2405,7 @@ class HIRPatternChecker {
             if head == null { continue; }
             let (mut start, mut end): (HostUnsigned, HostUnsigned) = (0, 0);
             if !this.RangeOf(head, _type, &mut start, &mut end) { continue; }
-            if start > low && start <= high && !points.Contains(start) { points.PushBack(start); }
+            if start > low && start <= high && !points.Contains(&start) { points.PushBack(start); }
             if end < high && end + 1 > low && !points.Contains(end + 1) { points.PushBack(end + 1); }
         }
 
@@ -2460,7 +2476,7 @@ class HIRPatternChecker {
 
             if this.Missing(this.SpecializeRange(rows, _type, points[i], end), this.Tail(types), &mut inner) {
                 witness.PushBack(this.FormatRange(_type, points[i], end));
-                for value in inner { witness.PushBack(value); }
+                for value in inner { witness.PushBack(value.Copy()); }
                 return true;
             }
         }
@@ -2493,7 +2509,7 @@ class HIRPatternChecker {
         match pattern->kind {
             HIRPatternKind::Literal => this.LiteralKey((pattern as *HIRLiteralPattern)->literal),
             HIRPatternKind::Enumeration => this.MemberKey((pattern as *HIREnumerationPattern)->member),
-            HIRPatternKind::Variant => (pattern as *HIRVariantPattern)->member->name,
+            HIRPatternKind::Variant => (pattern as *HIRVariantPattern)->member->name.Copy(),
             _ => String()
         }
     }
@@ -2512,13 +2528,13 @@ class HIRPatternChecker {
             for member in (_type as *HIREnumerationType)->declaration->members {
                 let key = this.MemberKey(member);
 
-                if !keys.Contains(key) {
+                if !keys.Contains(&key) {
                     keys.PushBack(key);
                 }
             }
         } else if _type->IsVariant() {
             for member in (_type as *HIRVariantType)->declaration->members {
-                keys.PushBack(member->name);
+                keys.PushBack(member->name.Copy());
             }
         } else if _type->IsStructure() || _type->IsTuple() || _type->IsArray() {
             keys.PushBack(String());
@@ -2623,12 +2639,12 @@ class HIRPatternChecker {
 
         if head != null && head->kind == HIRPatternKind::Or {
             for alternative in (head as *HIROrPattern)->patterns {
-                let mut expanded: Vector<*HIRPattern> = row;
+                let mut expanded = row.Copy();
                 expanded[0] = alternative;
                 this.ExpandRow(&expanded, rows);
             }
         } else {
-            rows.PushBack(row);
+            rows.PushBack(row.Copy());
         }
     }
 
@@ -2701,7 +2717,7 @@ class HIRPatternChecker {
         if !this.IsFinite(_type) { return false; }
 
         for key in this.Constructors(_type) {
-            if !heads.Has(key) { return false; }
+            if !heads.Has(&key) { return false; }
         }
 
         true
@@ -2725,7 +2741,7 @@ class HIRPatternChecker {
 
         if head != null && head->kind == HIRPatternKind::Or {
             for alternative in (head as *HIROrPattern)->patterns {
-                let mut candidate: Vector<*HIRPattern> = vector;
+                let mut candidate = vector.Copy();
                 candidate[0] = alternative;
                 if this.Useful(&expanded, &candidate, types) { return true; }
             } return false;
@@ -2781,9 +2797,9 @@ class HIRPatternChecker {
 
                 if this.Missing(this.Specialize(&expanded, key, arity), &field_types, &mut inner) {
                     let mut fields = Vector<String>();
-                    for i in 0..arity { fields.PushBack(inner[i]); }
+                    for i in 0..arity { fields.PushBack(inner[i].Copy()); }
                     witness.PushBack(this.Format(_type, key, &fields));
-                    for i in arity..inner.Length() { witness.PushBack(inner[i]); }
+                    for i in arity..inner.Length() { witness.PushBack(inner[i].Copy()); }
                     return true;
                 }
             } return false;
@@ -2796,7 +2812,7 @@ class HIRPatternChecker {
             witness.PushBack('_'.ToString());
         } else {
             for key in this.Constructors(_type) {
-                if heads.Has(key) { continue; }
+                if heads.Has(&key) { continue; }
                 let mut fields = Vector<String>();
 
                 while fields.Length() < this.FieldTypes(_type, key).Length() {
@@ -2809,7 +2825,7 @@ class HIRPatternChecker {
         }
 
         for value in inner {
-            witness.PushBack(value);
+            witness.PushBack(value.Copy());
         }
 
         true
@@ -2839,7 +2855,7 @@ class HIRPatternChecker {
 
     pub fn Format(&this, _type: *HIRType, key: &String, fields: &Vector<String>) -> String {
         if _type->IsBoolean() {
-            return key;
+            return key.Copy();
         } else if _type->IsEnumeration() {
             let declaration = (_type as *HIREnumerationType)->declaration;
 
@@ -2855,7 +2871,7 @@ class HIRPatternChecker {
 
             if member->structure {
                 let mut names = Vector<String>();
-                for field in member->fields { names.PushBack(field->name); }
+                for field in member->fields { names.PushBack(field->name.Copy()); }
                 return result + this.FormatFields(&names, fields);
             }
 
@@ -2868,7 +2884,7 @@ class HIRPatternChecker {
         } else if _type->IsStructure() {
             let declaration = (_type as *HIRStructureType)->declaration;
             let mut names = Vector<String>();
-            for field in declaration->fields { names.PushBack(field->name); }
+            for field in declaration->fields { names.PushBack(field->name.Copy()); }
             return declaration->name + this.FormatFields(&names, fields);
         } else if _type->IsTuple() {
             let mut result = "(".ToString();
@@ -2893,11 +2909,12 @@ class HIRPatternChecker {
 class HIRMatchArm {
     pub pattern: *HIRPattern,
     pub guard: *HIRExpression,
+    pub binding: *HIRPattern,
     pub destructors = Vector<*HIRExpression>(),
     pub body: *HIRBlockExpression;
 
-    HIRMatchArm(&mut this, pattern: *HIRPattern, guard: *HIRExpression, body: *HIRBlockExpression) {
-        (this.pattern, this.guard, this.body) = (pattern, guard, body);
+    HIRMatchArm(&mut this, pattern: *HIRPattern, guard: *HIRExpression, binding: *HIRPattern, body: *HIRBlockExpression) {
+        (this.pattern, this.guard, this.binding, this.body) = (pattern, guard, binding, body);
     }
 
     pub fn ToString(&this, indent: usize) -> String {
@@ -2948,7 +2965,7 @@ class HIRMatchExpression : HIRExpression {
         let mut witness = Vector<String>();
 
         if checker.Missing(&rows, &types, &mut witness) {
-            missing.PushBack(witness[0]);
+            missing.PushBack(witness[0].Copy());
         }
 
         missing
@@ -3210,10 +3227,16 @@ class HIRLinkableDeclaration : HIRTypedDeclaration {
 
 class HIRParameterDeclaration : HIRTypedDeclaration {
     pub mutable: bool,
-    pub addressable = false;
+    pub addressable = false,
+    pub moved = false,
+    pub pack: *ASTNode = null;
 
     HIRParameterDeclaration(&mut this, name: String, _type: *HIRType, mutable: bool) : HIRTypedDeclaration(HIRDeclarationKind::Parameter, name, _type) {
         this.mutable = mutable;
+    }
+
+    HIRParameterDeclaration(&mut this, name: String, _type: *HIRType, pack: *ASTNode) : HIRTypedDeclaration(HIRDeclarationKind::Parameter, name, _type) {
+        (this.mutable, this.pack) = (false, pack);
     }
 
     pub override fn ToString(&this) -> String {
@@ -3295,6 +3318,7 @@ class HIRClassDeclaration : HIRTypedDeclaration {
     pub fields = Vector<*HIRFieldDeclaration>(),
     pub constructors = Vector<*mut HIRFunctionDeclaration>(),
     pub destructor: *mut HIRFunctionDeclaration = null,
+    pub copy: *mut HIRFunctionDeclaration = null,
     pub methods = Vector<*mut HIRFunctionDeclaration>(),
     pub instance: *GenericInstance = null,
     pub node: *ASTClassDeclaration = null,
@@ -3345,7 +3369,6 @@ class HIRStructureDeclaration : HIRTypedDeclaration {
     pub fields = Vector<*HIRFieldDeclaration>(),
     pub methods = Vector<*mut HIRFunctionDeclaration>(),
     pub copy_constructor: *mut HIRFunctionDeclaration = null,
-    pub copy_assign: *mut HIRFunctionDeclaration = null,
     pub destructor: *mut HIRFunctionDeclaration = null,
     pub instance: *GenericInstance = null,
     pub packed: bool;
@@ -3365,7 +3388,7 @@ class HIRStructureDeclaration : HIRTypedDeclaration {
                 result += "    " + this.fields[i]->ToString();
             }
 
-            if this.copy_constructor != null || this.destructor != null || !this.methods.Empty() || this.copy_assign != null {
+            if this.copy_constructor != null || this.destructor != null || !this.methods.Empty() {
                 result += ';';
             } result += '\n';
         }
@@ -3381,10 +3404,6 @@ class HIRStructureDeclaration : HIRTypedDeclaration {
         for method in this.methods {
             if method->deferred { continue; }
             result += "\n    " + method->ToString(1) + '\n';
-        }
-
-        if this.copy_assign != null {
-            result += "\n    " + this.copy_assign->ToString(1) + '\n';
         }
 
         result + '}'
@@ -3477,7 +3496,6 @@ class HIRVariantDeclaration : HIRTypedDeclaration {
     pub members = Vector<*HIRVariantMember>(),
     pub methods = Vector<*mut HIRFunctionDeclaration>(),
     pub copy_constructor: *mut HIRFunctionDeclaration = null,
-    pub copy_assign: *mut HIRFunctionDeclaration = null,
     pub destructor: *mut HIRFunctionDeclaration = null,
     pub instance: *GenericInstance = null;
 
@@ -3494,7 +3512,7 @@ class HIRVariantDeclaration : HIRTypedDeclaration {
                 result += "    " + this.members[i]->ToString();
             }
 
-            if this.copy_constructor != null || this.destructor != null || !this.methods.Empty() || this.copy_assign != null {
+            if this.copy_constructor != null || this.destructor != null || !this.methods.Empty() {
                 result += ';';
             } result += '\n';
         }
@@ -3510,10 +3528,6 @@ class HIRVariantDeclaration : HIRTypedDeclaration {
         for method in this.methods {
             if method->deferred { continue; }
             result += "\n    " + method->ToString(1) + '\n';
-        }
-
-        if this.copy_assign != null {
-            result += "\n    " + this.copy_assign->ToString(1) + '\n';
         }
 
         result + '}'
@@ -4321,8 +4335,8 @@ class HIRBuilder {
         this.context->arena.New<HIRIfExpression>(condition, destructors, then_body, else_body, _type)
     }
 
-    pub fn While(&mut this, condition: *HIRCondition, destructors: Vector<*HIRExpression>, while_body: *HIRBlockExpression, else_body: *HIRBlockExpression) -> *mut HIRWhileExpression {
-        this.context->arena.New<HIRWhileExpression>(condition, destructors, while_body, else_body, this.context->UnitType())
+    pub fn While(&mut this, condition: *HIRCondition, destructors: Vector<*HIRExpression>, while_body: *HIRBlockExpression, else_body: *HIRBlockExpression, prelude: *HIRStatement, exit_destructors: Vector<*HIRExpression>) -> *mut HIRWhileExpression {
+        this.context->arena.New<HIRWhileExpression>(condition, destructors, while_body, else_body, prelude, exit_destructors, this.context->UnitType())
     }
 
     pub fn Loop(&mut this) -> *mut HIRLoopExpression {
@@ -4333,8 +4347,8 @@ class HIRBuilder {
         this.context->arena.New<HIRForExpression>(iterator, target, condition, step, destructors, body, this.context->UnitType())
     }
 
-    pub fn BuildMatchArm(&mut this, pattern: *HIRPattern, guard: *HIRExpression, body: *HIRBlockExpression) -> *mut HIRMatchArm {
-        this.context->arena.New<HIRMatchArm>(pattern, guard, body)
+    pub fn BuildMatchArm(&mut this, pattern: *HIRPattern, guard: *HIRExpression, binding: *HIRPattern, body: *HIRBlockExpression) -> *mut HIRMatchArm {
+        this.context->arena.New<HIRMatchArm>(pattern, guard, binding, body)
     }
 
     pub fn Match(&mut this, target: *HIRExpression, destructors: Vector<*HIRExpression>, arms: Vector<*HIRMatchArm>, _type: *HIRType) -> *mut HIRMatchExpression {
@@ -4379,6 +4393,10 @@ class HIRBuilder {
 
     pub fn BuildParameterDeclaration(&mut this, name: String, _type: *HIRType, mutable: bool) -> *mut HIRParameterDeclaration {
         this.context->arena.New<HIRParameterDeclaration>(name, _type, mutable)
+    }
+
+    pub fn BuildPackParameterDeclaration(&mut this, name: String, _type: *HIRType, node: *ASTNode) -> *mut HIRParameterDeclaration {
+        this.context->arena.New<HIRParameterDeclaration>(name, _type, node)
     }
 
     pub fn BuildFunctionDeclaration(&mut this, name: String, parameters: Vector<*HIRParameterDeclaration>, _return: *HIRType, _type: *HIRType, no_mangle: bool, public: bool, abi: HIRDeclarationABI, node: *ASTFunctionDeclaration, _virtual: bool, _override: bool, _unsafe: bool, abstract: bool) -> *mut HIRFunctionDeclaration {

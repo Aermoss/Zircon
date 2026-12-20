@@ -39,6 +39,8 @@ class MIRLowerer {
     initialization_markers = Vector<*MIRInitializationMarker>(),
     tracked_bindings = Map<*HIRIdentifierPattern, usize>(),
     tracked_fields = Map<*HIRFieldDeclaration, usize>(),
+    tracked_parameters = Map<*HIRDeclaration, usize>(),
+    moved_references = Set<*HIRExpression>(),
     constructor_this: *HIRDeclaration = null,
     default_fields = Map<*HIRFieldDeclaration, bool>(),
     field_instance = false,
@@ -227,7 +229,7 @@ class MIRLowerer {
     fn LowerConstantDeclarationFirstPass(&mut this, constant: *HIRConstantDeclaration) {
         let _type = this.LowerType(constant->_type);
         if _type == null { return; }
-        this.declarations[constant] = this.builder.BuildConstant(constant->name, _type, null);
+        this.declarations[constant] = this.builder.BuildConstant(constant->name.Copy(), _type, null);
     }
 
     fn LowerConstantDeclarationSecondPass(&mut this, constant: *HIRConstantDeclaration) {
@@ -247,7 +249,7 @@ class MIRLowerer {
     fn LowerStaticDeclarationFirstPass(&mut this, _static: *HIRStaticDeclaration) {
         let _type = this.LowerType(_static->_type);
         if _type == null { return; }
-        this.declarations[_static] = this.builder.BuildStatic(_static->name, _type, _static->mutable, null, this.LowerLinkage(_static->linkage));
+        this.declarations[_static] = this.builder.BuildStatic(_static->name.Copy(), _type, _static->mutable, null, this.LowerLinkage(_static->linkage));
     }
 
     fn LowerStaticDeclarationSecondPass(&mut this, _static: *HIRStaticDeclaration) {
@@ -407,12 +409,12 @@ class MIRLowerer {
 
     fn LowerFunctionDeclarationFirstPass(&mut this, function: *HIRFunctionDeclaration) {
         if function->deferred { return; }
-        let mut name = function->name;
+        let mut name = function->name.Copy();
 
         if function->abi == HIRDeclarationABI::Native && !function->no_mangle {
             let mut types = Vector<*HIRType>();
-            if function->instance != null { types = function->instance->types; }
-            name = Mangler::MangleFunction(&name, function->_type, &types, this.namespaces);
+            if function->instance != null { types = function->instance->types.Copy(); }
+            name = Mangler::MangleFunction(&name, function->_type, &types, this.namespaces.Copy());
         }
 
         let abi = this.ClassifyDeclaration(function);
@@ -428,7 +430,7 @@ class MIRLowerer {
             _parameters.PushBack(lowered_parameter);
         }
 
-        let mut parameters = Vector<*HIRParameterDeclaration>(&function->parameters);
+        let mut parameters = function->parameters.Copy();
 
         if function->caller_location != null {
             parameters.PushBack(function->caller_location);
@@ -437,7 +439,7 @@ class MIRLowerer {
         for i in 0..parameters.Length() {
             let parameter = parameters[i];
             let lowered_type = this.ABIType(&abi.parameters[i], parameter->_type);
-            let lowered_parameter = this.builder.BuildParameter(parameter->name, _parameters.Length() as u32, lowered_type);
+            let lowered_parameter = this.builder.BuildParameter(parameter->name.Copy(), _parameters.Length() as u32, lowered_type);
             lowered_parameter->attributes = this.ABIAttributes(&abi.parameters[i], parameter->_type);
             _parameters.PushBack(lowered_parameter);
         }
@@ -461,7 +463,7 @@ class MIRLowerer {
             this.indirect_return = null;
         }
 
-        let mut parameters = Vector<*HIRParameterDeclaration>(&function->parameters);
+        let mut parameters = function->parameters.Copy();
 
         if function->caller_location != null {
             parameters.PushBack(function->caller_location);
@@ -476,18 +478,26 @@ class MIRLowerer {
                 if this.IsAggregate(parameter->_type) || parameter->addressable {
                     this.parameters[parameter] = lowered;
                 } else {
-                    this.parameters[parameter] = this.builder.BuildLoad(parameter->name, lowered);
+                    this.parameters[parameter] = this.builder.BuildLoad(parameter->name.Copy(), lowered);
                 }
             } else if value.mode == ABIPassMode::Cast {
-                let slot = this.ABISlot(parameter->name, parameter->_type, &value);
+                let slot = this.ABISlot(parameter->name.Copy(), parameter->_type, &value);
                 this.builder.BuildStore(lowered, this.ABICastPointer(slot, &value))->alignment = this.ABIAlignment(parameter->_type, &value);
                 this.parameters[parameter] = slot;
             } else if parameter->addressable {
-                let alloca = this.builder.BuildAlloca(parameter->name, this.LowerType(parameter->_type));
+                let alloca = this.builder.BuildAlloca(parameter->name.Copy(), this.LowerType(parameter->_type));
                 this.builder.BuildStore(lowered, alloca);
                 this.parameters[parameter] = alloca;
             } else {
                 this.parameters[parameter] = lowered;
+            }
+        }
+
+        for parameter in function->parameters {
+            if parameter->moved {
+                let place = this.TrackPlace(parameter->name.Copy(), false, parameter->_type, false);
+                this.tracked_parameters[parameter as *HIRDeclaration] = place;
+                this.MarkInitialized(place);
             }
         }
 
@@ -497,11 +507,11 @@ class MIRLowerer {
             this.constructor_this = function->parameters[0];
 
             for field in function->uninitialized_fields {
-                this.tracked_fields[field] = this.TrackPlace(field->name, true, field->_type, false);
+                this.tracked_fields[field] = this.TrackPlace(field->name.Copy(), true, field->_type, false);
             }
 
             for field in function->default_fields {
-                let probe = this.context.arena.New<MIRInitializationPlace>(field->name, true, null as *MIRValue, true, false);
+                let probe = this.context.arena.New<MIRInitializationPlace>(field->name.Copy(), true, null as *MIRValue, true, false);
                 this.initialization_places.PushBack(probe);
                 let place = this.initialization_places.Length() - 1;
                 this.tracked_fields[field] = place;
@@ -539,6 +549,8 @@ class MIRLowerer {
         this.initialization_markers.Clear();
         this.tracked_bindings.Clear();
         this.tracked_fields.Clear();
+        this.tracked_parameters.Clear();
+        this.moved_references.Clear();
         this.constructor_this = null;
     }
 
@@ -564,6 +576,21 @@ class MIRLowerer {
 
     fn MarkInitialized(&mut this, place: usize) {
         this.MarkInitialized(place, null);
+    }
+
+    fn MarkMoved(&mut this, place: usize, node: *ASTNode) {
+        let flag = this.initialization_places[place]->flag;
+
+        if flag != null {
+            this.builder.BuildStore(this.builder.ConstantInteger(0, this.context.IntegerType(1)), flag);
+        }
+
+        unsafe {
+            let tracked = this.initialization_places[place] as *mut MIRInitializationPlace;
+            tracked->moved = true;
+            if node != null && !tracked->moves.Contains(&node) { tracked->moves.PushBack(node); }
+        }
+        this.MarkInitialization(MIRInitializationEvent::Move, place, node);
     }
 
     fn MarkInitialized(&mut this, place: usize, node: *ASTNode) {
@@ -599,7 +626,8 @@ class MIRLowerer {
 
     fn TrackedPlace(&this, expression: *HIRExpression) -> usize {
         match expression->kind {
-            HIRExpressionKind::BindingReference => this.tracked_bindings.Get((expression as *HIRBindingReference)->binding, MIR_NO_PLACE),
+            HIRExpressionKind::BindingReference => this.tracked_bindings.Get(&(expression as *HIRBindingReference)->binding, MIR_NO_PLACE),
+            HIRExpressionKind::DeclarationReference => this.tracked_parameters.Get((expression as *HIRDeclarationReference)->declaration as *HIRDeclaration, MIR_NO_PLACE),
             HIRExpressionKind::FieldAccess => {
                 if this.constructor_this == null { return MIR_NO_PLACE; }
                 let access = expression as *HIRFieldAccessExpression;
@@ -607,7 +635,7 @@ class MIRLowerer {
                 if instance->kind != HIRExpressionKind::Unary || (instance as *HIRUnaryExpression)->kind != HIRUnaryKind::Dereference { return MIR_NO_PLACE; }
                 let reference = (instance as *HIRUnaryExpression)->operand;
                 if reference->kind != HIRExpressionKind::DeclarationReference || (reference as *HIRDeclarationReference)->declaration as *HIRDeclaration != this.constructor_this { return MIR_NO_PLACE; }
-                this.tracked_fields.Get(access->field, MIR_NO_PLACE)
+                this.tracked_fields.Get(&access->field, MIR_NO_PLACE)
             },
             _ => MIR_NO_PLACE
         }
@@ -615,14 +643,16 @@ class MIRLowerer {
 
     fn LowerTrackedPlace(&mut this, expression: *HIRExpression) -> *MIRValue {
         if expression->kind == HIRExpressionKind::BindingReference {
-            this.bindings.Get((expression as *HIRBindingReference)->binding, null)
+            this.bindings.Get(&(expression as *HIRBindingReference)->binding, null)
+        } else if expression->kind == HIRExpressionKind::DeclarationReference {
+            this.parameters.Get((expression as *HIRDeclarationReference)->declaration as *HIRDeclaration, null)
         } else {
             this.LowerFieldAccessPlace(expression as *HIRFieldAccessExpression)
         }
     }
 
     fn LowerClassDeclarationFirstPass(&mut this, _class: *HIRClassDeclaration) {
-        this.types[_class->_type] = this.builder.BuildType(_class->name, this.context.StructureType(_class->name));
+        this.types[_class->_type] = this.builder.BuildType(_class->name.Copy(), this.context.StructureType(_class->name.Copy()));
     }
 
     fn LowerClassDeclarationSecondPass(&mut this, _class: *HIRClassDeclaration) {
@@ -649,12 +679,12 @@ class MIRLowerer {
 
     fn LowerClassDeclarationThirdPass(&mut this, _class: *HIRClassDeclaration) {
         let mut types = Vector<*HIRType>();
-        if _class->instance != null { types = _class->instance->types; }
-        this.namespaces.PushBack(Mangler::MangleName(&_class->name, &types, this.namespaces));
+        if _class->instance != null { types = _class->instance->types.Copy(); }
+        this.namespaces.PushBack(Mangler::MangleName(&_class->name, &types, this.namespaces.Copy()));
 
         if !_class->vtable.Empty() {
             let _type = this.context.ArrayType(this.context.PointerType(this.context.IntegerType(8)), _class->vtable.Length());
-            this.vtables[_class] = this.builder.BuildStatic(Mangler::MangleName("vtable".ToString(), Vector<*HIRType>(), this.namespaces), _type, false, null, MIRDeclarationLinkage::Internal);
+            this.vtables[_class] = this.builder.BuildStatic(Mangler::MangleName("vtable".ToString(), Vector<*HIRType>(), this.namespaces.Copy()), _type, false, null, MIRDeclarationLinkage::Internal);
         }
 
         for constructor in _class->constructors {
@@ -689,7 +719,7 @@ class MIRLowerer {
                 entries.PushBack(entry);
             }
 
-            this.vtables[_class]->initializer = this.builder.ConstantArray(entries, this.context.ArrayType(pointer, entries.Length()));
+            this.vtables[_class]->initializer = this.builder.ConstantArray(entries.Copy(), this.context.ArrayType(pointer, entries.Length()));
         }
 
         for constructor in _class->constructors {
@@ -706,7 +736,7 @@ class MIRLowerer {
     }
 
     fn LowerStructureDeclarationFirstPass(&mut this, structure: *HIRStructureDeclaration) {
-        this.types[structure->_type] = this.builder.BuildType(structure->name, this.context.StructureType(structure->name));
+        this.types[structure->_type] = this.builder.BuildType(structure->name.Copy(), this.context.StructureType(structure->name.Copy()));
     }
 
     fn LowerStructureDeclarationSecondPass(&mut this, structure: *HIRStructureDeclaration) {
@@ -723,8 +753,8 @@ class MIRLowerer {
 
     fn LowerStructureDeclarationThirdPass(&mut this, structure: *HIRStructureDeclaration) {
         let mut types = Vector<*HIRType>();
-        if structure->instance != null { types = structure->instance->types; }
-        this.namespaces.PushBack(Mangler::MangleName(&structure->name, &types, this.namespaces));
+        if structure->instance != null { types = structure->instance->types.Copy(); }
+        this.namespaces.PushBack(Mangler::MangleName(&structure->name, &types, this.namespaces.Copy()));
 
         if structure->copy_constructor != null {
             this.LowerFunctionDeclarationFirstPass(structure->copy_constructor);
@@ -736,10 +766,6 @@ class MIRLowerer {
 
         for method in structure->methods {
             this.LowerFunctionDeclarationFirstPass(method);
-        }
-
-        if structure->copy_assign != null {
-            this.LowerFunctionDeclarationFirstPass(structure->copy_assign);
         }
 
         this.namespaces.PopBack();
@@ -757,14 +783,10 @@ class MIRLowerer {
         for method in structure->methods {
             this.LowerFunctionDeclarationSecondPass(method);
         }
-
-        if structure->copy_assign != null {
-            this.LowerFunctionDeclarationSecondPass(structure->copy_assign);
-        }
     }
 
     fn LowerVariantDeclarationFirstPass(&mut this, variant: *HIRVariantDeclaration) {
-        this.types[variant->_type] = this.builder.BuildType(variant->name, this.context.StructureType(variant->name));
+        this.types[variant->_type] = this.builder.BuildType(variant->name.Copy(), this.context.StructureType(variant->name.Copy()));
     }
 
     fn LowerVariantDeclarationSecondPass(&mut this, variant: *HIRVariantDeclaration) {
@@ -776,8 +798,8 @@ class MIRLowerer {
 
     fn LowerVariantDeclarationThirdPass(&mut this, variant: *HIRVariantDeclaration) {
         let mut types = Vector<*HIRType>();
-        if variant->instance != null { types = variant->instance->types; }
-        this.namespaces.PushBack(Mangler::MangleName(&variant->name, &types, this.namespaces));
+        if variant->instance != null { types = variant->instance->types.Copy(); }
+        this.namespaces.PushBack(Mangler::MangleName(&variant->name, &types, this.namespaces.Copy()));
 
         if variant->copy_constructor != null {
             this.LowerFunctionDeclarationFirstPass(variant->copy_constructor);
@@ -789,10 +811,6 @@ class MIRLowerer {
 
         for method in variant->methods {
             this.LowerFunctionDeclarationFirstPass(method);
-        }
-
-        if variant->copy_assign != null {
-            this.LowerFunctionDeclarationFirstPass(variant->copy_assign);
         }
 
         this.namespaces.PopBack();
@@ -810,14 +828,10 @@ class MIRLowerer {
         for method in variant->methods {
             this.LowerFunctionDeclarationSecondPass(method);
         }
-
-        if variant->copy_assign != null {
-            this.LowerFunctionDeclarationSecondPass(variant->copy_assign);
-        }
     }
 
     fn LowerExtendDeclarationFirstPass(&mut this, _extend: *HIRExtendDeclaration) {
-        this.namespaces.PushBack(Mangler::MangleName(&_extend->name, Vector<*HIRType>(), this.namespaces));
+        this.namespaces.PushBack(Mangler::MangleName(&_extend->name, Vector<*HIRType>(), this.namespaces.Copy()));
 
         for method in _extend->methods {
             this.LowerFunctionDeclarationFirstPass(method);
@@ -833,7 +847,7 @@ class MIRLowerer {
     }
 
     fn LowerAssemblyDeclaration(&mut this, assembly: *HIRAssemblyDeclaration) {
-        this.builder.BuildAssembly(assembly->text);
+        this.builder.BuildAssembly(assembly->text.Copy());
     }
 
     fn LowerStatement(&mut this, statement: *HIRStatement) {
@@ -895,7 +909,7 @@ class MIRLowerer {
         for input in assembly->inputs {
             let value = this.LowerExpression(input->expression);
             if value == null { continue; }
-            inputs.PushBack(this.builder.BuildAssemblyOperand(input->name, value));
+            inputs.PushBack(this.builder.BuildAssemblyOperand(input->name.Copy(), value));
         }
 
         let mut outputs = Vector<*MIRAssemblyOperand>();
@@ -905,11 +919,11 @@ class MIRLowerer {
             let tracked = this.TrackedPlace(output->expression);
             let value = if tracked != MIR_NO_PLACE { this.LowerTrackedPlace(output->expression) } else { this.LowerPlaceExpression(output->expression) };
             if value == null { continue; }
-            outputs.PushBack(this.builder.BuildAssemblyOperand(output->name, value));
+            outputs.PushBack(this.builder.BuildAssemblyOperand(output->name.Copy(), value));
             if tracked != MIR_NO_PLACE { initialized.PushBack(tracked); }
         }
 
-        this.builder.BuildAssembly(assembly->_volatile, assembly->text, inputs, outputs, assembly->clobbers);
+        this.builder.BuildAssembly(assembly->_volatile, assembly->text.Copy(), inputs, outputs, assembly->clobbers.Copy());
 
         for place in initialized {
             this.MarkInitialized(place);
@@ -1070,6 +1084,10 @@ class MIRLowerer {
         this.builder.SetCurrentBlock(condition_block);
         let mut condition: *MIRValue = null;
 
+        if _while->prelude != null {
+            this.LowerStatement(_while->prelude);
+        }
+
         if _while->condition->pattern != null {
             let target = this.LowerPlaceExpression(_while->condition->expression);
             if target == null { return; }
@@ -1085,7 +1103,23 @@ class MIRLowerer {
         }
 
         let exit_block = if entered != null { this.builder.BuildBlock("while.exit".ToString()) } else { end_block };
-        this.builder.BuildConditionalBranch(condition, body_block, exit_block);
+
+        if _while->exit_destructors.Empty() {
+            this.builder.BuildConditionalBranch(condition, body_block, exit_block);
+        } else {
+            let fail_block = this.builder.BuildBlock("while.fail".ToString());
+            this.builder.BuildConditionalBranch(condition, body_block, fail_block);
+            this.builder.SetCurrentBlock(fail_block);
+
+            for destructor in _while->exit_destructors {
+                this.LowerExpression(destructor);
+            }
+
+            if !this.builder.GetCurrentBlock()->HasTerminator() {
+                this.builder.BuildBranch(exit_block);
+            }
+        }
+
         this.builder.SetCurrentBlock(body_block);
 
         if entered != null {
@@ -1323,6 +1357,10 @@ class MIRLowerer {
                 this.builder.SetCurrentBlock(guard_block);
             }
 
+            if arm->binding != null {
+                this.BindPattern(arm->binding);
+            }
+
             this.LowerBlockExpression(arm->body, destination);
 
             if !this.builder.GetCurrentBlock()->HasTerminator() {
@@ -1405,15 +1443,15 @@ class MIRLowerer {
     }
 
     fn StringStatic(&mut this, value: &String) -> *MIRStaticDeclaration {
-        if this.strings.Has(value) {
-            return this.strings[value];
+        if this.strings.Has(&value) {
+            return this.strings[&value];
         }
 
         let name = "string." + String::FromInteger(this.strings.Length() as HostUnsigned);
         let array_type = this.context.ArrayType(this.context.IntegerType(8), value.Length() + 1);
-        let initializer = this.builder.ConstantString(value, array_type);
+        let initializer = this.builder.ConstantString(value.Copy(), array_type);
         let _static = this.builder.BuildStatic(name, array_type, false, initializer, MIRDeclarationLinkage::Private);
-        this.strings[value] = _static;
+        this.strings[&value] = _static;
         _static
     }
 
@@ -1426,7 +1464,7 @@ class MIRLowerer {
             match literal->kind {
                 HIRLiteralKind::String => {
                     if _type->kind == MIRTypeKind::Array {
-                        return this.builder.ConstantString((literal as *HIRStringLiteral)->value, _type);
+                        return this.builder.ConstantString((literal as *HIRStringLiteral)->value.Copy(), _type);
                     }
 
                     return this.builder.ReferenceDeclaration(this.StringStatic(&(literal as *HIRStringLiteral)->value));
@@ -1495,28 +1533,44 @@ class MIRLowerer {
     }
 
     fn LowerPlaceExpression(&mut this, expression: *HIRExpression) -> *MIRValue {
-        if !expression->shared && this.temporaries.Has(expression) {
+        if !expression->shared && this.temporaries.Has(&expression) {
             return this.temporaries[expression];
         } else {
             match expression->kind {
                 HIRExpressionKind::BindingReference => {
                     let reference = expression as *HIRBindingReference;
-                    let place = this.tracked_bindings.Get(reference->binding, MIR_NO_PLACE);
+                    let place = this.tracked_bindings.Get(&reference->binding, MIR_NO_PLACE);
 
-                    if place != MIR_NO_PLACE {
+                    if place != MIR_NO_PLACE && !this.moved_references.Has(&expression) {
                         this.MarkInitialization(MIRInitializationEvent::Use, place, reference->node);
+
+                        if reference->moving {
+                            this.MarkMoved(place, reference->node);
+                            this.moved_references.Insert(expression);
+                        }
                     }
 
-                    return this.bindings.Get(reference->binding, null);
+                    return this.bindings.Get(&reference->binding, null);
                 },
                 HIRExpressionKind::DeclarationReference => {
                     let declaration = (expression as *HIRDeclarationReference)->declaration;
                     this.MarkEscape(declaration);
+                    let place = this.tracked_parameters.Get(declaration as *HIRDeclaration, MIR_NO_PLACE);
 
-                    if this.declarations.Has(declaration) {
+                    if place != MIR_NO_PLACE && !this.moved_references.Has(&expression) {
+                        let reference = expression as *HIRDeclarationReference;
+                        this.MarkInitialization(MIRInitializationEvent::Use, place, reference->node);
+
+                        if reference->moving {
+                            this.MarkMoved(place, reference->node);
+                            this.moved_references.Insert(expression);
+                        }
+                    }
+
+                    if this.declarations.Has(&declaration) {
                         return this.builder.ReferenceDeclaration(this.declarations[declaration]);
                     } else if declaration->kind == HIRDeclarationKind::Parameter && ((declaration as *HIRParameterDeclaration)->addressable || this.IsAggregate((declaration as *HIRParameterDeclaration)->_type)) {
-                        return this.parameters.Get(declaration, null);
+                        return this.parameters.Get(&declaration, null);
                     }
                 },
                 _ => {}
@@ -1592,7 +1646,7 @@ class MIRLowerer {
             this.MarkEscape(declaration);
 
             if declaration->kind == HIRDeclarationKind::Parameter && !(declaration as *HIRParameterDeclaration)->addressable && !this.IsAggregate((declaration as *HIRParameterDeclaration)->_type) {
-                return this.parameters.Get(declaration, null);
+                return this.parameters.Get(&declaration, null);
             }
         }
 
@@ -1722,7 +1776,7 @@ class MIRLowerer {
             fields.PushBack(this.LowerType(field->_type));
         }
 
-        let member_type = this.context.StructureType(fields);
+        let member_type = this.context.StructureType(fields.Copy());
         let pointer = this.builder.BuildCast("variant.cast".ToString(), MIRCastKind::Bitcast, destination, this.context.PointerType(member_type));
         let tag_pointer = this.builder.BuildStructGEP("variant.tag".ToString(), pointer, 0, this.context.PointerType(tag_type));
         this.builder.BuildStore(this.builder.ConstantInteger(member->index as HostUnsigned, tag_type), tag_pointer);
@@ -1800,6 +1854,11 @@ class MIRLowerer {
         let place = this.LowerPlaceExpression(assignment->left);
         let value = this.LowerExpression(assignment->right);
         if place == null || value == null { return null; }
+
+        if !assignment->initializing && assignment->drop != null {
+            this.LowerExpression(assignment->drop);
+        }
+
         this.builder.BuildStore(value, place);
         this.UnitConstant()
     }
@@ -1841,7 +1900,7 @@ class MIRLowerer {
 
     fn LowerCallExpression(&mut this, call: *HIRCallExpression, destination: *MIRValue) -> *MIRValue {
         let _return = call->callee->_type->Return();
-        let mut parameters = Vector<*HIRType>(call->callee->_type->Parameters());
+        let mut parameters = call->callee->_type->Parameters().Copy();
         let fixed = parameters.Length();
         let mut callee = this.LowerExpression(call->callee);
         if callee == null { return null; }
@@ -1850,7 +1909,7 @@ class MIRLowerer {
             parameters.PushBack(call->arguments[i]->_type);
         }
 
-        let mut call_arguments = Vector<*HIRExpression>(&call->arguments);
+        let mut call_arguments = call->arguments.Copy();
 
         if call->location != null {
             call_arguments.PushBack(call->location);
@@ -1867,7 +1926,7 @@ class MIRLowerer {
         let indirect_return = abi._return.mode == ABIPassMode::Indirect;
         let mut arguments = Vector<*MIRValue>();
         if indirect_return { arguments.PushBack(destination); }
-        arguments += this.LowerCallArguments(call_arguments, parameters, &abi.parameters);
+        arguments += this.LowerCallArguments(call_arguments, parameters.Copy(), &abi.parameters);
 
         if function != null && function->virtual_index > 0 && !call->direct {
             let receiver = arguments[if indirect_return { 1 } else { 0 }];
@@ -1924,9 +1983,9 @@ class MIRLowerer {
         if callee == null { return null; }
         let mut arguments = Vector<*MIRValue>();
         arguments.PushBack(destination);
-        let mut types = Vector<*HIRType>(constructor->callee->_type->Parameters());
+        let mut types = constructor->callee->_type->Parameters().Copy();
         types.RemoveAt(0);
-        arguments += this.LowerCallArguments(constructor->arguments, types);
+        arguments += this.LowerCallArguments(constructor->arguments.Copy(), types);
         this.builder.BuildCall("constructor".ToString(), callee, arguments);
         destination
     }
@@ -1988,9 +2047,9 @@ class MIRLowerer {
             parameters.PushBack(this.builder.BuildParameter('_' + String::FromInteger(i as HostUnsigned), i as u32, parameter_types[i]));
         }
 
-        if this.runtime_functions.Has(name) { return this.runtime_functions[name]; }
-        let function = this.builder.BuildFunction(name, parameters, _return, MIRDeclarationLinkage::External, false);
-        this.runtime_functions[name] = function;
+        if this.runtime_functions.Has(&name) { return this.runtime_functions[&name]; }
+        let function = this.builder.BuildFunction(name.Copy(), parameters, _return, MIRDeclarationLinkage::External, false);
+        this.runtime_functions[&name] = function;
         function
     }
 
@@ -2055,9 +2114,9 @@ class MIRLowerer {
                 if callee == null { return null; }
                 let mut arguments = Vector<*MIRValue>();
                 arguments.PushBack(pointer);
-                let mut types = Vector<*HIRType>(_new->callee->_type->Parameters());
+                let mut types = _new->callee->_type->Parameters().Copy();
                 types.RemoveAt(0);
-                arguments += this.LowerCallArguments(_new->arguments, types);
+                arguments += this.LowerCallArguments(_new->arguments.Copy(), types);
                 this.builder.BuildCall("new.constructor".ToString(), callee, arguments);
             } else if _new->initialized {
                 this.LowerExpressionTo(_new->arguments[0], pointer);
@@ -2407,7 +2466,7 @@ class MIRLowerer {
             fields.PushBack(this.LowerType(field->_type));
         }
 
-        let member_type = this.context.StructureType(fields);
+        let member_type = this.context.StructureType(fields.Copy());
         let instance = this.LowerPlaceExpression(member_access->instance);
         if instance == null { return null; }
         let pointer = this.builder.BuildCast("member.cast".ToString(), MIRCastKind::Bitcast, instance, this.context.PointerType(member_type));
@@ -2778,7 +2837,7 @@ class MIRLowerer {
             fields.PushBack(this.LowerType(field->_type));
         }
 
-        let member_type = this.context.StructureType(fields);
+        let member_type = this.context.StructureType(fields.Copy());
         let pointer = this.builder.BuildCast("variant.cast".ToString(), MIRCastKind::Bitcast, target, this.context.PointerType(member_type));
         let tag_pointer = this.builder.BuildStructGEP("variant.tag".ToString(), pointer, 0, this.context.PointerType(tag_type));
         let (tag, member_tag) = (this.builder.BuildLoad("variant.tag.load".ToString(), tag_pointer), this.builder.ConstantInteger(member->index as HostUnsigned, tag_type));
@@ -2850,14 +2909,14 @@ class MIRLowerer {
                 let identifier = pattern as *HIRIdentifierPattern;
                 let _type = this.LowerType(identifier->_type);
                 if _type == null { return; }
-                let alloca = this.builder.BuildAlloca(identifier->name, _type);
+                let alloca = this.builder.BuildAlloca(identifier->name.Copy(), _type);
                 this.bindings[identifier] = alloca;
 
                 if identifier->value == null {
-                    let mut place = this.tracked_bindings.Get(identifier, MIR_NO_PLACE);
+                    let mut place = this.tracked_bindings.Get(&identifier, MIR_NO_PLACE);
 
                     if place == MIR_NO_PLACE {
-                        place = this.TrackPlace(identifier->name, false, identifier->_type, !identifier->mutable);
+                        place = this.TrackPlace(identifier->name.Copy(), false, identifier->_type, !identifier->mutable);
                         this.tracked_bindings[identifier] = place;
                     } else if this.initialization_places[place]->flag != null {
                         this.builder.BuildStore(this.builder.ConstantInteger(0, this.context.IntegerType(1)), this.initialization_places[place]->flag);
@@ -2866,6 +2925,26 @@ class MIRLowerer {
                     this.MarkInitialization(MIRInitializationEvent::Uninitialize, place, null);
                 } else if !this.IsUndef(identifier->value) {
                     this.LowerExpressionTo(identifier->value, alloca);
+
+                    if identifier->moved {
+                        let mut place = this.tracked_bindings.Get(&identifier, MIR_NO_PLACE);
+
+                        if place == MIR_NO_PLACE {
+                            place = this.TrackPlace(identifier->name.Copy(), false, identifier->_type, false);
+                            this.tracked_bindings[identifier] = place;
+                        }
+
+                        this.MarkInitialized(place);
+                    }
+                } else if identifier->moved {
+                    let mut place = this.tracked_bindings.Get(&identifier, MIR_NO_PLACE);
+
+                    if place == MIR_NO_PLACE {
+                        place = this.TrackPlace(identifier->name.Copy(), false, identifier->_type, false);
+                        this.tracked_bindings[identifier] = place;
+                    }
+
+                    this.MarkInitialized(place);
                 }
             },
             HIRPatternKind::Tuple => {
@@ -2933,7 +3012,7 @@ class MIRLowerer {
 
             this.context.StructureType(elements)
         } else if _type->IsClass() || _type->IsStructure() || _type->IsVariant() {
-            let declaration = this.types.Get(_type, null);
+            let declaration = this.types.Get(&_type, null);
             if declaration != null { declaration->_type } else { null }
         } else if _type->IsFunction() {
             let types = _type->Parameters();

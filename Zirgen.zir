@@ -37,7 +37,7 @@ class PendingMacro {
     pub file_state: *mut FileState;
 
     PendingMacro(&mut this, name: &String, file_state: *mut FileState) {
-        (this.name, this.file_state) = (name, file_state);
+        (this.name, this.file_state) = (name.Copy(), file_state);
     }
 }
 
@@ -64,7 +64,7 @@ fn EnsureBlankLine(string: &mut String) {
 }
 
 fn NormalizePath(path: &String) -> String {
-    let mut result = AbsolutePath(path).UnwrapOr(path);
+    let mut result = AbsolutePath(path).UnwrapOr(path.Copy());
 
     for i in 0..result.Length() {
         if result[i] == '\\' {
@@ -89,16 +89,16 @@ fn GetRelativePath(path: &String, root_directory: &String) -> String {
         }
 
         if start < normalized.Length() {
-            return SplitExtension(normalized.SubString(start, normalized.Length() - start)).0;
+            return SplitExtension(normalized.SubString(start, normalized.Length() - start)).0.Copy();
         }
     }
 
-    SplitExtension(SplitPath(normalized).1).0
+    SplitExtension(SplitPath(normalized).1.Copy()).0.Copy()
 }
 
 fn ModuleOf(state: *mut GlobalState, path: &String) -> String {
     for directory in state->modules.Keys() {
-        if path.Length() > directory.Length() && path.StartsWith(directory) && path[directory.Length()] == '/' { return state->modules[directory]; }
+        if path.Length() > directory.Length() && path.StartsWith(directory) && path[directory.Length()] == '/' { return state->modules[&directory].Copy(); }
     }
 
     String()
@@ -117,17 +117,17 @@ fn GetFileState(state: *mut GlobalState, cursor: CXCursor) -> *mut FileState {
     clang_disposeString(spelling);
     if !ModuleOf(state, &path).Empty() { return null; }
 
-    if state->included_from.Has(path) {
-        return state->included_from[path];
+    if state->included_from.Has(&path) {
+        return state->included_from[&path];
     }
 
-    let extension = SplitExtension(SplitPath(path).1).1;
+    let extension = SplitExtension(SplitPath(path.Copy()).1.Copy()).1.Copy();
     if extension == ".def" || extension == ".inc" { return null; }
-    if state->files.Has(path) { return state->files[path]; }
+    if state->files.Has(&path) { return state->files[&path]; }
     let mut file_state = new FileState();
-    file_state->name = SplitExtension(SplitPath(path).1).0;
+    file_state->name = SplitExtension(SplitPath(path.Copy()).1.Copy()).0.Copy();
     file_state->relative_path = GetRelativePath(&path, &state->root_directory);
-    (file_state->path, state->files[path]) = (path, file_state);
+    (file_state->path, state->files[&path]) = (path.Copy(), file_state);
     file_state
 }
 
@@ -274,15 +274,15 @@ fn QualifyConstants(state: *mut GlobalState, expression: &String, enumeration: &
             }
 
             let word = expression.SubString(start, i - start);
-            let constant = state->enum_constants.Has(word);
-            let other = constant && state->enum_constants[word] != enumeration;
+            let constant = state->enum_constants.Has(&word);
+            let other = constant && state->enum_constants[&word] != enumeration;
             if !constant || other { bitwise = false; }
-            if other { result += state->enum_constants[word] + "::"; }
+            if other { result += state->enum_constants[&word] + "::"; }
             result += word;
             if constant && pass == 1 { result += " as " + type_name; }
         }
 
-        if bitwise { return expression; }
+        if bitwise { return expression.Copy(); }
     }
 
     result
@@ -297,7 +297,7 @@ class EnumVisitorData {
     pub next: i64 = 0;
 
     EnumVisitorData(&mut this, state: *mut GlobalState, file_state: *mut FileState, name: &String, type_name: &String) {
-        (this.state, this.file_state, this.name, this.type_name) = (state, file_state, name, type_name);
+        (this.state, this.file_state, this.name, this.type_name) = (state, file_state, name.Copy(), type_name.Copy());
     }
 }
 
@@ -308,7 +308,7 @@ extern "C" {
         }
 
         let visitor_data = unsafe { client_data as *mut EnumVisitorData };
-        let (file_state, type_name) = (visitor_data->file_state, visitor_data->type_name);
+        let (file_state, type_name) = (visitor_data->file_state, visitor_data->type_name.Copy());
 
         let spelling = clang_getCursorSpelling(cursor);
         let name = clang_getCString(spelling).ToString();
@@ -327,17 +327,17 @@ extern "C" {
         }
 
         expression = QualifyConstants(visitor_data->state, &expression, &visitor_data->name, &type_name);
-        let alias = visitor_data->values.Get(value, String());
+        let alias = visitor_data->values.Get(&value, String());
 
         if !alias.Empty() {
             expression = alias;
         } else {
-            visitor_data->values[value] = name;
+            visitor_data->values[value] = name.Copy();
             if expression.Empty() && value != visitor_data->next { expression = String::FromInteger(value); }
         }
 
         visitor_data->next = value + 1;
-        visitor_data->state->enum_constants[name] = visitor_data->name;
+        visitor_data->state->enum_constants[&name] = visitor_data->name.Copy();
 
         if !expression.Empty() {
             file_state->declarations += "    " + name + " = " + expression;
@@ -435,7 +435,7 @@ class StructVisitorData {
     pub bitfield_size: i64 = 0;
 
     StructVisitorData(&mut this, state: *mut GlobalState, file_state: *mut FileState, name: &String) {
-        (this.state, this.file_state, this.name) = (state, file_state, name);
+        (this.state, this.file_state, this.name) = (state, file_state, name.Copy());
     }
 }
 
@@ -456,7 +456,7 @@ fn FieldTypeToString(_type: CXType, anonymous_name: &String) -> String {
     match _type.kind {
         CXTypeKind::CXType_ConstantArray => '[' + FieldTypeToString(clang_getArrayElementType(_type), anonymous_name) + "; " + String::FromInteger(clang_getArraySize(_type) as u64) + ']',
         CXTypeKind::CXType_Elaborated => FieldTypeToString(clang_Type_getNamedType(_type), anonymous_name),
-        _ => String(anonymous_name)
+        _ => anonymous_name.Copy()
     }
 }
 
@@ -464,12 +464,12 @@ fn EmitEnum(state: *mut GlobalState, file_state: *mut FileState, cursor: CXCurso
     EnsureBlankLine(&mut file_state->declarations);
 
     let is_definition = clang_isCursorDefinition(cursor) != 0;
-    let transpile_state = state->transpile_states.Get(name, TranspileState::None);
+    let transpile_state = state->transpile_states.Get(&name, TranspileState::None);
     if transpile_state == TranspileState::Defined || (transpile_state == TranspileState::Declared && !is_definition) { return; }
-    state->transpile_states[name] = if is_definition { TranspileState::Defined } else { TranspileState::Declared };
+    state->transpile_states[&name] = if is_definition { TranspileState::Defined } else { TranspileState::Declared };
 
     let type_name: String = if !type_override.Empty() {
-        type_override
+        type_override.Copy()
     } else {
         TypeToString(clang_getEnumDeclIntegerType(cursor))
     };
@@ -495,8 +495,8 @@ fn EmitEnum(state: *mut GlobalState, file_state: *mut FileState, cursor: CXCurso
 }
 
 fn EmitRecord(state: *mut GlobalState, file_state: *mut FileState, cursor: CXCursor, name: &String) {
-    if state->external.Has(name) {
-        let module = state->external[name];
+    if state->external.Has(&name) {
+        let module = state->external[&name].Copy();
         file_state->imports.Insert(module);
         return;
     }
@@ -507,9 +507,9 @@ fn EmitRecord(state: *mut GlobalState, file_state: *mut FileState, cursor: CXCur
         return;
     }
 
-    let transpile_state = state->transpile_states.Get(name, TranspileState::None);
+    let transpile_state = state->transpile_states.Get(&name, TranspileState::None);
     if transpile_state == TranspileState::Defined || (transpile_state == TranspileState::Declared && !is_definition) { return; }
-    state->transpile_states[name] = if is_definition { TranspileState::Defined } else { TranspileState::Declared };
+    state->transpile_states[&name] = if is_definition { TranspileState::Defined } else { TranspileState::Declared };
 
     if !is_definition {
         EnsureBlankLine(&mut file_state->declarations);
@@ -634,11 +634,11 @@ fn StripCSuffix(value: &String, _type: &String) -> String {
             if value[length - 1] == 'f' || value[length - 1] == 'F' {
                 return value.SubString(0, length - 1);
             }
-        } return value;
+        } return value.Copy();
     }
 
     if _type == "*i8" || _type == "i8" || _type == "f64" {
-        return value;
+        return value.Copy();
     }
 
     let mut end = length;
@@ -681,8 +681,8 @@ fn TranslateMacro(state: *mut GlobalState, file_state: *mut FileState, cursor: C
     clang_disposeString(name_spelling);
     if name.Empty() { return; }
 
-    if state->transpile_states.Has(name) { return; }
-    state->transpile_states[name] = TranspileState::Defined;
+    if state->transpile_states.Has(&name) { return; }
+    state->transpile_states[&name] = TranspileState::Defined;
 
     let extent = clang_getCursorExtent(cursor);
     let (mut tokens, mut num_tokens): (*mut CXToken, u32) = (null, 0);
@@ -710,8 +710,8 @@ fn TranslateMacro(state: *mut GlobalState, file_state: *mut FileState, cursor: C
 
     clang_disposeTokens(state->translation_unit, tokens, num_tokens);
 
-    if num_tokens == 2 && kind == CXTokenKind::CXToken_Identifier && state->enum_constants.Has(value) && IsIdentifier(&state->enum_constants[value]) {
-        let enumeration = state->enum_constants[value];
+    if num_tokens == 2 && kind == CXTokenKind::CXToken_Identifier && state->enum_constants.Has(&value) && IsIdentifier(&state->enum_constants[&value]) {
+        let enumeration = state->enum_constants[&value].Copy();
         file_state->macros += "const " + name + ": " + enumeration + " = " + enumeration + "::" + value + ";\n";
         return;
     }
@@ -777,7 +777,7 @@ fn EmitVariable(state: *mut GlobalState, file_state: *mut FileState, cursor: CXC
     let name = clang_getCString(spelling).ToString();
     clang_disposeString(spelling);
     let _type = clang_getCursorType(cursor);
-    if name.Empty() || state->transpile_states.Has(name) || clang_isConstQualifiedType(_type) == 0 { return; }
+    if name.Empty() || state->transpile_states.Has(&name) || clang_isConstQualifiedType(_type) == 0 { return; }
     let initializer = clang_Cursor_getVarDeclInitializer(cursor);
     if clang_Cursor_isNull(initializer) != 0 { return; }
     let (type_name, mut value) = ConstantValue(cursor, _type);
@@ -788,14 +788,14 @@ fn EmitVariable(state: *mut GlobalState, file_state: *mut FileState, cursor: CXC
         if !literal.Empty() { value = literal; }
     }
 
-    state->transpile_states[name] = TranspileState::Defined;
+    state->transpile_states[&name] = TranspileState::Defined;
     file_state->declarations += "const " + name + ": " + type_name + " = " + value + ";\n";
 }
 
 fn EvaluateMacros(state: *mut GlobalState, header: &String, clang_args: &Vector<*i8>) {
     if state->pending.Empty() { return; }
     let path = NormalizePath(header);
-    let probe = JoinPath(&SplitPath(path).0, "zirgen_probe.h".ToString());
+    let probe = JoinPath(&SplitPath(path.Copy()).0, "zirgen_probe.h".ToString());
     let mut source = "#include \"" + path + "\"\n";
 
     for i in 0..state->pending.Length() {
@@ -817,7 +817,7 @@ fn EvaluateMacros(state: *mut GlobalState, header: &String, clang_args: &Vector<
 
 fn EnsureDirectory(path: &String) {
     if path.Empty() || FolderExists(path) { return; }
-    let directory = SplitPath(path).0;
+    let directory = SplitPath(path.Copy()).0.Copy();
     if !directory.Empty() { EnsureDirectory(&directory); }
     CreateFolder(path);
 }
@@ -1064,17 +1064,17 @@ extern "C" {
                     let path = NormalizePath(clang_getCString(spelling).ToString());
                     clang_disposeString(spelling);
 
-                    let extension = SplitExtension(SplitPath(path).1).1;
+                    let extension = SplitExtension(SplitPath(path.Copy()).1.Copy()).1.Copy();
                     let module = ModuleOf(state, &path);
 
                     if !module.Empty() {
                         file_state->imports.Insert(module);
                     } else if extension == ".def" || extension == ".inc" {
-                        if !state->included_from.Has(path) {
-                            state->included_from[path] = file_state;
+                        if !state->included_from.Has(&path) {
+                            state->included_from[&path] = file_state;
                         }
-                    } else if !file_state->includes.Has(path) {
-                        file_state->includes[path] = "vendor/" + SplitPath(state->output_directory).1 + '/' + GetRelativePath(&path, &state->root_directory) + ".zir";
+                    } else if !file_state->includes.Has(&path) {
+                        file_state->includes[&path] = "vendor/" + SplitPath(state->output_directory.Copy()).1 + '/' + GetRelativePath(&path, &state->root_directory) + ".zir";
                     }
                 }
             },
@@ -1110,7 +1110,7 @@ extern "C" {
                     return CXChildVisitResult::CXChildVisit_Continue;
                 }
 
-                let transpile_state = state->transpile_states.Get(name, TranspileState::None);
+                let transpile_state = state->transpile_states.Get(&name, TranspileState::None);
 
                 if transpile_state == TranspileState::Defined {
                     FlushAnonymousEnum(state, file_state);
@@ -1149,7 +1149,7 @@ extern "C" {
                             let type_override = TypeToString(underlying);
                             EmitEnum(state, file_state, state->last_anonymous_enum, &name, &type_override);
                             state->last_anonymous_enum = clang_getNullCursor();
-                            state->transpile_states[name] = TranspileState::Defined;
+                            state->transpile_states[&name] = TranspileState::Defined;
                             return CXChildVisitResult::CXChildVisit_Continue;
                         }
                     }
@@ -1161,7 +1161,7 @@ extern "C" {
                 }
 
                 FlushAnonymousEnum(state, file_state);
-                state->transpile_states[name] = TranspileState::Defined;
+                state->transpile_states[&name] = TranspileState::Defined;
                 file_state->declarations += "type " + name + " = " + TypeToString(underlying) + ";\n";
             },
             CXCursorKind::CXCursor_MacroDefinition => {
@@ -1178,9 +1178,9 @@ extern "C" {
                 let name = clang_getCString(spelling).ToString();
                 clang_disposeString(spelling);
 
-                let transpile_state = state->transpile_states.Get(name, TranspileState::None);
+                let transpile_state = state->transpile_states.Get(&name, TranspileState::None);
                 if transpile_state == TranspileState::Defined { return CXChildVisitResult::CXChildVisit_Continue; }
-                state->transpile_states[name] = TranspileState::Defined;
+                state->transpile_states[&name] = TranspileState::Defined;
 
                 let mut arguments = String();
                 let num_args = clang_Cursor_getNumArguments(cursor);
@@ -1268,14 +1268,14 @@ fn CollectHeaders(directory: &String, headers: &mut Vector<String>) {
 
         if entry.kind == EntryKind::Folder {
             CollectHeaders(&path, headers);
-        } else if entry.name.Length() >= 2 && SplitExtension(entry.name).1 == ".h" {
+        } else if entry.name.Length() >= 2 && SplitExtension(entry.name.Copy()).1 == ".h" {
             headers.PushBack(path);
         }
     }
 }
 
 fn Main(args: &mut Vector<String>) -> i32 {
-    let (_, executable) = SplitPath(args[0]);
+    let (_, executable) = SplitPath(args[0].Copy());
 
     if args.Length() < 2 {
         WriteLine("Usage: " + executable + " <header.h | input_directory> [-o output_directory] [-I include_directory] [-ignore file_name] [-from module record_name|directory]");
@@ -1286,7 +1286,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
     clang_args.PushBack("-x");
     clang_args.PushBack("c-header");
 
-    let input = args[1];
+    let input = args[1].Copy();
     let mut output_directory = String();
     let mut ignored_files = Vector<String>();
     let mut state = GlobalState();
@@ -1299,7 +1299,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
             i += 1;
 
             if i < args.Length() {
-                output_directory = args[i];
+                output_directory = args[i].Copy();
             } else {
                 WriteLine(executable + ": \x1b[31mError:\x1b[0m Missing argument to '-o'.");
                 return 1;
@@ -1308,7 +1308,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
             i += 1;
 
             if i < args.Length() {
-                ignored_files.PushBack(args[i]);
+                ignored_files.PushBack(args[i].Copy());
             } else {
                 WriteLine(executable + ": \x1b[31mError:\x1b[0m Missing argument to '-ignore'.");
                 return 1;
@@ -1317,9 +1317,9 @@ fn Main(args: &mut Vector<String>) -> i32 {
             i += 2;
 
             if i < args.Length() && IsDirectory(&args[i]) {
-                state.modules[NormalizePath(&args[i])] = args[i - 1];
+                state.modules[NormalizePath(&args[i])] = args[i - 1].Copy();
             } else if i < args.Length() {
-                state.external[args[i]] = args[i - 1];
+                state.external[&args[i]] = args[i - 1].Copy();
             } else {
                 WriteLine(executable + ": \x1b[31mError:\x1b[0m Missing arguments to '-from'.");
                 return 1;
@@ -1334,7 +1334,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
     if IsDirectory(&input) {
         CollectHeaders(&input, &mut input_files);
     } else {
-        input_files.PushBack(input);
+        input_files.PushBack(input.Copy());
     }
 
     if input_files.Empty() {
@@ -1343,16 +1343,16 @@ fn Main(args: &mut Vector<String>) -> i32 {
     }
 
     let root_directory: String = if IsDirectory(&input) {
-        input
+        input.Copy()
     } else {
-        SplitPath(input).0
+        SplitPath(input.Copy()).0.Copy()
     };
 
     if output_directory.Empty() {
         let name: String = if IsDirectory(&input) {
-            SplitPath(input).1
+            SplitPath(input.Copy()).1.Copy()
         } else {
-            SplitPath(SplitPath(input).0).1
+            SplitPath(SplitPath(input.Copy()).0.Copy()).1.Copy()
         };
 
         output_directory = JoinPath("include".ToString(), JoinPath("vendor".ToString(), &name));
@@ -1366,7 +1366,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
         return 1;
     }
 
-    state.output_directory = output_directory;
+    state.output_directory = output_directory.Copy();
     state.root_directory = root_directory;
     state.last_anonymous_enum = clang_getNullCursor();
 
@@ -1389,8 +1389,8 @@ fn Main(args: &mut Vector<String>) -> i32 {
     let mut valid_files = Vector<String>();
 
     for file_state in files {
-        if !ignored_files.Contains(file_state->name) && !file_state->declarations.Empty() || !file_state->extern_functions.Empty() {
-            valid_files.PushBack(file_state->path);
+        if !ignored_files.Contains(&file_state->name) && !file_state->declarations.Empty() || !file_state->extern_functions.Empty() {
+            valid_files.PushBack(file_state->path.Copy());
         }
     }
 
@@ -1398,22 +1398,22 @@ fn Main(args: &mut Vector<String>) -> i32 {
 
     for header_file in input_files {
         let path = NormalizePath(header_file);
-        if !state.files.Has(path) { continue; }
+        if !state.files.Has(&path) { continue; }
 
-        if valid_files.Contains(path) {
-            entries.PushBack(path);
+        if valid_files.Contains(&path) {
+            entries.PushBack(path.Copy());
             continue;
         }
 
-        for include_path in state.files[path]->includes.Keys() {
-            if valid_files.Contains(include_path) && !entries.Contains(include_path) { entries.PushBack(include_path); }
+        for include_path in state.files[&path]->includes.Keys() {
+            if valid_files.Contains(include_path) && !entries.Contains(include_path) { entries.PushBack(include_path.Copy()); }
         }
     }
 
     let single = valid_files.Length() == 1;
 
     for file_state in files {
-        if !valid_files.Contains(file_state->path) {
+        if !valid_files.Contains(&file_state->path) {
             continue;
         }
 
@@ -1444,7 +1444,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
                     content += ", ";
                 }
 
-                content += "\"" + file_state->includes[include_path] + "\"";
+                content += "\"" + file_state->includes[&include_path] + "\"";
             }
         }
 
@@ -1475,9 +1475,9 @@ fn Main(args: &mut Vector<String>) -> i32 {
             end -= 1;
         }
 
-        let name = if single { "Entry".ToString() } else { file_state->relative_path };
+        let name = if single { "Entry".ToString() } else { file_state->relative_path.Copy() };
         let output_path = JoinPath(&output_directory, name + ".zir");
-        EnsureDirectory(&SplitPath(output_path).0);
+        EnsureDirectory(&SplitPath(output_path.Copy()).0);
 
         if File::WriteText(&output_path, content.SubString(0, end)).IsOk() {
             WriteLine(executable + ": \x1b[32mInfo:\x1b[0m Generated '" + output_path + "'.");
@@ -1489,7 +1489,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
 
         for j in 0..entries.Length() {
             if j > 0 { content += ", "; }
-            content += "\"vendor/" + SplitPath(output_directory).1 + '/' + state.files[entries[j]]->relative_path + ".zir\"";
+            content += "\"vendor/" + SplitPath(output_directory.Copy()).1 + '/' + state.files[&entries[j]]->relative_path + ".zir\"";
         }
 
         content += " : *]\n";

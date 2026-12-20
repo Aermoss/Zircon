@@ -126,14 +126,14 @@ class LIRLowerer {
             },
             MIRDeclarationKind::Static => {
                 let _static = declaration as *MIRStaticDeclaration;
-                this.LowerGlobal(_static->name, _static->linkage == MIRDeclarationLinkage::External, _static->_type, _static->initializer);
+                this.LowerGlobal(_static->name.Copy(), _static->linkage == MIRDeclarationLinkage::External, _static->_type, _static->initializer);
             },
             MIRDeclarationKind::Constant => {
                 let constant = declaration as *MIRConstantDeclaration;
-                this.LowerGlobal(constant->name, true, constant->_type, constant->initializer);
+                this.LowerGlobal(constant->name.Copy(), true, constant->_type, constant->initializer);
             },
             MIRDeclarationKind::Assembly => {
-                this.module->assembly.PushBack((declaration as *MIRAssemblyDeclaration)->text);
+                this.module->assembly.PushBack((declaration as *MIRAssemblyDeclaration)->text.Copy());
             },
             _ => {}
         }
@@ -172,7 +172,7 @@ class LIRLowerer {
                     return;
                 },
                 MIRConstantKind::String => {
-                    let string = (constant as *MIRConstantString)->value;
+                    let string = (constant as *MIRConstantString)->value.Copy();
 
                     if constant->_type->kind == MIRTypeKind::Pointer {
                         global->relocations.PushBack(LIRRelocation(offset, this.LowerStringData(&string)));
@@ -188,7 +188,7 @@ class LIRLowerer {
                 },
                 MIRConstantKind::Array => {
                     let element_size = this.SizeOf((constant->_type as *MIRArrayType)->element);
-                    let elements = (constant as *MIRConstantArray)->elements;
+                    let elements = (constant as *MIRConstantArray)->elements.Copy();
 
                     for i in 0..elements.Length() {
                         this.WriteConstant(global, offset + i as u32 * element_size, elements[i]);
@@ -196,7 +196,7 @@ class LIRLowerer {
                 },
                 MIRConstantKind::Structure => {
                     let _type = constant->_type as *MIRStructureType;
-                    let fields = (constant as *MIRConstantStructure)->fields;
+                    let fields = (constant as *MIRConstantStructure)->fields.Copy();
 
                     for i in 0..fields.Length() {
                         this.WriteConstant(global, offset + this.FieldOffset(_type, i as u32), fields[i]);
@@ -219,14 +219,14 @@ class LIRLowerer {
         } else if result.value != 0 {
             Logger::Log("Global '" + global->name + "' has an initializer with a symbol offset, which is not supported by the Svarog backend.", LogSeverity::Error);
         } else {
-            global->relocations.PushBack(LIRRelocation(offset, result.symbol));
+            global->relocations.PushBack(LIRRelocation(offset, result.symbol.Copy()));
         }
     }
 
     fn LowerStringData(&mut this, value: &String) -> String {
         let name = ".Lstring." + String::FromInteger(this.constant_index as HostUnsigned);
         this.constant_index += 1;
-        let global = this.builder.BuildGlobal(name, false, 1, (value.Length() + 1) as u32);
+        let global = this.builder.BuildGlobal(name.Copy(), false, 1, (value.Length() + 1) as u32);
 
         for i in 0..value.Length() {
             global->data[i] = value[i] as u8;
@@ -238,7 +238,7 @@ class LIRLowerer {
     fn EvaluateConstant(&mut this, value: *MIRValue) -> LIRConstant {
         match value->kind {
             MIRValueKind::DeclarationReference => {
-                return LIRConstant((value as *MIRDeclarationReference)->declaration->name, 0);
+                return LIRConstant((value as *MIRDeclarationReference)->declaration->name.Copy(), 0);
             },
             MIRValueKind::Constant => {},
             _ => {
@@ -368,7 +368,7 @@ class LIRLowerer {
     }
 
     fn LowerFunctionDeclaration(&mut this, function: *MIRFunctionDeclaration) {
-        let lowered = this.builder.BuildFunction(function->name);
+        let lowered = this.builder.BuildFunction(function->name.Copy());
         lowered->global = function->linkage == MIRDeclarationLinkage::External;
         if function->blocks.Empty() { return; }
         lowered->frame_size = 8;
@@ -379,7 +379,7 @@ class LIRLowerer {
         this.values.Clear();
 
         for block in function->blocks {
-            this.blocks[block] = this.builder.BuildBlock(block->name);
+            this.blocks[block] = this.builder.BuildBlock(block->name.Copy());
         }
 
         this.builder.SetCurrentBlock(this.blocks[function->blocks[0]]);
@@ -445,7 +445,7 @@ class LIRLowerer {
             for i in 0..count {
                 let instruction = block->instructions[i];
 
-                if i + 1 < count && this.IsAggregateLoad(instruction) && aggregate_uses.Get(instruction, 0) == 1 && this.IsForwardedStore(block->instructions[i + 1], instruction) {
+                if i + 1 < count && this.IsAggregateLoad(instruction) && aggregate_uses.Get(&instruction, 0) == 1 && this.IsForwardedStore(block->instructions[i + 1], instruction) {
                     let pointer = this.LowerValue((instruction as *MIRLoadInstruction)->pointer);
 
                     if pointer != null {
@@ -549,7 +549,7 @@ class LIRLowerer {
                 (definer, inverted) = (definers[inner as usize], true);
             }
 
-            let position = match block->instructions.Index(definer) {
+            let position = match block->instructions.Index(&definer) {
                 Option<usize>::Some(position) => position,
                 Option<usize>::None => continue
             };
@@ -640,7 +640,7 @@ class LIRLowerer {
             let definer = definers[condition as usize];
             if definer->opcode != LIROpcode::Xor && definer->opcode != LIROpcode::Sub { continue; }
 
-            let position = match block->instructions.Index(definer) {
+            let position = match block->instructions.Index(&definer) {
                 Option<usize>::Some(position) => position,
                 Option<usize>::None => continue
             };
@@ -692,7 +692,7 @@ class LIRLowerer {
                 let definer = definers[source as usize];
                 if definer == null || definer->defines.Length() != 1 || !(this.IsPure(definer) || this.IsLoad(definer)) { continue; }
 
-                let position = match block->instructions.Index(definer) {
+                let position = match block->instructions.Index(&definer) {
                     Option<usize>::Some(position) => position,
                     Option<usize>::None => continue
                 };
@@ -794,7 +794,7 @@ class LIRLowerer {
     }
 
     fn EmitParallelCopy(&mut this, destinations: &Vector<*LIROperand>, initial_sources: &Vector<*LIROperand>) {
-        let mut sources: Vector<*LIROperand> = initial_sources;
+        let mut sources = initial_sources.Copy();
         let mut pending = Vector<usize>();
 
         for i in 0..destinations.Length() {
@@ -884,13 +884,13 @@ class LIRLowerer {
         match value->kind {
             MIRValueKind::Constant => this.LowerConstant(value as *MIRConstant),
             MIRValueKind::Instruction | MIRValueKind::Parameter => {
-                if !this.values.Has(value) {
+                if !this.values.Has(&value) {
                     this.Unsupported("Using a value before its definition");
                 }
 
-                this.values.Get(value, null)
+                this.values.Get(&value, null)
             },
-            MIRValueKind::DeclarationReference => this.builder.SymbolOperand((value as *MIRDeclarationReference)->declaration->name)
+            MIRValueKind::DeclarationReference => this.builder.SymbolOperand((value as *MIRDeclarationReference)->declaration->name.Copy())
         }
     }
 
@@ -913,14 +913,14 @@ class LIRLowerer {
                     return this.Immediate(this.TruncateValue(result.value, this.IntegerWidth(constant->_type)));
                 }
 
-                this.builder.MemoryOperand(this.EnsureRegister(this.builder.SymbolOperand(result.symbol)), result.value as i32)
+                this.builder.MemoryOperand(this.EnsureRegister(this.builder.SymbolOperand(result.symbol.Copy())), result.value as i32)
             },
             MIRConstantKind::String if constant->_type->kind == MIRTypeKind::Pointer => this.builder.SymbolOperand(this.LowerStringData(&(constant as *MIRConstantString)->value)),
             _ => {
                 let name = ".Lconstant." + String::FromInteger(this.constant_index as HostUnsigned);
                 this.constant_index += 1;
-                this.LowerGlobal(name, false, constant->_type, constant);
-                this.builder.SymbolOperand(name)
+                this.LowerGlobal(name.Copy(), false, constant->_type, constant);
+                this.builder.SymbolOperand(name.Copy())
             }
         }
     }
@@ -1257,7 +1257,7 @@ class LIRLowerer {
         let from = if source != null { this.MemoryAddress(source) } else { null };
         let end = this.EmitAddImmediate(target, size as HostSigned);
         let end_register = this.EnsureRegister(end);
-        let name = this.builder.GetCurrentBlock()->name;
+        let name = this.builder.GetCurrentBlock()->name.Copy();
         let loop_block = this.builder.BuildBlock(name + ".copy");
         let exit_block = this.builder.BuildBlock(name + ".copied");
         this.EmitBranch(loop_block);
@@ -1854,7 +1854,7 @@ class LIRLowerer {
             return null;
         }
 
-        this.builder.SymbolOperand(text)
+        this.builder.SymbolOperand(text.Copy())
     }
 
     fn AssemblyValue(&mut this, line: &String, text: &String) -> *LIROperand {
@@ -2093,7 +2093,7 @@ class LIRLowerer {
             if register != null { outputs.PushBack(register); }
         }
 
-        let mut defines = outputs;
+        let mut defines = outputs.Copy();
 
         for clobber in assembly->clobbers {
             let index = LIRRegisterIndex(clobber);
@@ -2235,7 +2235,7 @@ class LIRLowerer {
         let mut targets = Vector<*LIRBlock>();
 
         for case in switch->cases {
-            if !edges.Has(case.target) { edges[case.target] = this.EdgeTarget(case.target, true); }
+            if !edges.Has(&case.target) { edges[case.target] = this.EdgeTarget(case.target, true); }
             let mut position = values.Length();
 
             while position > 0 && values[position - 1] > case.value {

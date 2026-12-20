@@ -23,7 +23,9 @@ class MIRInitializationPlace {
     pub field: bool,
     pub flag: *MIRValue,
     pub probe: bool,
-    pub immutable: bool;
+    pub immutable: bool,
+    pub moved = false,
+    pub moves = Vector<*ASTNode>();
 
     MIRInitializationPlace(&mut this, name: String, field: bool, flag: *MIRValue, probe: bool, immutable: bool) {
         (this.name, this.field, this.flag, this.probe, this.immutable) = (name, field, flag, probe, immutable);
@@ -31,7 +33,7 @@ class MIRInitializationPlace {
 }
 
 enum MIRInitializationEvent: u8 {
-    Uninitialize, Initialize, Use
+    Uninitialize, Initialize, Use, Move
 }
 
 class MIRInitializationMarker {
@@ -72,7 +74,7 @@ class MIRInitializationAnalysis {
         this.reachable.Resize(this.blocks);
 
         for marker in markers {
-            let index = indices.Get(marker->block, MIR_NO_BLOCK);
+            let index = indices.Get(&marker->block, MIR_NO_BLOCK);
             if index != MIR_NO_BLOCK { this.events[index].PushBack(marker); }
         }
 
@@ -146,7 +148,7 @@ class MIRInitializationAnalysis {
 
     fn Apply(&this, event: MIRInitializationEvent, maybe: &mut bool, definite: &mut bool) {
         match event {
-            MIRInitializationEvent::Uninitialize => {
+            MIRInitializationEvent::Uninitialize | MIRInitializationEvent::Move => {
                 (maybe, definite) = (true, true);
             },
             MIRInitializationEvent::Initialize => {
@@ -222,9 +224,17 @@ class MIRInitializationAnalysis {
 
                     let place = places[marker->place];
                     let subject = (if place->field { "Field '" } else { "Variable '" }) + place->name + "'";
-                    let usage = if definite[marker->place] { " is used before being initialized." } else { " may be used before being initialized." };
+                    let usage = if place->moved {
+                        if definite[marker->place] { " is used after being moved." } else { " may be used after being moved." }
+                    } else {
+                        if definite[marker->place] { " is used before being initialized." } else { " may be used before being initialized." }
+                    };
                     Logger::Log(subject + usage, if marker->node != null { marker->node } else { node }, LogSeverity::Error);
                     reported[marker->place] = true;
+
+                    for moved in place->moves {
+                        Logger::Log("'" + place->name + "' is moved here.", moved, LogSeverity::Info);
+                    }
                 }
 
                 this.Apply(marker->event, &mut maybe[marker->place], &mut definite[marker->place]);

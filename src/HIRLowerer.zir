@@ -23,7 +23,7 @@ enum HIRLoweringPass: u8 {
         "src/Token.zir", "src/AST.zir", "src/HIR.zir", "src/Target.zir", "src/Logger.zir" : *]
 
 enum HIRBindingMode: u8 {
-    Value, Reference
+    Value, Reference, Move, Guard
 }
 
 enum HIRBlockTail: u8 {
@@ -38,7 +38,7 @@ class HIRBreakTarget {
     pub temporaries: usize;
 
     HIRBreakTarget(&mut this, label: &String, scope: *mut Scope, _loop: *mut HIRLoopExpression, block: *mut HIRBlockExpression, temporaries: usize) {
-        (this.label, this.scope, this._loop, this.block, this.temporaries) = (label, scope, _loop, block, temporaries);
+        (this.label, this.scope, this._loop, this.block, this.temporaries) = (label.Copy(), scope, _loop, block, temporaries);
     }
 }
 
@@ -117,6 +117,12 @@ class HIRLowerer {
     declared_bindings = Vector<(*ASTNode, String)>(),
     registered_bindings = Set<*ASTNode>(),
     used_bindings = Set<*ASTNode>(),
+    value_nodes = Map<*HIRExpression, *ASTNode>(),
+    consumed = Set<*HIRExpression>(),
+    statement_node: *ASTNode = null,
+    pattern_elements = Set<*HIRExpression>(),
+    copyable_types = Map<*HIRType, bool>(),
+    clonable_types = Map<*HIRType, bool>(),
     argument_nodes = Map<*HIRExpression, *ASTNode>(),
     pub current_type: *HIRType = null;
 
@@ -203,18 +209,18 @@ class HIRLowerer {
 
         for declaration in module->declarations {
             let name = match declaration->kind {
-                ASTDeclarationKind::Type => (declaration as *ASTTypeDeclaration)->name,
-                ASTDeclarationKind::Enumeration => (declaration as *ASTEnumerationDeclaration)->name,
+                ASTDeclarationKind::Type => (declaration as *ASTTypeDeclaration)->name.Copy(),
+                ASTDeclarationKind::Enumeration => (declaration as *ASTEnumerationDeclaration)->name.Copy(),
                 _ => String()
             };
 
-            if !name.Empty() && !this.pending_types.Has(name) {
-                this.pending_types[name] = declaration;
+            if !name.Empty() && !this.pending_types.Has(&name) {
+                this.pending_types[&name] = declaration;
             }
 
             if declaration->kind == ASTDeclarationKind::Constant {
                 let constant = declaration as *ASTConstantDeclaration;
-                if !this.pending_constants.Has(constant->name) { this.pending_constants[constant->name] = constant; }
+                if !this.pending_constants.Has(&constant->name) { this.pending_constants[&constant->name] = constant; }
             }
         }
 
@@ -252,7 +258,7 @@ class HIRLowerer {
         }
 
         for binding in this.declared_bindings {
-            if !Logger::HasError() && !this.used_bindings.Has(binding.0) {
+            if !Logger::HasError() && !this.used_bindings.Has(&binding.0) {
                 Logger::Log("Unused variable '" + binding.1 + "', prefix it with '_' if this is intentional.", binding.0, LogSeverity::Warning);
             }
         }
@@ -356,7 +362,7 @@ class HIRLowerer {
 
     fn TakePendingType(&mut this, declaration: *ASTDeclaration, name: &String) -> bool {
         if !this.lowered_types.Insert(declaration) { return false; }
-        if this.pending_types.Get(name, null) == declaration { this.pending_types.Remove(name); }
+        if this.pending_types.Get(&name, null) == declaration { this.pending_types.Remove(&name); }
         true
     }
 
@@ -374,7 +380,7 @@ class HIRLowerer {
 
     fn LowerPendingType(&mut this, path: *ASTPath) {
         if path->absolute || path->segments.Length() != 1 { return; }
-        let pending = this.pending_types.Get(path->segments[0].name, null);
+        let pending = this.pending_types.Get(path->segments[0].name.Copy(), null);
         if pending == null || this.type_scope == null { return; }
         let scope = this.scope_manager.current;
         this.scope_manager.current = this.type_scope;
@@ -446,7 +452,7 @@ class HIRLowerer {
     fn LowerDeclarationFourthPass(&mut this, declaration: *ASTDeclaration) -> bool {
         match declaration->kind {
             ASTDeclarationKind::Function => {
-                let data = this.function_data.Get(declaration, null);
+                let data = this.function_data.Get(&declaration, null);
 
                 if data != null {
                     this.LowerFunctionDeclarationSecondPass(data, declaration as *ASTFunctionDeclaration);
@@ -774,6 +780,10 @@ class HIRLowerer {
             }
         }
 
+        if target->IsUpcastReference(&*expression->_type) {
+            return this.builder.Cast(expression, target);
+        }
+
         if target->IsClass() && expression->_type->IsClass() && *target != *expression->_type && expression->_type->IsDerivedFrom(&*target) {
             return this.builder.Dereference(this.builder.Cast(this.builder.AddressOf(expression), this.context.ReferenceType(target, false)));
         }
@@ -876,34 +886,34 @@ class HIRLowerer {
         let name = &path->segments[0].name;
 
         if !this.lowering_constants.Empty() {
-            if this.failed_constants.Has(name) { return true; }
+            if this.failed_constants.Has(&name) { return true; }
 
-            if this.lowering_constants.Has(name) && !this.pending_constants.Has(name) {
+            if this.lowering_constants.Has(&name) && !this.pending_constants.Has(&name) {
                 Logger::Log("Constant '" + name + "' depends on itself.", node, LogSeverity::Error);
                 return true;
             }
         }
 
-        let pending = this.pending_constants.Get(name, null);
+        let pending = this.pending_constants.Get(&name, null);
         if pending == null { return false; }
         let scope = this.scope_manager.current;
         this.scope_manager.current = this.type_scope;
         this.LowerConstantDeclaration(pending);
         this.scope_manager.current = scope;
-        this.failed_constants.Has(name)
+        this.failed_constants.Has(&name)
     }
 
     fn LowerConstantDeclaration(&mut this, constant: *ASTConstantDeclaration) {
-        if this.lowered_constants.Has(constant) { return; }
+        if this.lowered_constants.Has(&constant) { return; }
 
-        if this.pending_constants.Get(constant->name, null) == constant {
-            this.pending_constants.Remove(constant->name);
+        if this.pending_constants.Get(&constant->name, null) == constant {
+            this.pending_constants.Remove(&constant->name);
             this.lowered_constants.Insert(constant);
         }
 
-        this.lowering_constants.Insert(constant->name);
-        if !this.LowerConstantInitializer(constant) { this.failed_constants.Insert(constant->name); }
-        this.lowering_constants.Remove(constant->name);
+        this.lowering_constants.Insert(constant->name.Copy());
+        if !this.LowerConstantInitializer(constant) { this.failed_constants.Insert(constant->name.Copy()); }
+        this.lowering_constants.Remove(&constant->name);
     }
 
     fn LowerConstantInitializer(&mut this, constant: *ASTConstantDeclaration) -> bool {
@@ -926,7 +936,7 @@ class HIRLowerer {
             shared->shared = true;
         }
 
-        let declaration = this.builder.BuildConstantDeclaration(constant->name, _type, initializer);
+        let declaration = this.builder.BuildConstantDeclaration(constant->name.Copy(), _type, initializer);
         this.scope_manager.current->Set(&constant->name, declaration, false, constant);
         true
     }
@@ -960,7 +970,7 @@ class HIRLowerer {
             }
         }
 
-        let declaration = this.builder.BuildStaticDeclaration(_static->name, _type, initializer, alignment, _static->mutable, this.linkage);
+        let declaration = this.builder.BuildStaticDeclaration(_static->name.Copy(), _type, initializer, alignment, _static->mutable, this.linkage);
         this.scope_manager.current->Set(&_static->name, declaration, false, _static);
     }
 
@@ -1004,7 +1014,7 @@ class HIRLowerer {
                 Logger::Log("Parameter '" + parameter->name + "' cannot have type '" + _type->Name() + "'.", parameter->_type, LogSeverity::Error);
             }
 
-            parameters.PushBack(this.builder.BuildParameterDeclaration(parameter->name, _type, parameter->mutable));
+            parameters.PushBack(this.builder.BuildParameterDeclaration(parameter->name.Copy(), _type, parameter->mutable));
             parameter_types.PushBack(_type);
         }
 
@@ -1014,7 +1024,8 @@ class HIRLowerer {
             for i in start..instance->types.Length() {
                 let _type = instance->types[i];
                 let name = function->pack_name + String::FromInteger((i - start) as HostUnsigned);
-                parameters.PushBack(this.builder.BuildParameterDeclaration(name, _type, false));
+                let parameter = this.builder.BuildPackParameterDeclaration(name, _type, if instance->node != null { instance->node } else { function as *ASTNode });
+                parameters.PushBack(parameter);
                 parameter_types.PushBack(_type);
             }
         }
@@ -1033,7 +1044,7 @@ class HIRLowerer {
         }
 
         let abstract = function->_virtual && function->body == null;
-        let declaration = this.builder.BuildFunctionDeclaration(function->name, parameters, _return, this.context.FunctionType(parameter_types, _return, var_arg), function->no_mangle, function->public, this.abi, function, function->_virtual, function->_override, function->_unsafe, abstract);
+        let declaration = this.builder.BuildFunctionDeclaration(function->name.Copy(), parameters, _return, this.context.FunctionType(parameter_types, _return, var_arg), function->no_mangle, function->public, this.abi, function, function->_virtual, function->_override, function->_unsafe, abstract);
 
         if function->track_caller {
             if this.abi != HIRDeclarationABI::Native {
@@ -1155,7 +1166,7 @@ class HIRLowerer {
 
         let mut scope: *mut Scope = null;
         let _type = this.context.ClassType(null);
-        let declaration = this.builder.BuildClassDeclaration(_class->name, _type);
+        let declaration = this.builder.BuildClassDeclaration(_class->name.Copy(), _type);
         _type->declaration = declaration;
         declaration->node = _class;
 
@@ -1187,7 +1198,7 @@ class HIRLowerer {
             if path->segments.Length() < 2 || !path->segments.Back().types.Empty() { return null; }
 
             let mut prefix = ASTPath(path->absolute, path->span);
-            for i in 0..path->segments.Length() - 1 { prefix.segments.PushBack(path->segments[i]); }
+            for i in 0..path->segments.Length() - 1 { prefix.segments.PushBack(path->segments[i].Copy()); }
 
             for symbol in this.scope_manager.ResolveType(&prefix, true) {
                 if symbol->kind != SymbolKind::Type || symbol->_type == null || !symbol->_type->IsEnumeration() { continue; }
@@ -1304,7 +1315,7 @@ class HIRLowerer {
 
             if !this.ValidateFieldType(&field->name, field_type, declaration->_type, field) { continue; }
             let index = (if declaration->parent != null { 1 } else { 0 }) + declaration->fields.Length();
-            declaration->fields.PushBack(this.builder.BuildFieldDeclaration(field->name, field_type, index, field->initializer, field->public, this.scope_manager.current));
+            declaration->fields.PushBack(this.builder.BuildFieldDeclaration(field->name.Copy(), field_type, index, field->initializer, field->public, this.scope_manager.current));
         }
 
         declaration->vptr = _class->parent == null && _class->destructor != null && _class->destructor->_virtual;
@@ -1330,7 +1341,7 @@ class HIRLowerer {
             parameter_types.PushBack(other_type);
         }
 
-        let function = this.builder.BuildFunctionDeclaration(name, parameters, _return, this.context.FunctionType(parameter_types, _return, false), false, true, HIRDeclarationABI::Native, null, false, false, false, false);
+        let function = this.builder.BuildFunctionDeclaration(name.Copy(), parameters, _return, this.context.FunctionType(parameter_types, _return, false), false, true, HIRDeclarationABI::Native, null, false, false, false, false);
         this.scope_manager.current->Set(&name, function, true, node);
         function
     }
@@ -1344,7 +1355,7 @@ class HIRLowerer {
         this.current_type = _type;
 
         if _type->copy_constructor == null {
-            let function = this.LowerImplicitDeclaration(name, _type, this.context.UnitType(), true, null);
+            let function = this.LowerImplicitDeclaration(name.Copy(), _type, this.context.UnitType(), true, null);
             this.scope_manager.PushScope(&function->name, false);
             this.builder.SetCurrentFunction(function);
             let block = this.builder.Block();
@@ -1400,39 +1411,6 @@ class HIRLowerer {
             _type->destructor = function;
         }
 
-        if _type->copy_assign == null {
-            let function = this.LowerImplicitDeclaration("operator=".ToString(), _type, this.context.ReferenceType(_type, false), true, null);
-            this.scope_manager.PushScope(&function->name, false);
-            this.builder.SetCurrentFunction(function);
-            let block = this.builder.Block();
-            this.builder.SetCurrentBlock(block);
-            function->body = block;
-
-            let this_parameter = function->parameters[0];
-            let this_reference = this.builder.ReferenceDeclaration(this_parameter, false);
-            let this_dereferenced = this.builder.Dereference(this_reference);
-
-            let other_parameter = function->parameters[1];
-            let other_reference = this.builder.ReferenceDeclaration(other_parameter, false);
-            let other_dereferenced = this.builder.Dereference(other_reference);
-
-            if (_type as *HIRType)->IsTrivial() {
-                this.LowerFieldCopyAssignment(this_dereferenced, other_dereferenced, _type, null);
-            } else {
-                for i in 0.._type->length as HostUnsigned {
-                    let index = this.builder.IntegerLiteral(i, this.context.IntegerPointerType(false));
-                    let this_element = this.builder.IndexAccess(this_dereferenced, index);
-                    let other_element = this.builder.IndexAccess(other_dereferenced, index);
-                    this.LowerFieldCopyAssignment(this_element, other_element, _type->element, null);
-                }
-            }
-
-            this.builder.BuildExpressionStatement(this.builder.Return(this_reference, Vector<*HIRExpression>()));
-            this.scope_manager.PopScope();
-            this.module->declarations.PushBack(function);
-            _type->copy_assign = function;
-        }
-
         this.scope_manager.PopScope();
         this.builder.SetCurrentFunction(previous_function);
         this.builder.SetCurrentBlock(previous_block);
@@ -1448,7 +1426,7 @@ class HIRLowerer {
         this.current_type = _type;
 
         if _type->copy_constructor == null {
-            let function = this.LowerImplicitDeclaration(name, _type, this.context.UnitType(), true, null);
+            let function = this.LowerImplicitDeclaration(name.Copy(), _type, this.context.UnitType(), true, null);
             this.scope_manager.PushScope(&function->name, false);
             this.builder.SetCurrentFunction(function);
             let block = this.builder.Block();
@@ -1500,46 +1478,72 @@ class HIRLowerer {
             _type->destructor = function;
         }
 
-        if _type->copy_assign == null {
-            let function = this.LowerImplicitDeclaration("operator=".ToString(), _type, this.context.ReferenceType(_type, false), true, null);
-            this.scope_manager.PushScope(&function->name, false);
-            this.builder.SetCurrentFunction(function);
-            let block = this.builder.Block();
-            this.builder.SetCurrentBlock(block);
-            function->body = block;
-
-            let this_parameter = function->parameters[0];
-            let this_reference = this.builder.ReferenceDeclaration(this_parameter, false);
-            let this_dereferenced = this.builder.Dereference(this_reference);
-
-            let other_parameter = function->parameters[1];
-            let other_reference = this.builder.ReferenceDeclaration(other_parameter, false);
-            let other_dereferenced = this.builder.Dereference(other_reference);
-
-            if (_type as *HIRType)->IsTrivial() {
-                this.LowerFieldCopyAssignment(this_dereferenced, other_dereferenced, _type, null);
-            } else {
-                for i in 0.._type->elements.Length() {
-                    let this_element = this.builder.TupleAccess(this_dereferenced, i);
-                    let other_element = this.builder.TupleAccess(other_dereferenced, i);
-                    this.LowerFieldCopyAssignment(this_element, other_element, _type->elements[i], null);
-                }
-            }
-
-            this.builder.BuildExpressionStatement(this.builder.Return(this_reference, Vector<*HIRExpression>()));
-            this.scope_manager.PopScope();
-            this.module->declarations.PushBack(function);
-            _type->copy_assign = function;
-        }
-
         this.scope_manager.PopScope();
         this.builder.SetCurrentFunction(previous_function);
         this.builder.SetCurrentBlock(previous_block);
         this.current_type = previous_type;
     }
 
+    fn IsCopyMethod(&mut this, function: *HIRFunctionDeclaration, _type: *HIRType) -> bool {
+        function->name == "Copy" && function->parameters.Length() == 1 && function->parameters[0]->name == "this" && function->parameters[0]->_type->IsReference() && !function->parameters[0]->_type->IsMutable() && function->_return->IsSame(&*_type)
+    }
+
+    fn HasConvertingConstructor(&mut this, _type: *HIRType, value: *HIRExpression) -> bool {
+        let mut values = Vector<*HIRExpression>();
+        values.PushBack(this.builder.NullLiteral());
+        values.PushBack(value);
+        this.ResolveOverload(this.Constructors(_type), &values, null, true) != null
+    }
+
+    fn HasAssignmentOverload(&mut this, left: *HIRExpression, right: *HIRExpression) -> bool {
+        let name = "operator=".ToString();
+        let candidates = left->_type->GetCandidates(&name, null, false);
+        if candidates.Empty() { return false; }
+        let mut values = Vector<*HIRExpression>();
+        values.PushBack(left);
+        values.PushBack(right);
+        this.ResolveOverload(&candidates, &values, null, true) != null
+    }
+
+    fn LowerExplicitCopy(&mut this, value: *HIRExpression, node: *ASTNode) -> *HIRExpression {
+        if value->category != HIRExpressionCategory::Place { return value; }
+
+        if value->_type->HasSpecialMembers() {
+            let function = if this.IsClonable(value->_type) { this.GetCopyConstructor(value->_type) } else { null };
+
+            if function == null {
+                Logger::Log("Type '" + value->_type->Name() + "' cannot be copied.", node, LogSeverity::Error);
+                return null;
+            }
+
+            let mut values = Vector<*HIRExpression>();
+            values.PushBack(this.builder.AddressOf(value));
+            let constructor = this.builder.Constructor(this.builder.ReferenceDeclaration(function, false), values, value->_type);
+            this.temporaries.PushBack(constructor);
+            return constructor;
+        }
+
+        if value->_type->IsSlice() || value->_type->IsFunction() { return value; }
+        this.builder.Cast(value, value->_type)
+    }
+
+    fn CheckExplicitCopy(&mut this, function: *HIRFunctionDeclaration, _type: *HIRType, value: *HIRExpression, node: *ASTNode) {
+        if !this.IsCopyConstructor(function, _type) { return; }
+        if this.argument_nodes.Get(&value, null) == null { return; }
+
+        if value->category == HIRExpressionCategory::Place || value->_type->IsReference() {
+            Logger::Log("Use '.Copy()' to copy a value.", node, LogSeverity::Error);
+        } else {
+            Logger::Log("Unnecessary copy, the value is already a temporary.", node, LogSeverity::Error);
+        }
+    }
+
+    fn IsCopySource(&this, parameter: *HIRType, _type: *HIRType) -> bool {
+        parameter->IsReference() && !parameter->IsMutable() && parameter->Pointee().IsSame(&*_type)
+    }
+
     fn IsCopyConstructor(&mut this, function: *HIRFunctionDeclaration, _type: *HIRType) -> bool {
-        function->parameters.Length() == 2 && *function->parameters[1]->_type == *this.context.ReferenceType(_type, false)
+        function->parameters.Length() == 2 && this.IsCopySource(function->parameters[1]->_type, _type)
     }
 
     fn GetCopyConstructor(&mut this, _type: *HIRType) -> *HIRFunctionDeclaration {
@@ -1587,31 +1591,122 @@ class HIRLowerer {
     }
 
     fn IsCopyAssignment(&mut this, function: *HIRFunctionDeclaration, _type: *HIRType) -> bool {
-        function->name == "operator=" && function->parameters.Length() == 2 && *function->parameters[1]->_type == *this.context.ReferenceType(_type, false)
+        function->name == "operator=" && function->parameters.Length() == 2 && this.IsCopySource(function->parameters[1]->_type, _type)
     }
 
-    fn GetCopyAssignment(&mut this, _type: *HIRType) -> *HIRFunctionDeclaration {
+    fn IsCopyable(&mut this, _type: *HIRType) -> bool {
+        if !_type->HasSpecialMembers() || _type->IsTrivial() { return true; }
+        if this.copyable_types.Has(&_type) { return this.copyable_types[_type]; }
         this.CompleteType(_type);
+        let mut result = true;
 
         if _type->IsArray() {
-            this.EnsureArraySpecialMembers(_type as *mut HIRArrayType);
-            (_type as *HIRArrayType)->copy_assign
+            result = this.IsCopyable(_type->Element());
         } else if _type->IsTuple() {
-            this.EnsureTupleSpecialMembers(_type as *mut HIRTupleType);
-            (_type as *HIRTupleType)->copy_assign
-        } else if _type->IsClass() {
-            for method in (_type as *HIRClassType)->declaration->methods {
-                if this.IsCopyAssignment(method, _type) { return method; }
+            for element in (_type as *HIRTupleType)->elements { if !this.IsCopyable(element) { result = false; } }
+        } else if _type->IsVariant() {
+            for member in (_type as *HIRVariantType)->declaration->members {
+                for field in member->fields { if !this.IsCopyable(field->_type) { result = false; } }
+            }
+        } else if _type->IsClass() || _type->IsStructure() {
+            if _type->IsClass() {
+                let declaration = (_type as *HIRClassType)->declaration;
+                if declaration->copy != null || (declaration->destructor != null && declaration->destructor->node != null) { result = false; }
+                if declaration->parent != null && !this.IsCopyable(declaration->parent) { result = false; }
             }
 
-            null
-        } else if _type->IsStructure() {
-            (_type as *HIRStructureType)->declaration->copy_assign
-        } else if _type->IsVariant() {
-            (_type as *HIRVariantType)->declaration->copy_assign
-        } else {
-            null
+            for field in _type->Fields() { if !this.IsCopyable(field->_type) { result = false; } }
         }
+
+        this.copyable_types[_type] = result;
+        result
+    }
+
+    fn IsClonable(&mut this, _type: *HIRType) -> bool {
+        if !_type->HasSpecialMembers() || _type->IsTrivial() { return true; }
+        if this.clonable_types.Has(&_type) { return this.clonable_types[_type]; }
+        this.CompleteType(_type);
+        let mut result = true;
+
+        if _type->IsArray() {
+            result = this.IsClonable(_type->Element());
+        } else if _type->IsTuple() {
+            for element in (_type as *HIRTupleType)->elements { if !this.IsClonable(element) { result = false; } }
+        } else if _type->IsVariant() {
+            for member in (_type as *HIRVariantType)->declaration->members {
+                for field in member->fields { if !this.IsClonable(field->_type) { result = false; } }
+            }
+        } else if _type->IsClass() || _type->IsStructure() {
+            let mut user = false;
+
+            if _type->IsClass() {
+                let declaration = (_type as *HIRClassType)->declaration;
+                user = declaration->copy != null;
+                if !user && declaration->destructor != null && declaration->destructor->node != null { result = false; }
+                if !user && declaration->parent != null && !this.IsClonable(declaration->parent) { result = false; }
+            }
+
+            if !user {
+                for field in _type->Fields() { if !this.IsClonable(field->_type) { result = false; } }
+            }
+        }
+
+        this.clonable_types[_type] = result;
+        result
+    }
+
+    fn PackReference(&this, value: *HIRExpression) -> *HIRParameterDeclaration {
+        if value->kind != HIRExpressionKind::Unary || (value as *HIRUnaryExpression)->kind != HIRUnaryKind::Dereference { return null; }
+        let operand = (value as *HIRUnaryExpression)->operand;
+        if operand->kind != HIRExpressionKind::DeclarationReference { return null; }
+        let declaration = (operand as *HIRDeclarationReference)->declaration;
+        if declaration->kind != HIRDeclarationKind::Parameter || (declaration as *HIRParameterDeclaration)->pack == null { return null; }
+        declaration as *HIRParameterDeclaration
+    }
+
+    fn ValueNode(&this, value: *HIRExpression) -> *ASTNode {
+        let node = this.value_nodes.Get(&value, null);
+        if node != null { return node; }
+        if value->kind == HIRExpressionKind::BindingReference { return (value as *HIRBindingReference)->node; }
+        if value->kind == HIRExpressionKind::DeclarationReference { return (value as *HIRDeclarationReference)->node; }
+        if value->kind == HIRExpressionKind::Unary { return this.ValueNode((value as *HIRUnaryExpression)->operand); }
+        if value->kind == HIRExpressionKind::Cast { return this.ValueNode((value as *HIRCastExpression)->value); }
+        if value->kind == HIRExpressionKind::TupleAccess { return this.ValueNode((value as *HIRTupleAccessExpression)->instance); }
+        if value->kind == HIRExpressionKind::FieldAccess { return this.ValueNode((value as *HIRFieldAccessExpression)->instance); }
+        if value->kind == HIRExpressionKind::MemberAccess { return this.ValueNode((value as *HIRMemberAccessExpression)->instance); }
+        if value->kind == HIRExpressionKind::IndexAccess { return this.ValueNode((value as *HIRIndexAccessExpression)->value); }
+        null
+    }
+
+    fn MarkMoving(&mut this, value: *HIRExpression) {
+        if value->kind == HIRExpressionKind::BindingReference {
+            let reference = value as *mut HIRBindingReference;
+            reference->moving = true;
+            unsafe { (reference->binding as *mut HIRIdentifierPattern)->moved = true; }
+        } else if value->kind == HIRExpressionKind::DeclarationReference {
+            let reference = value as *mut HIRDeclarationReference;
+            reference->moving = true;
+            let parameter = reference->declaration as *mut HIRParameterDeclaration;
+            (parameter->moved, parameter->addressable) = (true, true);
+        }
+    }
+
+    fn LowerMove(&mut this, value: *HIRExpression) -> bool {
+        if this.IsOwnedLocal(value) {
+            this.MarkMoving(value);
+            return true;
+        }
+
+        let message = if this.IsClonable(value->_type) { "Cannot move out of this value, use '.Copy()' to copy it.".ToString() } else { "Cannot move out of this value, and type '" + value->_type->Name() + "' cannot be copied." };
+        let node = this.ValueNode(value);
+
+        if node == null {
+            Logger::Log("A value in this statement is moved implicitly: " + message, this.statement_node, LogSeverity::Error);
+        } else {
+            Logger::Log(&message, node, LogSeverity::Error);
+        }
+
+        false
     }
 
     fn LowerCopyOrMoveValue(&mut this, value: *HIRExpression) -> *HIRExpression {
@@ -1623,6 +1718,27 @@ class HIRLowerer {
             return value;
         }
 
+        if this.consumed.Has(&value) { return value; }
+
+        if value->category == HIRExpressionCategory::Place && !this.IsCopyable(value->_type) {
+            let pack = this.PackReference(value);
+
+            if pack != null {
+                let function = this.builder.GetCurrentFunction();
+                let mut position = 0usize;
+
+                for i in 0..function->parameters.Length() {
+                    if function->parameters[i] == pack { position = i + 1; }
+                }
+
+                if function->node != null && function->node->instance_kind != ASTInstanceKind::None { position -= 1; }
+                Logger::Log("Argument " + String::FromInteger(position as HostUnsigned) + " of '" + function->name + "' is passed by reference, but it is moved there; pass it by value or use '.Copy()'.", pack->pack, LogSeverity::Error);
+                return value;
+            }
+
+            return if this.LowerMove(value) { value } else { null };
+        }
+
         if value->category == HIRExpressionCategory::Place {
             let function = this.GetCopyConstructor(value->_type);
             if function == null { return null; }
@@ -1632,12 +1748,12 @@ class HIRLowerer {
             return this.builder.Constructor(callee, values, value->_type);
         }
 
-        this.temporaries.Remove(value);
+        this.temporaries.Remove(&value);
         value
     }
 
     pub fn LowerClassDeclarationThirdPass(&mut this, declaration: *mut HIRClassDeclaration, _class: *ASTClassDeclaration, scope: *mut Scope) {
-        let (mut has_copy_constructor, mut has_copy_assign) = (false, false);
+        let mut has_copy_constructor = false;
         let (previous_type, previous_scope) = (this.current_type, this.scope_manager.current);
         (this.current_type, this.scope_manager.current) = (declaration->_type, scope);
 
@@ -1649,16 +1765,17 @@ class HIRLowerer {
 
                 if this.IsCopyConstructor(function, declaration->_type) {
                     has_copy_constructor = true;
+                    Logger::Log("Define 'pub fn Copy(&this) -> " + declaration->name + "' instead of a copy constructor.", constructor, LogSeverity::Error);
                 }
             }
         }
 
         if _class->constructors.Empty() {
-            declaration->constructors.PushBack(this.LowerImplicitDeclaration(declaration->name, declaration->_type, this.context.UnitType(), false, _class));
+            declaration->constructors.PushBack(this.LowerImplicitDeclaration(declaration->name.Copy(), declaration->_type, this.context.UnitType(), false, _class));
         }
 
         if !has_copy_constructor {
-            declaration->constructors.PushBack(this.LowerImplicitDeclaration(declaration->name, declaration->_type, this.context.UnitType(), true, _class));
+            declaration->constructors.PushBack(this.LowerImplicitDeclaration(declaration->name.Copy(), declaration->_type, this.context.UnitType(), true, _class));
         }
 
         if _class->destructor != null {
@@ -1677,14 +1794,14 @@ class HIRLowerer {
             if function != null {
                 declaration->methods.PushBack(function);
 
-                if this.IsCopyAssignment(function, declaration->_type) {
-                    has_copy_assign = true;
+                if function->node != null && this.IsCopyAssignment(function, declaration->_type) {
+                    Logger::Log("Assignment to '" + declaration->name + "' cannot be overloaded, it destroys the old value and moves the new one.", function->node, LogSeverity::Error);
+                }
+
+                if this.IsCopyMethod(function, declaration->_type) {
+                    declaration->copy = function;
                 }
             }
-        }
-
-        if !has_copy_assign {
-            declaration->methods.PushBack(this.LowerImplicitDeclaration("operator=".ToString(), declaration->_type, this.context.ReferenceType(declaration->_type, false), true, _class));
         }
 
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
@@ -1823,7 +1940,7 @@ class HIRLowerer {
                 Logger::Log("Class '" + declaration->name + "' cannot derive from '" + parent_declaration->name + "', whose destructor is not virtual.", _class, LogSeverity::Error);
             }
 
-            vtable = parent_declaration->vtable;
+            vtable = parent_declaration->vtable.Copy();
             shared = !vtable.Empty();
             declaration->destructor->_virtual = true;
         }
@@ -1955,21 +2072,6 @@ class HIRLowerer {
         this.builder.BuildExpressionStatement(call);
     }
 
-    fn LowerFieldCopyAssignment(&mut this, this_field: *HIRExpression, other_field: *HIRExpression, _type: *HIRType, node: *ASTNode) {
-        if _type->HasSpecialMembers() && !_type->IsTrivial() {
-            let function = this.GetCopyAssignment(_type);
-            if function == null { return; }
-            let mut values = Vector<*HIRExpression>();
-            values.PushBack(this.builder.AddressOf(this_field));
-            values.PushBack(this.builder.AddressOf(other_field));
-            let call = this.LowerResolvedCallExpression(function, &values, node);
-            if call == null { return; }
-            this.builder.BuildExpressionStatement(call);
-        } else {
-            this.builder.BuildExpressionStatement(this.builder.Assignment(this_field, other_field));
-        }
-    }
-
     fn LowerConstructorDeclaration(&mut this, declaration: *mut HIRFunctionDeclaration, function: *ASTFunctionDeclaration, parent: *HIRType, fields: &Vector<*HIRFieldDeclaration>) {
         if function->body == null { return; }
         this.builder.SetCurrentFunction(declaration);
@@ -2006,8 +2108,8 @@ class HIRLowerer {
             declaration->uninitialized_fields.Insert(field);
         }
 
-        let (previous_this, previous_fields) = (this.constructor_this, this.constructor_fields);
-        (this.constructor_this, this.constructor_fields) = (this_parameter, declaration->uninitialized_fields);
+        let (previous_this, previous_fields) = (this.constructor_this, this.constructor_fields.Copy());
+        (this.constructor_this, this.constructor_fields) = (this_parameter, declaration->uninitialized_fields.Copy());
 
         for statement in function->body->statements {
             this.LowerStatement(statement);
@@ -2042,7 +2144,7 @@ class HIRLowerer {
             HIRExpressionKind::BindingReference => (expression as *HIRBindingReference)->binding->value == null,
             HIRExpressionKind::FieldAccess => {
                 let access = expression as *HIRFieldAccessExpression;
-                if this.constructor_this == null || !this.constructor_fields.Has(access->field) { return false; }
+                if this.constructor_this == null || !this.constructor_fields.Has(&access->field) { return false; }
                 let instance = access->instance;
                 if instance->kind != HIRExpressionKind::Unary || (instance as *HIRUnaryExpression)->kind != HIRUnaryKind::Dereference { return false; }
                 let reference = (instance as *HIRUnaryExpression)->operand;
@@ -2102,8 +2204,8 @@ class HIRLowerer {
         let (previous_type, previous_scope) = (this.current_type, this.scope_manager.current);
         (this.current_type, this.scope_manager.current) = (declaration->_type, scope);
         this.EnsureVTable(declaration->_type);
-        let (mut implicit_default, mut implicit_copy, mut implicit_assign): (*mut HIRFunctionDeclaration, *mut HIRFunctionDeclaration, *mut HIRFunctionDeclaration) = (null, null, null);
-        let (parent, fields) = ((declaration->_type as *HIRClassType)->declaration->parent, (declaration->_type as *HIRClassType)->declaration->fields);
+        let (mut implicit_default, mut implicit_copy): (*mut HIRFunctionDeclaration, *mut HIRFunctionDeclaration) = (null, null);
+        let (parent, fields) = ((declaration->_type as *HIRClassType)->declaration->parent, (declaration->_type as *HIRClassType)->declaration->fields.Copy());
 
         for function in declaration->constructors {
             if function->node != null {
@@ -2151,6 +2253,15 @@ class HIRLowerer {
             let other_reference = this.builder.ReferenceDeclaration(other_parameter, false);
             let other_dereferenced = this.builder.Dereference(other_reference);
 
+            if declaration->copy != null {
+                let mut values = Vector<*HIRExpression>();
+                values.PushBack(other_reference);
+                let copy = this.LowerResolvedCallExpression(declaration->copy, &values, _class);
+                if copy != null { this.builder.BuildExpressionStatement(this.builder.Assignment(this_dereferenced, this.LowerCopyOrMoveValue(copy))); }
+                this.LowerVTableStore(this_reference);
+                this.scope_manager.PopScope();
+            } else {
+
             if parent != null {
                 this.LowerFieldCopyConstructor(this.ParentSubobject(this_reference, parent, true), this.ParentSubobject(other_reference, parent, false), parent, _class);
             }
@@ -2162,6 +2273,7 @@ class HIRLowerer {
             }
 
             this.scope_manager.PopScope();
+            }
         }
 
         if _class->destructor != null {
@@ -2191,41 +2303,11 @@ class HIRLowerer {
         }
 
         for function in declaration->methods {
-            if function->node == null {
-                implicit_assign = function;
-            } else if this.IsCopyAssignment(function, declaration->_type) || function->virtual_index >= 0 {
+            if function->virtual_index >= 0 {
                 this.LowerFunctionDeclarationSecondPass(function, function->node);
             } else {
                 this.LowerMethodDeclarationSecondPass(function, function->node, declaration->instance);
             }
-        }
-
-        if implicit_assign != null {
-            let function = implicit_assign;
-            this.scope_manager.PushScope(&function->name, false);
-            this.builder.SetCurrentFunction(function);
-            let block = this.builder.Block();
-            this.builder.SetCurrentBlock(block);
-            function->body = block;
-
-            let this_parameter = function->parameters[0];
-            let this_reference = this.builder.ReferenceDeclaration(this_parameter, false);
-            let this_dereferenced = this.builder.Dereference(this_reference);
-
-            let other_parameter = function->parameters[1];
-            let other_reference = this.builder.ReferenceDeclaration(other_parameter, false);
-            let other_dereferenced = this.builder.Dereference(other_reference);
-
-            if parent != null {
-                this.LowerFieldCopyAssignment(this.ParentSubobject(this_reference, parent, true), this.ParentSubobject(other_reference, parent, false), parent, _class);
-            }
-
-            for field in fields {
-                this.LowerFieldCopyAssignment(this.builder.FieldAccess(this_dereferenced, field), this.builder.FieldAccess(other_dereferenced, field), field->_type, _class);
-            }
-
-            this.builder.BuildExpressionStatement(this.builder.Return(this_reference, Vector<*HIRExpression>()));
-            this.scope_manager.PopScope();
         }
 
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
@@ -2241,7 +2323,7 @@ class HIRLowerer {
 
         let mut scope: *mut Scope = null;
         let _type = this.context.StructureType(null);
-        let declaration = this.builder.BuildStructureDeclaration(structure->name, _type, structure->packed);
+        let declaration = this.builder.BuildStructureDeclaration(structure->name.Copy(), _type, structure->packed);
         _type->declaration = declaration;
 
         if instance == null {
@@ -2268,7 +2350,7 @@ class HIRLowerer {
             }
 
             if !this.ValidateFieldType(&field->name, field_type, declaration->_type, field) { continue; }
-            declaration->fields.PushBack(this.builder.BuildFieldDeclaration(field->name, field_type, declaration->fields.Length(), field->initializer, field->public, this.scope_manager.current));
+            declaration->fields.PushBack(this.builder.BuildFieldDeclaration(field->name.Copy(), field_type, declaration->fields.Length(), field->initializer, field->public, this.scope_manager.current));
         }
 
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
@@ -2294,9 +2376,8 @@ class HIRLowerer {
             }
         }
 
-        declaration->copy_constructor = this.LowerImplicitDeclaration(declaration->name, declaration->_type, this.context.UnitType(), true, structure);
+        declaration->copy_constructor = this.LowerImplicitDeclaration(declaration->name.Copy(), declaration->_type, this.context.UnitType(), true, structure);
         declaration->destructor = this.LowerImplicitDeclaration('~' + declaration->name, declaration->_type, this.context.UnitType(), false, structure);
-        declaration->copy_assign = this.LowerImplicitDeclaration("operator=".ToString(), declaration->_type, this.context.ReferenceType(declaration->_type, false), true, structure);
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
     }
 
@@ -2352,34 +2433,6 @@ class HIRLowerer {
                 this.LowerFieldDestructor(this.builder.FieldAccess(this_dereferenced, field), field->_type, structure);
             }
 
-            this.scope_manager.PopScope();
-        }
-
-        if declaration->copy_assign != null {
-            let function = declaration->copy_assign;
-            this.scope_manager.PushScope(&function->name, false);
-            this.builder.SetCurrentFunction(function);
-            let block = this.builder.Block();
-            this.builder.SetCurrentBlock(block);
-            function->body = block;
-
-            let this_parameter = function->parameters[0];
-            let this_reference = this.builder.ReferenceDeclaration(this_parameter, false);
-            let this_dereferenced = this.builder.Dereference(this_reference);
-
-            let other_parameter = function->parameters[1];
-            let other_reference = this.builder.ReferenceDeclaration(other_parameter, false);
-            let other_dereferenced = this.builder.Dereference(other_reference);
-
-            if declaration->_type->IsTrivial() {
-                this.builder.BuildExpressionStatement(this.builder.Assignment(this_dereferenced, other_dereferenced));
-            } else {
-                for field in declaration->fields {
-                    this.LowerFieldCopyAssignment(this.builder.FieldAccess(this_dereferenced, field), this.builder.FieldAccess(other_dereferenced, field), field->_type, structure);
-                }
-            }
-
-            this.builder.BuildExpressionStatement(this.builder.Return(this_reference, Vector<*HIRExpression>()));
             this.scope_manager.PopScope();
         }
 
@@ -2442,7 +2495,7 @@ class HIRLowerer {
     fn RegisterBinding(&mut this, binding: *HIRIdentifierPattern, node: *ASTNode) {
         if binding->name.StartsWith('_') || binding->name.StartsWith('<') { return; }
         this.binding_nodes[binding] = node;
-        if this.registered_bindings.Insert(node) { this.declared_bindings.PushBack((node, binding->name)); }
+        if this.registered_bindings.Insert(node) { this.declared_bindings.PushBack((node, binding->name.Copy())); }
     }
 
     fn ReferencesName(&this, expression: *ASTExpression) -> bool {
@@ -2474,7 +2527,7 @@ class HIRLowerer {
         }
 
         let _type = this.context.EnumerationType(null, underlying_type as *HIRIntegerType);
-        let declaration = this.builder.BuildEnumerationDeclaration(enumeration->name, _type);
+        let declaration = this.builder.BuildEnumerationDeclaration(enumeration->name.Copy(), _type);
         _type->declaration = declaration;
 
         let mut value: *HIRExpression = this.builder.IntegerLiteral(0, _type);
@@ -2503,14 +2556,14 @@ class HIRLowerer {
             if constant != null && !alias {
                 let integer = constant->value;
 
-                if values.Has(integer) {
-                    Logger::Log("Enumeration member '" + member->name + "' has the same value as '" + values.Get(integer, String()) + "'.", member, LogSeverity::Error);
+                if values.Has(&integer) {
+                    Logger::Log("Enumeration member '" + member->name + "' has the same value as '" + values.Get(&integer, String()) + "'.", member, LogSeverity::Error);
                 } else {
-                    values[integer] = member->name;
+                    values[integer] = member->name.Copy();
                 }
             }
 
-            let member_declaration = this.builder.BuildEnumerationMember(member->name, value, _type);
+            let member_declaration = this.builder.BuildEnumerationMember(member->name.Copy(), value, _type);
             value = this.builder.Binary(HIRBinaryKind::Add, value, this.builder.IntegerLiteral(1, _type), _type);
             this.scope_manager.current->Set(&member->name, member_declaration, false, enumeration);
             declaration->members.PushBack(member_declaration);
@@ -2529,7 +2582,7 @@ class HIRLowerer {
 
         let mut scope: *mut Scope = null;
         let _type = this.context.VariantType(null);
-        let declaration = this.builder.BuildVariantDeclaration(variant->name, _type);
+        let declaration = this.builder.BuildVariantDeclaration(variant->name.Copy(), _type);
         _type->declaration = declaration;
 
         if instance == null {
@@ -2548,7 +2601,7 @@ class HIRLowerer {
         let mut index: usize = 0;
 
         for member in variant->members {
-            let lowered_member = this.builder.BuildVariantMember(member->name, declaration->_type, index);
+            let lowered_member = this.builder.BuildVariantMember(member->name.Copy(), declaration->_type, index);
             index += 1;
 
             for field in member->fields {
@@ -2560,10 +2613,10 @@ class HIRLowerer {
                     continue;
                 }
 
-                let mut name = field->name;
+                let mut name = field->name.Copy();
                 if !member->structure { name = member->name + "." + String::FromInteger(lowered_member->fields.Length() as HostUnsigned); }
                 if !this.ValidateFieldType(&name, field_type, declaration->_type, variant) { continue; }
-                lowered_member->fields.PushBack(this.builder.BuildVariantField(field->name, field_type, lowered_member->fields.Length()));
+                lowered_member->fields.PushBack(this.builder.BuildVariantField(field->name.Copy(), field_type, lowered_member->fields.Length()));
             }
 
             lowered_member->structure = member->structure;
@@ -2586,9 +2639,8 @@ class HIRLowerer {
             }
         }
 
-        declaration->copy_constructor = this.LowerImplicitDeclaration(declaration->name, declaration->_type, this.context.UnitType(), true, variant);
+        declaration->copy_constructor = this.LowerImplicitDeclaration(declaration->name.Copy(), declaration->_type, this.context.UnitType(), true, variant);
         declaration->destructor = this.LowerImplicitDeclaration('~' + declaration->name, declaration->_type, this.context.UnitType(), false, variant);
-        declaration->copy_assign = this.LowerImplicitDeclaration("operator=".ToString(), declaration->_type, this.context.ReferenceType(declaration->_type, false), true, variant);
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
     }
 
@@ -2676,78 +2728,6 @@ class HIRLowerer {
             this.scope_manager.PopScope();
         }
 
-        if declaration->copy_assign != null {
-            let function = declaration->copy_assign;
-            this.scope_manager.PushScope(&function->name, false);
-            this.builder.SetCurrentFunction(function);
-            let block = this.builder.Block();
-            this.builder.SetCurrentBlock(block);
-            function->body = block;
-
-            let this_parameter = function->parameters[0];
-            let this_reference = this.builder.ReferenceDeclaration(this_parameter, false);
-            let this_dereferenced = this.builder.Dereference(this_reference);
-
-            let other_parameter = function->parameters[1];
-            let other_reference = this.builder.ReferenceDeclaration(other_parameter, false);
-            let other_dereferenced = this.builder.Dereference(other_reference);
-
-            if declaration->_type->IsTrivial() {
-                this.builder.BuildExpressionStatement(this.builder.Assignment(this_dereferenced, other_dereferenced));
-            }
-
-            for other_member in declaration->members {
-                if declaration->_type->IsTrivial() { break; }
-                let this_tag = this.builder.TagAccess(this_dereferenced);
-                let other_tag = this.builder.TagAccess(other_dereferenced);
-                let member_tag = this.builder.IntegerLiteral(other_member->index as HostUnsigned, this.context.IntegerType(8, false));
-                let condition = this.builder.BuildCondition(this.builder.Binary(HIRBinaryKind::Equal, other_tag, member_tag, this.context.BooleanType()));
-                let previous_block = this.builder.GetCurrentBlock();
-                let then_block = this.builder.Block();
-                this.builder.SetCurrentBlock(then_block);
-
-                let same_condition = this.builder.BuildCondition(this.builder.Binary(HIRBinaryKind::Equal, this_tag, member_tag, this.context.BooleanType()));
-                let same_block = this.builder.Block();
-                this.builder.SetCurrentBlock(same_block);
-
-                for field in other_member->fields {
-                    this.LowerFieldCopyAssignment(this.builder.MemberAccess(this_dereferenced, other_member, field), this.builder.MemberAccess(other_dereferenced, other_member, field), field->_type, variant);
-                }
-
-                let different_block = this.builder.Block();
-                this.builder.SetCurrentBlock(different_block);
-
-                for this_member in declaration->members {
-                    if this_member->index == other_member->index { continue; }
-                    let member_tag = this.builder.IntegerLiteral(this_member->index as HostUnsigned, this.context.IntegerType(8, false));
-                    let condition = this.builder.BuildCondition(this.builder.Binary(HIRBinaryKind::Equal, this_tag, member_tag, this.context.BooleanType()));
-                    let previous_block = this.builder.GetCurrentBlock();
-                    let then_block = this.builder.Block();
-                    this.builder.SetCurrentBlock(then_block);
-
-                    for field in this_member->fields {
-                        this.LowerFieldDestructor(this.builder.MemberAccess(this_dereferenced, this_member, field), field->_type, variant);
-                    }
-
-                    this.builder.SetCurrentBlock(previous_block);
-                    this.builder.BuildExpressionStatement(this.builder.If(condition, Vector<*HIRExpression>(), then_block, null, this.context.UnitType()));
-                }
-
-                for field in other_member->fields {
-                    this.LowerFieldCopyConstructor(this.builder.MemberAccess(this_dereferenced, other_member, field), this.builder.MemberAccess(other_dereferenced, other_member, field), field->_type, variant);
-                }
-
-                this.builder.BuildExpressionStatement(this.builder.Assignment(this_tag, member_tag));
-                this.builder.SetCurrentBlock(then_block);
-                this.builder.BuildExpressionStatement(this.builder.If(same_condition, Vector<*HIRExpression>(), same_block, different_block, this.context.UnitType()));
-                this.builder.SetCurrentBlock(previous_block);
-                this.builder.BuildExpressionStatement(this.builder.If(condition, Vector<*HIRExpression>(), then_block, null, this.context.UnitType()));
-            }
-
-            this.builder.BuildExpressionStatement(this.builder.Return(this_reference, Vector<*HIRExpression>()));
-            this.scope_manager.PopScope();
-        }
-
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
     }
 
@@ -2817,10 +2797,12 @@ class HIRLowerer {
     }
 
     fn LowerAssemblyDeclaration(&mut this, assembly: *ASTAssemblyDeclaration) {
-        this.builder.BuildAssemblyDeclaration(assembly->text);
+        this.builder.BuildAssemblyDeclaration(assembly->text.Copy());
     }
 
     fn LowerStatement(&mut this, statement: *ASTStatement) {
+        this.statement_node = statement;
+
         match statement->kind {
             ASTStatementKind::Variable => {
                 this.LowerLetStatement(statement as *ASTLetStatement);
@@ -2943,7 +2925,7 @@ class HIRLowerer {
             return;
         }
 
-        let pattern = this.LowerPattern(_let->pattern, _type, initializer, HIRBindingMode::Value);
+        let pattern = this.LowerPattern(_let->pattern, _type, initializer, HIRBindingMode::Move);
         if pattern == null { return; }
 
         if !pattern->IsIrrefutable() {
@@ -2989,7 +2971,7 @@ class HIRLowerer {
         for input in assembly->inputs {
             let expression = this.Coerce(this.LowerExpression(input->expression));
             if expression == null { continue; }
-            inputs.PushBack(this.builder.BuildAssemblyOperand(input->name, expression));
+            inputs.PushBack(this.builder.BuildAssemblyOperand(input->name.Copy(), expression));
         }
 
         let mut outputs = Vector<*HIRAssemblyOperand>();
@@ -3001,10 +2983,10 @@ class HIRLowerer {
 
             let expression = this.Coerce(this.LowerExpression(output->expression));
             if expression == null { continue; }
-            outputs.PushBack(this.builder.BuildAssemblyOperand(output->name, expression));
+            outputs.PushBack(this.builder.BuildAssemblyOperand(output->name.Copy(), expression));
         }
 
-        this.builder.BuildAssemblyStatement(assembly->_volatile, assembly->text, inputs, outputs, assembly->clobbers);
+        this.builder.BuildAssemblyStatement(assembly->_volatile, assembly->text.Copy(), inputs, outputs, assembly->clobbers.Copy());
     }
 
     fn MarkErroneous(&mut this) {
@@ -3398,6 +3380,12 @@ class HIRLowerer {
     }
 
     fn LowerExpression(&mut this, expression: *ASTExpression, target: *HIRType) -> *HIRExpression {
+        let value = this.LowerExpressionNode(expression, target);
+        if value != null && value->category == HIRExpressionCategory::Place { this.value_nodes[value] = expression; }
+        value
+    }
+
+    fn LowerExpressionNode(&mut this, expression: *ASTExpression, target: *HIRType) -> *HIRExpression {
         match expression->kind {
             ASTExpressionKind::Literal => this.LowerLiteral(expression as *ASTLiteral),
             ASTExpressionKind::Path => {
@@ -3425,7 +3413,9 @@ class HIRLowerer {
                             match declaration->kind {
                                 HIRDeclarationKind::Parameter => {
                                     let parameter = declaration as *HIRParameterDeclaration;
-                                    return this.builder.ReferenceDeclaration(parameter, parameter->mutable);
+                                    let reference = this.builder.ReferenceDeclaration(parameter, parameter->mutable);
+                                    reference->node = expression;
+                                    return reference;
                                 },
                                 HIRDeclarationKind::Function => {
                                     if (declaration as *HIRFunctionDeclaration)->caller_location != null {
@@ -3664,7 +3654,7 @@ class HIRLowerer {
                 this.builder.FloatLiteral(float->value, _type)
 #[endif]
             },
-            ASTLiteralKind::String => this.builder.StringLiteral((literal as *ASTStringLiteral)->value, this.context.PointerType(this.context.IntegerType(8, true), false)),
+            ASTLiteralKind::String => this.builder.StringLiteral((literal as *ASTStringLiteral)->value.Copy(), this.context.PointerType(this.context.IntegerType(8, true), false)),
             ASTLiteralKind::Array if (literal as *ASTArrayLiteral)->count != null => {
                 let array = literal as *ASTArrayLiteral;
                 let length = this.LowerArrayLength(array->count);
@@ -3720,7 +3710,7 @@ class HIRLowerer {
                 }
 
                 if _type == null { _type = this.context.NeverType(); }
-                let literal = this.builder.ArrayLiteral(elements, this.context.ArrayType(_type, elements.Length()));
+                let literal = this.builder.ArrayLiteral(elements.Copy(), this.context.ArrayType(_type, elements.Length()));
                 this.temporaries.PushBack(literal);
                 literal
             },
@@ -3821,7 +3811,7 @@ class HIRLowerer {
 
                     if base != null {
                         for i in 0..fields.Length() {
-                            if initialized_fields.Has(i) { continue; }
+                            if initialized_fields.Has(&i) { continue; }
 
                             if !fields[i]->public && (this.current_type == null || *this.current_type != *_type) {
                                 Logger::Log("Field '" + fields[i]->name + "' of structure '" + path->ToString() + "' is private and cannot be copied by a structure update.", structure->base, LogSeverity::Error);
@@ -4014,7 +4004,7 @@ class HIRLowerer {
         if expression->kind != ASTExpressionKind::Path { return String(); }
         let path = (expression as *ASTPathExpression)->path;
         if path->absolute || path->segments.Length() != 1 || !path->segments[0].types.Empty() { return String(); }
-        path->segments[0].name
+        path->segments[0].name.Copy()
     }
 
     fn AssigneePattern(&mut this, assignee: *ASTExpression, places: &mut Vector<(*ASTExpression, String)>) -> *ASTPattern {
@@ -4029,8 +4019,8 @@ class HIRLowerer {
 
         if !this.IsDestructuringAssignee(assignee) {
             let name = "<assign." + String::FromInteger(places.Length() as HostUnsigned) + ">";
-            places.PushBack((assignee, name));
-            return this.context.arena.New<ASTIdentifierPattern>(name, false, false, assignee->span);
+            places.PushBack((assignee, name.Copy()));
+            return this.context.arena.New<ASTIdentifierPattern>(name.Copy(), false, false, assignee->span);
         }
 
         let literal = assignee as *ASTLiteral;
@@ -4067,10 +4057,10 @@ class HIRLowerer {
         let pattern = this.context.arena.New<ASTStructurePattern>((structure->target as *ASTPathExpression)->path, assignee->span);
 
         for name in structure->order {
-            let value = structure->fields.Get(name, null);
+            let value = structure->fields.Get(&name, null);
             let field = this.AssigneePattern(value, places);
             if field == null { return null; }
-            pattern->patterns.PushBack(this.context.arena.New<ASTFieldPattern>(name, field, value->span));
+            pattern->patterns.PushBack(this.context.arena.New<ASTFieldPattern>(name.Copy(), field, value->span));
         }
 
         if structure->rest {
@@ -4110,7 +4100,7 @@ class HIRLowerer {
                     return _type;
                 }
 
-                let mut elements = (_type as *HIRTupleType)->elements;
+                let mut elements = (_type as *HIRTupleType)->elements.Copy();
                 let mut rest = patterns.Length();
 
                 for i in 0..patterns.Length() {
@@ -4280,7 +4270,7 @@ class HIRLowerer {
         }
 
         for root in roots {
-            if reads.Has(root) { return false; }
+            if reads.Has(&root) { return false; }
         }
 
         let temporaries = this.temporaries.Length();
@@ -4334,7 +4324,7 @@ class HIRLowerer {
 
             for place in places {
                 let path = this.context.arena.New<ASTPath>(false, place.0->span);
-                path->segments.PushBack(ASTPathSegment(place.1));
+                path->segments.PushBack(ASTPathSegment(place.1.Copy()));
                 let value = this.context.arena.New<ASTPathExpression>(path, place.0->span);
                 let direct = this.context.arena.New<ASTAssignmentExpression>(ASTAssignmentKind::Assign, place.0, value, place.0->span);
                 block->statements.PushBack(this.context.arena.New<ASTExpressionStatement>(direct, true, place.0->span));
@@ -4390,15 +4380,19 @@ class HIRLowerer {
             right = this.Coerce(right, left->_type);
         }
 
-        if assignment->kind == ASTAssignmentKind::Assign && left->_type->HasSpecialMembers() && !left->_type->IsTrivial() && this.IsInitializationTarget(left) {
+        let replacing = assignment->kind == ASTAssignmentKind::Assign && (!left->_type->IsClass() || this.ImplicitDereference(right)->_type->IsSame(&*left->_type) || this.ImplicitDereference(right)->_type->IsNever() || this.HasConvertingConstructor(left->_type, right) || !this.HasAssignmentOverload(left, right));
+        let initializing = this.IsInitializationTarget(left);
+
+        if assignment->kind == ASTAssignmentKind::Assign && left->_type->HasSpecialMembers() && !left->_type->IsTrivial() && (initializing || replacing) {
             right = this.ConvertByConstructor(right, left->_type, assignment);
             if right == null { return null; }
             right = this.Validate(this.ImplicitDereference(right), left->_type, "Incompatible assignment types", assignment);
             if right == null { return null; }
+            if this.ValueNode(right) == null { this.value_nodes[right] = assignment->right; }
             right = this.LowerCopyOrMoveValue(right);
             if right == null { return null; }
             let result = this.builder.Assignment(left, right);
-            result->initializing = true;
+            result->initializing = initializing;
             let function = this.GetDestructor(left->_type);
 
             if function != null {
@@ -4421,13 +4415,8 @@ class HIRLowerer {
                 function = this.ResolveOverload(&candidates, &values, assignment, false);
                 if function == null { return null; }
             } else {
-                if assignment->kind != ASTAssignmentKind::Assign {
-                    Logger::Log("Cannot perform compound assignment on non-class type.", assignment, LogSeverity::Error);
-                    return null;
-                }
-
-                function = this.GetCopyAssignment(left->_type);
-                if function == null { return null; }
+                Logger::Log("Cannot perform compound assignment on non-class type.", assignment, LogSeverity::Error);
+                return null;
             }
 
             return this.LowerResolvedCallExpression(function, &values, assignment);
@@ -4527,7 +4516,7 @@ class HIRLowerer {
                 continue;
             }
 
-            let mut types = Vector<*HIRType>(&lowered_types);
+            let mut types = lowered_types.Copy();
 
             if !function->pack_name.Empty() {
                 let mut start = function->parameters.Length();
@@ -4562,8 +4551,8 @@ class HIRLowerer {
     }
 
     fn LowerTypeIntrinsic(&mut this, call: *ASTCallExpression, path: *ASTPath) -> *HIRExpression {
-        let name = path->segments[0].name;
-        let types = path->segments[0].types;
+        let name = path->segments[0].name.Copy();
+        let types = path->segments[0].types.Copy();
 
         if types.Length() > 1 {
             Logger::Log("Intrinsic '" + name + "' expects exactly one type argument.", call, LogSeverity::Error);
@@ -4621,7 +4610,7 @@ class HIRLowerer {
         }
 
         this.CompleteType(_type);
-        let field_name = (argument as *ASTStringLiteral)->value;
+        let field_name = (argument as *ASTStringLiteral)->value.Copy();
         let fields = _type->Fields();
 
         for i in 0..fields.Length() {
@@ -4656,7 +4645,7 @@ class HIRLowerer {
 
                     return this.LowerCallerLocation(call);
                 } else if path->segments[0].name == "volatile_read" || path->segments[0].name == "volatile_write" {
-                    let name = path->segments[0].name;
+                    let name = path->segments[0].name.Copy();
                     let write = name == "volatile_write";
                     let expected: usize = if write { 2 } else { 1 };
 
@@ -4747,10 +4736,15 @@ class HIRLowerer {
                     let target_type: *HIRType = target->_type->Pointee();
                     if this.RejectAbstractClass(target_type, call) { return null; }
 
-                    if target_type->IsClass() {
+                    if target_type->IsClass() && values.Length() == 2 && !values[1]->_type->IsReference() && values[1]->_type->IsSame(&*target_type) {
+                        let value = this.LowerCopyOrMoveValue(values[1]);
+                        if value == null { return null; }
+                        this.builder.BuildExpressionStatement(this.builder.Assignment(this.builder.Dereference(target), value));
+                    } else if target_type->IsClass() {
                         let candidates = this.Constructors(target_type);
                         let function = this.ResolveOverload(&candidates, &values, call, false);
                         if function == null { return null; }
+                        if call->arguments.Length() == 2 { this.CheckExplicitCopy(function, target_type, values[1], call->arguments[1]); }
                         let call = this.LowerResolvedCallExpression(function, &values, call);
                         if call == null { return null; }
                         this.builder.BuildExpressionStatement(call);
@@ -4773,6 +4767,25 @@ class HIRLowerer {
                             return null;
                         }
                     } return target;
+                } else if path->segments[0].name == "take" {
+                    if call->arguments.Length() != 1 {
+                        Logger::Log("Invalid number of arguments for 'take'.", call, LogSeverity::Error);
+                        return null;
+                    }
+
+                    let mut invalid = false;
+                    let values = this.LowerCallArguments(&call->arguments, call, &mut invalid);
+                    if invalid { return null; }
+                    let source = this.ImplicitDereference(values[0]);
+
+                    if !source->_type->IsPointer() || source->_type->IsReference() || !source->_type->IsMutable() {
+                        Logger::Log("The argument of 'take' must be a mutable pointer.", call, LogSeverity::Error);
+                        return null;
+                    }
+
+                    let value = this.builder.Dereference(source);
+                    this.consumed.Insert(value);
+                    return value;
                 } else if path->segments[0].name == "destruct" {
                     if call->arguments.Length() != 1 {
                         Logger::Log("Invalid number of arguments for 'destruct'.", call, LogSeverity::Error);
@@ -4833,6 +4846,7 @@ class HIRLowerer {
                     }
 
                     if function == null { return null; }
+                    if values.Length() == 2 { this.CheckExplicitCopy(function, symbol->_type, values[1], call); }
                     let callee = this.builder.ReferenceDeclaration(function, false);
                     if !this.ValidateCallArguments(callee, &mut values, call) { return null; }
                     values.RemoveAt(0);
@@ -4859,7 +4873,7 @@ class HIRLowerer {
                     }
 
                     for i in 0..values.Length() {
-                        this.CheckExplicitReference(values[i], member->fields[i]->_type, this.argument_nodes.Get(values[i], null));
+                        this.CheckExplicitReference(values[i], member->fields[i]->_type, this.argument_nodes.Get(&values[i], null));
                         let mut value = this.Validate(values[i], member->fields[i]->_type, "Incompatible variant member argument types", call);
                         if value == null { return null; }
                         value = this.LowerCopyOrMoveValue(value);
@@ -4901,6 +4915,12 @@ class HIRLowerer {
                     candidates += this.extension_registry.GetCandidates(instance->_type, &member_access->member, call, true);
                 } else {
                     candidates += instance->_type->GetCandidates(&member_access->member, call, true);
+                }
+
+                if member_access->member == "Copy" && values.Empty() && member_access->types.Empty() {
+                    let mut declared = false;
+                    for candidate in candidates { if candidate->parameters.Length() == 1 { declared = true; } }
+                    if !declared { return this.LowerExplicitCopy(instance, call); }
                 }
 
                 values.Insert(0, instance);
@@ -5064,7 +5084,7 @@ class HIRLowerer {
                 message += "Incompatible function argument types";
             }
 
-            this.CheckExplicitReference(values[i], parameter_types[i], this.argument_nodes.Get(values[i], null));
+            this.CheckExplicitReference(values[i], parameter_types[i], this.argument_nodes.Get(&values[i], null));
             let mut value = this.Validate(values[i], parameter_types[i], message.Data(), node);            
             if value == null { return false; }
             value = this.LowerCopyOrMoveValue(value);
@@ -5082,7 +5102,7 @@ class HIRLowerer {
     }
 
     fn LowerResolvedCallExpression(&mut this, function: *HIRFunctionDeclaration, values: &Vector<*HIRExpression>, node: *ASTNode) -> *mut HIRCallExpression {
-        this.LowerResolvedCallExpression(this.builder.ReferenceDeclaration(function, false), values, node)
+        this.LowerResolvedCallExpression(this.builder.ReferenceDeclaration(function, false), values.Copy(), node)
     }
 
     fn LowerResolvedCallExpression(&mut this, callee: *HIRExpression, mut values: Vector<*HIRExpression>, node: *ASTNode) -> *mut HIRCallExpression {
@@ -5149,7 +5169,7 @@ class HIRLowerer {
         let file = Sources()->File(span.file);
         let _type = this.CallerLocationType();
         let mut elements = Vector<*HIRExpression>();
-        elements.PushBack(this.builder.StringLiteral(if file != null { file->path } else { String() }, _type->elements[0]));
+        elements.PushBack(this.builder.StringLiteral(if file != null { file->path.Copy() } else { String() }, _type->elements[0]));
         elements.PushBack(this.builder.IntegerLiteral(if file != null { (file->Line(span.start) + 1) as HostUnsigned } else { 0 }, _type->elements[1]));
         elements.PushBack(this.builder.IntegerLiteral(if file != null { file->Column(span.start) as HostUnsigned } else { 0 }, _type->elements[2]));
         this.builder.TupleLiteral(elements, _type)
@@ -5190,6 +5210,14 @@ class HIRLowerer {
             let mut values = this.LowerCallArguments(&_new->arguments, _new, &mut invalid);
             if invalid { return null; }
 
+            if _type->IsClass() && values.Length() == 1 && !values[0]->_type->IsReference() && values[0]->_type->IsSame(&*_type) {
+                let value = this.LowerCopyOrMoveValue(values[0]);
+                if value == null { return null; }
+                let mut arguments = Vector<*HIRExpression>();
+                arguments.PushBack(value);
+                return this.builder.New(_type, null, true, null, arguments);
+            }
+
             if _type->IsClass() {
                 values.Insert(0, this.builder.NullLiteral());
                 let mut candidates = this.Constructors(_type);
@@ -5201,6 +5229,7 @@ class HIRLowerer {
                 }
 
                 if function == null { return null; }
+                if values.Length() == 2 && (values[1]->category == HIRExpressionCategory::Place || values[1]->_type->IsReference()) { this.CheckExplicitCopy(function, _type, values[1], _new); }
                 let callee = this.builder.ReferenceDeclaration(function, false);
                 if !this.ValidateCallArguments(callee, &mut values, _new) { return null; }
                 values.RemoveAt(0);
@@ -5373,8 +5402,8 @@ class HIRLowerer {
                 let (source, destination) = (value->_type->Pointee(), target->Pointee());
 
                 if !destination.IsDerivedFrom(source) && !source.IsDerivedFrom(destination) {
-                    let source_name = (source as *HIRClassType)->declaration->name;
-                    let destination_name = (destination as *HIRClassType)->declaration->name;
+                    let source_name = (source as *HIRClassType)->declaration->name.Copy();
+                    let destination_name = (destination as *HIRClassType)->declaration->name.Copy();
                     Logger::Log("Cannot cast class '" + source_name + "' to unrelated class '" + destination_name + "'.", cast, LogSeverity::Error);
                     return null;
                 }
@@ -5397,7 +5426,10 @@ class HIRLowerer {
             return this.LowerSubsliceExpression(value, index_access->index as *ASTRangeExpression, index_access);
         }
 
-        let index = this.Coerce(this.ImplicitDereference(this.LowerExpression(index_access->index)), this.context.IntegerPointerType(false));
+        let lowered = this.LowerExpression(index_access->index);
+        if lowered == null { return null; }
+        let explicit = value->_type->HasMethods() && lowered->_type->IsReference();
+        let index = if explicit { lowered } else { this.Coerce(this.ImplicitDereference(lowered), this.context.IntegerPointerType(false)) };
         if index == null { return null; }
 
         if value->_type->HasMethods() {
@@ -5954,13 +5986,13 @@ class HIRLowerer {
         let previous_block = this.builder.GetCurrentBlock();
         let result = this.builder.Block();
         this.builder.SetCurrentBlock(result);
-        result->label = block->label;
+        result->label = block->label.Copy();
 
         if !block->label.Empty() {
             this.PushBreakTarget(&block->label, null, result, block);
         }
 
-        this.temporary_stack.PushBack(this.temporaries);
+        this.temporary_stack.PushBack(this.temporaries.Copy());
         this.temporaries.Clear();
 
         let (mut diverged, mut warned) = (false, false);
@@ -6103,13 +6135,15 @@ class HIRLowerer {
     fn LowerIfExpression(&mut this, _if: *ASTIfExpression, expected: *HIRType) -> *HIRExpression {
         let mut condition: *HIRCondition = null;
         let temporary_index = this.temporaries.Length();
-        let expression = this.ImplicitDereference(this.LowerExpression(_if->condition->expression));
+        let mut expression = this.ImplicitDereference(this.LowerExpression(_if->condition->expression));
         if expression == null { return null; }
+        let owner = if _if->condition->pattern != null { this.ConsumableTarget(expression) } else { null };
+        if owner != null { expression = owner; }
         let destructors = this.GetTemporaryDestructorsSince(temporary_index, expression);
         this.scope_manager.PushScope("<then>".ToString(), false);
 
         if _if->condition->pattern != null {
-            let pattern = this.LowerPattern(_if->condition->pattern, null, expression, HIRBindingMode::Value);
+            let pattern = this.LowerPattern(_if->condition->pattern, null, if owner != null { this.FreshReference(owner) } else { expression }, if owner != null { HIRBindingMode::Move } else { HIRBindingMode::Value });
 
             if pattern == null {
                 this.scope_manager.PopScope();
@@ -6159,13 +6193,40 @@ class HIRLowerer {
     fn LowerWhileExpression(&mut this, _while: *ASTWhileExpression) -> *HIRExpression {
         let mut condition: *HIRCondition = null;
         let temporary_index = this.temporaries.Length();
-        let expression = this.ImplicitDereference(this.LowerExpression(_while->condition->expression));
+        let mut expression = this.ImplicitDereference(this.LowerExpression(_while->condition->expression));
         if expression == null { return null; }
+        let (mut consuming, mut initializer): (bool, *HIRExpression) = (false, null);
+
+        if _while->condition->pattern != null && this.IsConsumableType(expression->_type) {
+            if this.IsOwnedLocal(expression) {
+                consuming = true;
+            } else if expression->category != HIRExpressionCategory::Place {
+                initializer = this.LowerCopyOrMoveValue(expression);
+                if initializer == null { return null; }
+                consuming = true;
+            }
+        }
+
         let destructors = this.GetTemporaryDestructorsSince(temporary_index, expression);
         this.scope_manager.PushScope("<while>".ToString(), false);
+        let mut prelude: *HIRStatement = null;
+        let mut exit_destructors = Vector<*HIRExpression>();
+
+        if initializer != null {
+            let binding = this.builder.IdentifierPattern("<while>".ToString(), expression->_type, initializer, false);
+            this.scope_manager.current->instances.PushBack(this.builder.ReferenceBinding(binding));
+            prelude = this.builder.BuildLetStatement(binding, expression->_type, initializer);
+            let function = this.GetDestructor(expression->_type);
+
+            if function != null {
+                exit_destructors.PushBack(this.builder.Destructor(this.builder.AddressOf(this.builder.ReferenceBinding(binding)), this.builder.ReferenceDeclaration(function, false)));
+            }
+
+            expression = this.builder.ReferenceBinding(binding);
+        }
 
         if _while->condition->pattern != null {
-            let pattern = this.LowerPattern(_while->condition->pattern, null, expression, HIRBindingMode::Value);
+            let pattern = this.LowerPattern(_while->condition->pattern, null, if consuming { this.FreshReference(expression) } else { expression }, if consuming { HIRBindingMode::Move } else { HIRBindingMode::Value });
 
             if pattern == null {
                 this.scope_manager.PopScope();
@@ -6193,7 +6254,7 @@ class HIRLowerer {
             this.scope_manager.PopScope();
         }
 
-        this.builder.While(condition, destructors, while_body, else_body)
+        this.builder.While(condition, destructors, while_body, else_body, prelude, exit_destructors)
     }
 
     fn LowerLoopExpression(&mut this, _loop: *ASTLoopExpression) -> *HIRExpression {
@@ -6338,7 +6399,7 @@ class HIRLowerer {
         let previous_block = this.builder.GetCurrentBlock();
         let body = this.builder.Block();
         this.builder.SetCurrentBlock(body);
-        this.temporary_stack.PushBack(this.temporaries);
+        this.temporary_stack.PushBack(this.temporaries.Copy());
         this.temporaries.Clear();
         let pattern = this.LowerPattern(_for->pattern, null, item, HIRBindingMode::Value);
 
@@ -6369,7 +6430,7 @@ class HIRLowerer {
 
     fn LowerMatchExpression(&mut this, _match: *ASTMatchExpression, expected: *HIRType) -> *HIRExpression {
         let temporary_index = this.temporaries.Length();
-        let target = this.ImplicitDereference(this.LowerExpression(_match->target));
+        let mut target = this.ImplicitDereference(this.LowerExpression(_match->target));
         if target == null { return null; }
 
         if !target->_type->IsUnit() && !target->_type->IsBoolean() && !target->_type->IsCharacter() && !target->_type->IsInteger() && !target->_type->IsFloat() && !target->_type->IsStructure() && !target->_type->IsEnumeration() && !target->_type->IsVariant() && !target->_type->IsArray() {
@@ -6377,14 +6438,20 @@ class HIRLowerer {
             return null;
         }
 
+        let owner = this.ConsumableTarget(target);
+        if owner != null { target = owner; }
         let destructors = this.GetTemporaryDestructorsSince(temporary_index, target);
         let mut arms = Vector<*HIRMatchArm>();
 
         for arm in _match->arms {
             this.scope_manager.PushScope("<match>".ToString(), false);
-            let pattern = this.LowerPattern(arm->pattern, null, target, HIRBindingMode::Value);
+            let consuming = owner != null && arm->guard == null;
+            let guarded = owner != null && arm->guard != null;
+            if guarded { this.scope_manager.PushScope("<guard>".ToString(), false); }
+            let pattern = this.LowerPattern(arm->pattern, null, if consuming { this.FreshReference(owner) } else { target }, if consuming { HIRBindingMode::Move } else if guarded { HIRBindingMode::Guard } else { HIRBindingMode::Value });
 
             if pattern == null {
+                if guarded { this.scope_manager.PopScope(); }
                 this.scope_manager.PopScope();
                 return null;
             }
@@ -6396,6 +6463,7 @@ class HIRLowerer {
                 guard = this.ImplicitDereference(this.LowerExpression(arm->guard));
 
                 if guard == null {
+                    if guarded { this.scope_manager.PopScope(); }
                     this.scope_manager.PopScope();
                     return null;
                 }
@@ -6411,14 +6479,26 @@ class HIRLowerer {
                 destructors = this.GetTemporaryDestructorsSince(guard_index, guard);
             }
 
+            let mut binding: *HIRPattern = null;
+
+            if guarded {
+                this.scope_manager.PopScope();
+                binding = this.LowerPattern(arm->pattern, null, this.FreshReference(owner), HIRBindingMode::Move);
+
+                if binding == null {
+                    this.scope_manager.PopScope();
+                    return null;
+                }
+            }
+
             let body = this.LowerBlockExpression(arm->body, true, HIRBlockTail::Value, expected);
             this.scope_manager.PopScope();
-            let match_arm = this.builder.BuildMatchArm(pattern, guard, body);
+            let match_arm = this.builder.BuildMatchArm(pattern, guard, binding, body);
             match_arm->destructors = destructors;
             arms.PushBack(match_arm);
         }
 
-        let expression = this.builder.Match(target, destructors, arms, this.context.UnitType());
+        let expression = this.builder.Match(target, destructors, arms.Copy(), this.context.UnitType());
         this.CheckUnreachableArms(_match, &arms, target->_type);
         let missing = expression->Uncovered();
 
@@ -6455,8 +6535,8 @@ class HIRLowerer {
             if !checker.Useful(&rows, &vector, &types) {
                 Logger::Log("Unreachable pattern.", node->pattern, LogSeverity::Warning);
             } else if arm->pattern->kind == HIRPatternKind::Or && node->pattern->kind == ASTPatternKind::Or {
-                let mut previous = rows;
-                let alternatives = (arm->pattern as *HIROrPattern)->patterns;
+                let mut previous = rows.Copy();
+                let alternatives = (arm->pattern as *HIROrPattern)->patterns.Copy();
 
                 for j in 0..alternatives.Length() {
                     let mut alternative = Vector<*HIRPattern>();
@@ -6506,11 +6586,11 @@ class HIRLowerer {
         match place->kind {
             HIRExpressionKind::BindingReference => {
                 let binding = (place as *HIRBindingReference)->binding;
-                if binding->_type->IsReference() { String() } else { binding->name }
+                if binding->_type->IsReference() { String() } else { binding->name.Copy() }
             },
             HIRExpressionKind::DeclarationReference => {
                 let declaration = (place as *HIRDeclarationReference)->declaration;
-                if declaration->kind == HIRDeclarationKind::Parameter && !declaration->_type->IsReference() { declaration->name } else { String() }
+                if declaration->kind == HIRDeclarationKind::Parameter && !declaration->_type->IsReference() { declaration->name.Copy() } else { String() }
             },
             HIRExpressionKind::FieldAccess => this.LocalStorage((place as *HIRFieldAccessExpression)->instance),
             HIRExpressionKind::TupleAccess => this.LocalStorage((place as *HIRTupleAccessExpression)->instance),
@@ -6540,7 +6620,7 @@ class HIRLowerer {
     }
 
     fn TemporaryStorage(&this, place: *HIRExpression) -> bool {
-        if !place->_type->IsTrivial() && this.temporaries.Contains(place) { return true; }
+        if !place->_type->IsTrivial() && this.temporaries.Contains(&place) { return true; }
 
         match place->kind {
             HIRExpressionKind::FieldAccess => this.TemporaryStorage((place as *HIRFieldAccessExpression)->instance),
@@ -6570,6 +6650,23 @@ class HIRLowerer {
             if receiver && i > 0 { break; }
             let argument = call->arguments[i];
             if (argument->_type->IsReference() || argument->_type->IsSlice()) && this.ReferencedTemporary(argument) { return true; }
+        }
+
+        false
+    }
+
+    fn IsOwnedLocal(&mut this, value: *HIRExpression) -> bool {
+        if value->kind != HIRExpressionKind::BindingReference && value->kind != HIRExpressionKind::DeclarationReference { return false; }
+        if !value->_type->HasSpecialMembers() || value->_type->IsTrivial() { return false; }
+        let mut scope = this.scope_manager.current;
+
+        while scope != null && !scope->global {
+            for instance in scope->instances {
+                if instance->kind == HIRExpressionKind::BindingReference && value->kind == HIRExpressionKind::BindingReference && (instance as *HIRBindingReference)->binding == (value as *HIRBindingReference)->binding { return true; }
+                if instance->kind == HIRExpressionKind::DeclarationReference && value->kind == HIRExpressionKind::DeclarationReference && (instance as *HIRDeclarationReference)->declaration == (value as *HIRDeclarationReference)->declaration { return true; }
+            }
+
+            scope = scope->parent;
         }
 
         false
@@ -6607,8 +6704,10 @@ class HIRLowerer {
                 }
             }
 
-            value = this.LowerCopyOrMoveValue(value);
-            if value == null { return null; }
+            if !this.IsOwnedLocal(value) {
+                value = this.LowerCopyOrMoveValue(value);
+                if value == null { return null; }
+            }
         }
 
         let mut destructors = this.GetTemporaryDestructors(value);
@@ -6620,7 +6719,7 @@ class HIRLowerer {
     fn LowerBreakExpression(&mut this, _break: *ASTBreakExpression) -> *HIRExpression {
         let index = this.FindBreakTarget(&_break->label, _break, false);
         if index < 0 { return null; }
-        let target = this.break_targets[index as usize];
+        let target = this.break_targets[index as usize].Copy();
         let mut value: *HIRExpression = null;
 
         if _break->value != null {
@@ -6638,7 +6737,7 @@ class HIRLowerer {
         let mut destructors = this.GetTemporaryDestructors(value);
         destructors += this.GetPendingTemporaryDestructors(target.temporaries + 1);
         destructors += this.GetDestructors(target.scope, null);
-        let result = this.builder.Break(_break->label, this.break_targets.Length() - 1 - index as usize, value, destructors);
+        let result = this.builder.Break(_break->label.Copy(), this.break_targets.Length() - 1 - index as usize, value, destructors);
 
         if target._loop != null {
             target._loop->breaks.PushBack(result);
@@ -6652,7 +6751,7 @@ class HIRLowerer {
     fn LowerContinueExpression(&mut this, _continue: *ASTContinueExpression) -> *HIRExpression {
         let index = this.FindBreakTarget(&_continue->label, _continue, true);
         if index < 0 { return null; }
-        let target = this.break_targets[index as usize];
+        let target = this.break_targets[index as usize].Copy();
 
         if target.block != null {
             Logger::Log("A 'continue' cannot target the labeled block '" + _continue->label + "'.", _continue, LogSeverity::Error);
@@ -6662,7 +6761,7 @@ class HIRLowerer {
         let mut destructors = this.GetTemporaryDestructors(null);
         destructors += this.GetPendingTemporaryDestructors(target.temporaries + 1);
         destructors += this.GetDestructors(target.scope, null);
-        this.builder.Continue(_continue->label, this.break_targets.Length() - 1 - index as usize, destructors)
+        this.builder.Continue(_continue->label.Copy(), this.break_targets.Length() - 1 - index as usize, destructors)
     }
 
     fn LowerTryExpression(&mut this, _try: *ASTTryExpression) -> *HIRExpression {
@@ -6758,7 +6857,7 @@ class HIRLowerer {
                 continue;
             }
 
-            let name = (pattern as *ASTFieldPattern)->name;
+            let name = (pattern as *ASTFieldPattern)->name.Copy();
             let mut index: isize = -1;
 
             for i in 0..names.Length() {
@@ -6783,7 +6882,7 @@ class HIRLowerer {
 
         if !rest && indices.Length() != names.Length() {
             for i in 0..names.Length() {
-                if !indices.Contains(i) {
+                if !indices.Contains(&i) {
                     Logger::Log("Pattern does not mention field '" + names[i] + "' of " + description + "; use '..' to ignore the remaining fields.", node, LogSeverity::Error);
                     return false;
                 }
@@ -6791,6 +6890,67 @@ class HIRLowerer {
         }
 
         true
+    }
+
+    fn ConsumePattern(&mut this, value: *HIRExpression, mode: HIRBindingMode) -> bool {
+        if mode != HIRBindingMode::Move || value == null || this.IsUndefValue(value) { return false; }
+        if !value->_type->HasSpecialMembers() || value->_type->IsTrivial() { return false; }
+        if this.consumed.Has(&value) { return true; }
+
+        if value->category != HIRExpressionCategory::Place {
+            this.temporaries.Remove(&value);
+            return true;
+        }
+
+        if this.IsOwnedLocal(value) {
+            this.MarkMoving(value);
+            return true;
+        }
+
+        false
+    }
+
+    fn PatternElement(&mut this, element: *HIRExpression, consuming: bool) {
+        if element != null && consuming { this.consumed.Insert(element); }
+    }
+
+    fn IsConsumableType(&mut this, _type: *HIRType) -> bool {
+        _type->HasSpecialMembers() && !_type->IsTrivial() && !this.IsCopyable(_type)
+    }
+
+    fn ConsumableTarget(&mut this, target: *HIRExpression) -> *HIRExpression {
+        if !this.IsConsumableType(target->_type) { return null; }
+        if this.IsOwnedLocal(target) { return target; }
+        if target->category == HIRExpressionCategory::Place || this.builder.GetCurrentBlock() == null || this.builder.GetCurrentFunction() == null { return null; }
+        let value = this.LowerCopyOrMoveValue(target);
+        if value == null { return null; }
+        let binding = this.builder.IdentifierPattern("<match>".ToString(), target->_type, value, false);
+        this.scope_manager.current->instances.PushBack(this.builder.ReferenceBinding(binding));
+        this.builder.GetCurrentBlock()->statements.PushBack(this.builder.BuildLetStatement(binding, target->_type, value));
+        this.builder.ReferenceBinding(binding)
+    }
+
+    fn FreshReference(&mut this, value: *HIRExpression) -> *HIRExpression {
+        if value->kind == HIRExpressionKind::BindingReference {
+            let reference = this.builder.ReferenceBinding((value as *HIRBindingReference)->binding);
+            reference->node = (value as *HIRBindingReference)->node;
+            return reference;
+        }
+
+        let original = value as *HIRDeclarationReference;
+        let reference = this.builder.ReferenceDeclaration(original->declaration, original->mutable);
+        reference->node = original->node;
+        reference
+    }
+
+    fn HiddenBinding(&mut this, element: *HIRExpression) -> *HIRPattern {
+        let lowered = this.builder.IdentifierPattern("_".ToString(), element->_type, element, false);
+        this.scope_manager.current->instances.PushBack(this.builder.ReferenceBinding(lowered));
+        lowered
+    }
+
+    fn IsDiscarded(&this, pattern: *ASTPattern, element: *HIRExpression, consuming: bool) -> bool {
+        consuming && element != null && element->_type->HasSpecialMembers() && !element->_type->IsTrivial() && (pattern == null || pattern->kind == ASTPatternKind::Wildcard)
     }
 
     fn LowerReferencePattern(&mut this, pattern: *ASTPattern, reference: *HIRExpression) -> *HIRPattern {
@@ -6881,6 +7041,14 @@ class HIRLowerer {
             ASTPatternKind::Identifier => {
                 let identifier = pattern as *ASTIdentifierPattern;
 
+                if mode == HIRBindingMode::Guard && value != null && value->category == HIRExpressionCategory::Place && !value->_type->IsReference() {
+                    let reference_type = this.context.ReferenceType(value->_type, false);
+                    let lowered = this.builder.IdentifierPattern(identifier->name.Copy(), reference_type, this.builder.AddressOf(value, false), false);
+                    this.RegisterBinding(lowered, pattern);
+                    this.scope_manager.current->Set(&identifier->name, lowered, pattern);
+                    return lowered;
+                }
+
                 if identifier->reference {
                     if mode == HIRBindingMode::Reference {
                         Logger::Log("Binding modifiers can only be used when the default binding mode is by value.", pattern, LogSeverity::Error);
@@ -6897,7 +7065,7 @@ class HIRLowerer {
                     }
 
                     let reference_type = this.context.ReferenceType(value->_type, identifier->mutable);
-                    let lowered = this.builder.IdentifierPattern(identifier->name, reference_type, this.builder.AddressOf(value, identifier->mutable), false);
+                    let lowered = this.builder.IdentifierPattern(identifier->name.Copy(), reference_type, this.builder.AddressOf(value, identifier->mutable), false);
                     this.RegisterBinding(lowered, pattern);
                     this.scope_manager.current->Set(&identifier->name, lowered, pattern);
                     return lowered;
@@ -6910,7 +7078,7 @@ class HIRLowerer {
                     }
 
                     let reference_type = this.context.ReferenceType(value->_type, value->mutable);
-                    let lowered = this.builder.IdentifierPattern(identifier->name, reference_type, this.builder.AddressOf(value), false);
+                    let lowered = this.builder.IdentifierPattern(identifier->name.Copy(), reference_type, this.builder.AddressOf(value), false);
                     this.RegisterBinding(lowered, pattern);
                     this.scope_manager.current->Set(&identifier->name, lowered, pattern);
                     return lowered;
@@ -6948,7 +7116,7 @@ class HIRLowerer {
                     if value == null { return null; }
                 }
 
-                let lowered = this.builder.IdentifierPattern(identifier->name, target_type, value, identifier->mutable);
+                let lowered = this.builder.IdentifierPattern(identifier->name.Copy(), target_type, value, identifier->mutable);
                 this.RegisterBinding(lowered, pattern);
                 this.scope_manager.current->Set(&identifier->name, lowered, pattern);
 
@@ -6992,8 +7160,17 @@ class HIRLowerer {
                 }
 
                 let mut patterns = Vector<*HIRPattern>();
+                let consuming = this.ConsumePattern(value, mode);
 
                 for i in 0..expanded.Length() {
+                    let element = if value == null { null } else if this.IsUndefValue(value) { this.builder.UndefLiteral(tuple_type->elements[i]) as *HIRExpression } else { this.builder.TupleAccess(value, i) as *HIRExpression };
+                    this.PatternElement(element, consuming);
+
+                    if this.IsDiscarded(expanded[i], element, consuming) {
+                        patterns.PushBack(this.HiddenBinding(element));
+                        continue;
+                    }
+
                     if expanded[i] == null {
                         patterns.PushBack(this.builder.WildcardPattern());
                         continue;
@@ -7001,7 +7178,6 @@ class HIRLowerer {
 
                     let mut element_type: *HIRType = null;
                     if target_type != null { element_type = tuple_type->elements[i]; }
-                    let element = if value == null { null } else if this.IsUndefValue(value) { this.builder.UndefLiteral(tuple_type->elements[i]) as *HIRExpression } else { this.builder.TupleAccess(value, i) as *HIRExpression };
                     let lowered_pattern = this.LowerPattern(expanded[i], element_type, element, mode);
                     if lowered_pattern == null { return null; }
                     patterns.PushBack(lowered_pattern);
@@ -7048,8 +7224,17 @@ class HIRLowerer {
 
                 let mut patterns = Vector<*HIRPattern>();
                 let size_type = this.context.IntegerPointerType(false);
+                let consuming = this.ConsumePattern(value, mode);
 
                 for i in 0..expanded.Length() {
+                    let element = if value != null { this.builder.IndexAccess(value, this.builder.IntegerLiteral(i as HostUnsigned, size_type)) as *HIRExpression } else { null };
+                    this.PatternElement(element, consuming);
+
+                    if this.IsDiscarded(expanded[i], element, consuming) {
+                        patterns.PushBack(this.HiddenBinding(element));
+                        continue;
+                    }
+
                     if expanded[i] == null {
                         patterns.PushBack(this.builder.WildcardPattern());
                         continue;
@@ -7057,7 +7242,6 @@ class HIRLowerer {
 
                     let mut element_type: *HIRType = null;
                     if target_type != null { element_type = any_type->Element(); }
-                    let element = if value != null { this.builder.IndexAccess(value, this.builder.IntegerLiteral(i as HostUnsigned, size_type)) } else { null };
                     let lowered_pattern = this.LowerPattern(expanded[i], element_type, element, mode);
                     if lowered_pattern == null { return null; }
                     patterns.PushBack(lowered_pattern);
@@ -7067,9 +7251,14 @@ class HIRLowerer {
             },
             ASTPatternKind::Field => {
                 let field = pattern as *ASTFieldPattern;
+
+                if field->pattern->kind == ASTPatternKind::Wildcard && value != null && this.IsDiscarded(null, value, this.consumed.Has(&value)) {
+                    return this.builder.FieldPattern(field->name.Copy(), this.HiddenBinding(value));
+                }
+
                 let lowered_pattern = this.LowerPattern(field->pattern, target_type, value, mode);
                 if lowered_pattern == null { return null; }
-                this.builder.FieldPattern(field->name, lowered_pattern)
+                this.builder.FieldPattern(field->name.Copy(), lowered_pattern)
             },
             ASTPatternKind::Structure => {
                 let structure = pattern as *ASTStructurePattern;
@@ -7089,10 +7278,11 @@ class HIRLowerer {
                     }
 
                     let mut names = Vector<String>();
-                    for field in declaration->fields { names.PushBack(field->name); }
+                    for field in declaration->fields { names.PushBack(field->name.Copy()); }
                     let mut indices = Vector<usize>();
                     if !this.ResolveFieldPatterns(&structure->patterns, &names, &description, pattern, &mut indices) { return null; }
                     let mut position: usize = 0;
+                    let consuming = this.ConsumePattern(value, mode);
 
                     for field_pattern in structure->patterns {
                         if field_pattern->kind == ASTPatternKind::Rest { continue; }
@@ -7105,9 +7295,19 @@ class HIRLowerer {
                         }
 
                         let field = if value != null { this.builder.FieldAccess(value, declaration_field) } else { null };
+                        this.PatternElement(field, consuming);
                         let lowered_pattern = this.LowerPattern(field_pattern, null, field, mode);
                         if lowered_pattern == null { return null; }
                         patterns.PushBack(lowered_pattern);
+                    }
+
+                    if consuming {
+                        for i in 0..declaration->fields.Length() {
+                            if indices.Contains(&i) { continue; }
+                            let field = this.builder.FieldAccess(value, declaration->fields[i]);
+                            this.PatternElement(field, true);
+                            if this.IsDiscarded(null, field, true) { patterns.PushBack(this.builder.FieldPattern(declaration->fields[i]->name.Copy(), this.HiddenBinding(field))); }
+                        }
                     }
 
                     return this.builder.StructurePattern(declaration, patterns);
@@ -7135,19 +7335,30 @@ class HIRLowerer {
                     }
 
                     let mut names = Vector<String>();
-                    for field in member->fields { names.PushBack(field->name); }
+                    for field in member->fields { names.PushBack(field->name.Copy()); }
                     let mut indices = Vector<usize>();
                     if !this.ResolveFieldPatterns(&structure->patterns, &names, &description, pattern, &mut indices) { return null; }
                     let mut position: usize = 0;
+                    let consuming = this.ConsumePattern(value, mode);
 
                     for field_pattern in structure->patterns {
                         if field_pattern->kind == ASTPatternKind::Rest { continue; }
                         let member_field = member->fields[indices[position]];
                         position += 1;
                         let field = if value != null { this.builder.MemberAccess(value, member, member_field) } else { null };
+                        this.PatternElement(field, consuming);
                         let lowered_pattern = this.LowerPattern(field_pattern, null, field, mode);
                         if lowered_pattern == null { return null; }
                         patterns.PushBack(lowered_pattern);
+                    }
+
+                    if consuming {
+                        for i in 0..member->fields.Length() {
+                            if indices.Contains(&i) { continue; }
+                            let field = this.builder.MemberAccess(value, member, member->fields[i]);
+                            this.PatternElement(field, true);
+                            if this.IsDiscarded(null, field, true) { patterns.PushBack(this.builder.FieldPattern(member->fields[i]->name.Copy(), this.HiddenBinding(field))); }
+                        }
                     }
 
                     return this.builder.VariantPattern(member, patterns);
@@ -7194,13 +7405,22 @@ class HIRLowerer {
                         return null;
                     }
 
+                    let consuming = this.ConsumePattern(value, mode);
+
                     for i in 0..expanded.Length() {
+                        let field = if value != null { this.builder.MemberAccess(value, member, member->fields[i]) as *HIRExpression } else { null };
+                        this.PatternElement(field, consuming);
+
+                        if this.IsDiscarded(expanded[i], field, consuming) {
+                            patterns.PushBack(this.HiddenBinding(field));
+                            continue;
+                        }
+
                         if expanded[i] == null {
                             patterns.PushBack(this.builder.WildcardPattern());
                             continue;
                         }
 
-                        let field = if value != null { this.builder.MemberAccess(value, member, member->fields[i]) } else { null };
                         let lowered_pattern = this.LowerPattern(expanded[i], null, field, mode);
                         if lowered_pattern == null { return null; }
                         patterns.PushBack(lowered_pattern);
@@ -7274,7 +7494,7 @@ class HIRLowerer {
             return false;
         }
 
-        let name = path->segments[0].name;
+        let name = path->segments[0].name.Copy();
 
         if name == "void" || name == "bool" || name == "char" || name == "isize" || name == "usize" {
             return true;
@@ -7295,7 +7515,7 @@ class HIRLowerer {
         }
 
         if this.IsPrimitiveTypeName(path) {
-            let name = path->segments[0].name;
+            let name = path->segments[0].name.Copy();
 
             if name == "void" {
                 return this.context.VoidType();
