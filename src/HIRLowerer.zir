@@ -86,6 +86,7 @@ class HIRLowerer {
     structure_data = Map<*ASTNode, (*mut HIRStructureDeclaration, *mut Scope)>(),
     variant_data = Map<*ASTNode, (*mut HIRVariantDeclaration, *mut Scope)>(),
     extend_data = Map<*ASTNode, (*mut HIRExtendDeclaration, *mut Scope)>(),
+    enumeration_types = Map<*ASTNode, *HIRType>(),
     function_data = Map<*ASTNode, *mut HIRFunctionDeclaration>(),
     pending_types = Map<String, *ASTDeclaration>(),
     lowered_types = Set<*ASTNode>(),
@@ -439,6 +440,14 @@ class HIRLowerer {
                     this.extend_data[declaration] = pair;
                 }
             },
+            ASTDeclarationKind::Enumeration => {
+                let enumeration = declaration as *ASTEnumerationDeclaration;
+                let _type = this.enumeration_types.Get(&declaration, null);
+
+                if _type != null && !enumeration->methods.Empty() {
+                    this.extend_data[declaration] = this.LowerExtensionFirstPass(_type, &enumeration->methods);
+                }
+            },
             ASTDeclarationKind::Extern => {
                 this.LowerExternDeclarationFirstPass(declaration as *ASTExternDeclaration);
             },
@@ -483,9 +492,11 @@ class HIRLowerer {
                     this.LowerVariantDeclarationFourthPass(cache.0, variant, cache.1);
                 }
             },
-            ASTDeclarationKind::Extend => {
-                let cache = this.extend_data[declaration];
-                this.LowerExtendDeclarationSecondPass(cache.0, declaration as *ASTExtendDeclaration, cache.1);
+            ASTDeclarationKind::Extend | ASTDeclarationKind::Enumeration => {
+                if this.extend_data.Has(&declaration) {
+                    let cache = this.extend_data[declaration];
+                    this.LowerExtendDeclarationSecondPass(cache.0, cache.1);
+                }
             },
             ASTDeclarationKind::Extern => {
                 this.LowerExternDeclarationSecondPass(declaration as *ASTExternDeclaration);
@@ -976,6 +987,11 @@ class HIRLowerer {
     }
 
     pub fn LowerFunctionDeclarationFirstPass(&mut this, function: *ASTFunctionDeclaration, instance: *mut GenericInstance) -> *mut HIRFunctionDeclaration {
+        if instance == null && this.current_type == null && (this.IsTypeIntrinsic(&function->name) || this.IsCallIntrinsic(&function->name)) {
+            Logger::Log("'" + function->name + "' is the name of a built-in function; choose another name.", function, LogSeverity::Error);
+            return null;
+        }
+
         if (function->generic || !function->pack_name.Empty()) && instance == null {
             let generic = this.context.arena.New<GenericDeclaration>(function);
             this.scope_manager.current->Set(&function->name, generic, function);
@@ -2532,6 +2548,7 @@ class HIRLowerer {
         let _type = this.context.EnumerationType(null, underlying_type as *HIRIntegerType);
         let declaration = this.builder.BuildEnumerationDeclaration(enumeration->name.Copy(), _type);
         _type->declaration = declaration;
+        this.enumeration_types[enumeration as *ASTNode] = _type;
 
         let mut value: *HIRExpression = this.builder.IntegerLiteral(0, _type);
         let mut values = Map<HostUnsigned, String>();
@@ -2736,6 +2753,17 @@ class HIRLowerer {
 
     fn LowerExtendDeclarationFirstPass(&mut this, _extend: *ASTExtendDeclaration) -> (*mut HIRExtendDeclaration, *mut Scope) {
         let _type = this.LowerType(_extend->_type);
+        if _type == null { return (null, null); }
+
+        if _type->IsClass() || _type->IsStructure() || _type->IsVariant() || _type->IsEnumeration() {
+            Logger::Log("Methods of '" + _type->Name() + "' must be declared in its body; 'extend' is only for built-in types.", _extend->_type, LogSeverity::Error);
+            return (null, null);
+        }
+
+        this.LowerExtensionFirstPass(_type, &_extend->methods)
+    }
+
+    fn LowerExtensionFirstPass(&mut this, _type: *HIRType, methods: &Vector<*ASTFunctionDeclaration>) -> (*mut HIRExtendDeclaration, *mut Scope) {
         let declaration = this.builder.BuildExtendDeclaration(_type);
         this.extension_registry.Register(declaration);
         this.scope_manager.PushScope(_type->ToString(), true);
@@ -2743,7 +2771,7 @@ class HIRLowerer {
         let previous_type = this.current_type;
         this.current_type = _type;
 
-        for method in _extend->methods {
+        for method in methods {
             let function = this.LowerFunctionDeclarationFirstPass(method, null);
 
             if function != null {
@@ -2756,7 +2784,7 @@ class HIRLowerer {
         (declaration, scope)
     }
 
-    fn LowerExtendDeclarationSecondPass(&mut this, declaration: *mut HIRExtendDeclaration, _extend: *ASTExtendDeclaration, scope: *mut Scope) {
+    fn LowerExtendDeclarationSecondPass(&mut this, declaration: *mut HIRExtendDeclaration, scope: *mut Scope) {
         let (previous_type, previous_scope) = (this.current_type, this.scope_manager.current);
         (this.current_type, this.scope_manager.current) = (declaration->_type, scope);
 
@@ -4643,15 +4671,21 @@ class HIRLowerer {
         null
     }
 
+    fn IsCallIntrinsic(&this, name: &String) -> bool {
+        name == "caller_location" || name == "volatile_read" || name == "volatile_write" || name == "slice" || name == "construct" || name == "take" || name == "destruct"
+    }
+
     fn LowerCallExpression(&mut this, call: *ASTCallExpression) -> *HIRExpression {
         if call->expression->kind == ASTExpressionKind::Path {
             let path = (call->expression as *ASTPathExpression)->path;
 
-            if !path->absolute && path->segments.Length() == 1 && this.IsTypeIntrinsic(&path->segments[0].name) {
+            let builtin = !path->absolute && path->segments.Length() == 1 && (this.IsTypeIntrinsic(&path->segments[0].name) || this.IsCallIntrinsic(&path->segments[0].name)) && (!path->segments[0].types.Empty() || !this.scope_manager.HasLocal(&path->segments[0].name));
+
+            if builtin && this.IsTypeIntrinsic(&path->segments[0].name) {
                 return this.LowerTypeIntrinsic(call, path);
             }
 
-            if !path->absolute && path->segments.Length() == 1 && path->segments[0].types.Empty() {
+            if builtin && path->segments[0].types.Empty() {
                 if path->segments[0].name == "caller_location" {
                     if call->arguments.Length() != 0 {
                         Logger::Log("Invalid number of arguments for intrinsic '" + path->segments[0].name + "'.", call, LogSeverity::Error);
@@ -5590,7 +5624,12 @@ class HIRLowerer {
         if instance == null { return null; }
 
         if !instance->_type->HasFields() {
-            Logger::Log("Cannot access field '" + member_access->member + "' of type '" + instance->_type->Name() + "'.", member_access->member_span, LogSeverity::Error);
+            if this.extension_registry.HasPrivateMethod(instance->_type, &member_access->member) {
+                Logger::Log("Method '" + member_access->member + "' of type '" + instance->_type->Name() + "' is private.", member_access->member_span, LogSeverity::Error);
+            } else {
+                Logger::Log("Cannot access field '" + member_access->member + "' of type '" + instance->_type->Name() + "'.", member_access->member_span, LogSeverity::Error);
+            }
+
             return null;
         }
 
