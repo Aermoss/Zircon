@@ -387,6 +387,7 @@ class Parser {
                 expression
             },
             TokenType::Unsafe | TokenType::LeftBrace | TokenType::If | TokenType::While | TokenType::Loop | TokenType::For | TokenType::Match | TokenType::Label => this.ParseBlockLikeExpression(),
+            TokenType::BitwiseOr | TokenType::Or => this.ParseLambdaExpression(),
             TokenType::Return => {
                 this.Advance();
                 let mut value: *ASTExpression = null;
@@ -421,6 +422,89 @@ class Parser {
                 null
             }
         }
+    }
+
+    fn ParseLambdaExpression(&mut this) -> *ASTExpression {
+        let token = this.Advance();
+        let function = this.New<ASTFunctionDeclaration>("<lambda>".ToString(), false, false, false, false, false, false, false, token.span);
+
+        if token._type == TokenType::BitwiseOr {
+            while this.Current()._type != TokenType::BitwiseOr && this.Current()._type != TokenType::EndOfFile {
+                let parameter = this.ParseLambdaParameter();
+                if parameter == null { return null; }
+                function->parameters.PushBack(parameter);
+
+                if !this.Match(TokenType::Comma) {
+                    break;
+                }
+            }
+
+            if !this.ExpectSuccess(TokenType::BitwiseOr) { return null; }
+        }
+
+        let mut body: *mut ASTBlockExpression = null;
+
+        if this.Match(TokenType::Arrow) {
+            function->_return = this.ParseType();
+            if function->_return == null { return null; }
+
+            if this.Current()._type != TokenType::LeftBrace {
+                Logger::Log("Expected '{' here, a lambda with a return type needs a block body.", this.ExpectedAt(&this.Current()), LogSeverity::Error);
+                return null;
+            }
+
+            body = this.ParseBlock();
+            if body == null { return null; }
+        } else {
+            let expression = this.ParseExpression();
+            if expression == null { return null; }
+
+            if expression->kind == ASTExpressionKind::Block && (expression as *ASTBlockExpression)->label.Empty() && !(expression as *ASTBlockExpression)->_unsafe {
+                body = expression as *mut ASTBlockExpression;
+            } else {
+                body = this.New<ASTBlockExpression>(expression->span);
+                body->tail = expression;
+            }
+        }
+
+        this.BindParameterPatterns(function, body);
+        function->body = body;
+        this.Finish(function);
+        this.New<ASTLambdaExpression>(function, token.span)
+    }
+
+    fn ParseLambdaParameter(&mut this) -> *ASTParameterDeclaration {
+        let start = this.Current();
+        let next = if start._type == TokenType::Mut { this.Peek(2)._type } else { this.Peek(1)._type };
+        let simple = ((start._type == TokenType::Identifier && start.Text() != "_") || (start._type == TokenType::Mut && this.Peek(1)._type == TokenType::Identifier))
+            && (next == TokenType::Colon || next == TokenType::Comma || next == TokenType::BitwiseOr);
+
+        if simple {
+            let mutable = this.Match(TokenType::Mut);
+            let token = this.Expect(TokenType::Identifier);
+            if token._type == TokenType::Unknown { return null; }
+            let mut _type: *ASTType = null;
+
+            if this.Match(TokenType::Colon) {
+                _type = this.ParseType();
+                if _type == null { return null; }
+            }
+
+            return this.New<ASTParameterDeclaration>(token.Text(), _type, mutable, null, token.span);
+        }
+
+        let pattern = this.ParsePrimaryPattern();
+        if pattern == null { return null; }
+        let mut _type: *ASTType = null;
+
+        if this.Match(TokenType::Colon) {
+            _type = this.ParseType();
+            if _type == null { return null; }
+        }
+
+        let name = "<parameter." + String::FromInteger(this.parameter_patterns as HostUnsigned) + ">";
+        this.parameter_patterns += 1;
+        this.New<ASTParameterDeclaration>(name, _type, false, pattern, start.span)
     }
 
     fn ParsePostfix(&mut this) -> *ASTExpression {

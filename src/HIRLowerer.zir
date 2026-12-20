@@ -124,6 +124,7 @@ class HIRLowerer {
     copyable_types = Map<*HIRType, bool>(),
     clonable_types = Map<*HIRType, bool>(),
     argument_nodes = Map<*HIRExpression, *ASTNode>(),
+    lambda_count = 0usize,
     pub current_type: *HIRType = null;
 
     HIRLowerer(&mut this, target_info: TargetInfo) {
@@ -1147,11 +1148,13 @@ class HIRLowerer {
         declaration->body = this.LowerBlockExpression(function->body, true, HIRBlockTail::Return, null);
         this.scope_manager.PopScope();
 
-        if declaration->body != null && !declaration->body->_type->IsNever() {
+        if declaration->body != null && declaration->_return != null && !declaration->body->_type->IsNever() {
+            let subject = if function->name == "<lambda>" { "Lambda".ToString() } else { "Function '" + function->name + "'" };
+
             if declaration->_return->IsNever() {
-                Logger::Log("Function '" + function->name + "' has return type '!' but may return.", function, LogSeverity::Error);
+                Logger::Log(subject + " has return type '!' but may return.", function, LogSeverity::Error);
             } else if !declaration->_return->IsUnit() {
-                Logger::Log("Function '" + function->name + "' does not return a value on all paths.", function, LogSeverity::Error);
+                Logger::Log(subject + " does not return a value on all paths.", function, LogSeverity::Error);
             }
         }
     }
@@ -3355,6 +3358,15 @@ class HIRLowerer {
                     null
                 }
             },
+            ASTExpressionKind::Lambda => {
+                let function = (expression as *ASTLambdaExpression)->function;
+
+                for parameter in function->parameters {
+                    if parameter->_type == null { return this.context.InferredFunctionType(function->parameters.Length()); }
+                }
+
+                null
+            },
             _ => null
         }
     }
@@ -3368,7 +3380,7 @@ class HIRLowerer {
     }
 
     fn LowerExpression(&mut this, expression: *ASTExpression) -> *HIRExpression {
-        if expression->kind == ASTExpressionKind::Unary || expression->kind == ASTExpressionKind::Binary || expression->kind == ASTExpressionKind::If {
+        if expression->kind == ASTExpressionKind::Unary || expression->kind == ASTExpressionKind::Binary || expression->kind == ASTExpressionKind::If || expression->kind == ASTExpressionKind::Lambda {
             let _type = this.IsDeferrableExpression(expression);
 
             if _type != null {
@@ -3510,6 +3522,7 @@ class HIRLowerer {
             ASTExpressionKind::Break => this.LowerBreakExpression(expression as *ASTBreakExpression),
             ASTExpressionKind::Continue => this.LowerContinueExpression(expression as *ASTContinueExpression),
             ASTExpressionKind::Try => this.LowerTryExpression(expression as *ASTTryExpression),
+            ASTExpressionKind::Lambda => this.LowerLambdaExpression(expression as *ASTLambdaExpression, target),
             ASTExpressionKind::Range => {
                 Logger::Log("'..' can only be used in a range, a slice or a destructuring assignment.", expression, LogSeverity::Error);
                 null
@@ -3605,7 +3618,9 @@ class HIRLowerer {
     }
 
     fn DeferredTarget(&mut this, _type: *HIRType, target: *HIRType) -> *HIRType {
-        if _type->IsInteger() {
+        if _type->IsFunction() {
+            target
+        } else if _type->IsInteger() {
             if target != null && target->IsInteger() && !target->IsLiteral() { target } else { this.context.IntegerType(32, true) }
         } else if target != null && target->IsFloat() && !target->IsLiteral() {
             target
@@ -5273,7 +5288,7 @@ class HIRLowerer {
     }
 
     fn LiteralNeedsExplicitType(&mut this, _type: *HIRType, target: *HIRType) -> bool {
-        if _type->IsNever() || _type->IsNullPointer() || (_type->IsReference() && !target->IsPointer()) {
+        if _type->IsNever() || _type->IsNullPointer() || _type->IsInferredFunction() || (_type->IsReference() && !target->IsPointer()) {
             true
         } else if _type->IsArray() && target->IsArray() {
             this.LiteralNeedsExplicitType(_type->Element(), target->Element())
@@ -6554,12 +6569,84 @@ class HIRLowerer {
         }
     }
 
+    fn LowerLambdaExpression(&mut this, lambda: *ASTLambdaExpression, target: *HIRType) -> *HIRExpression {
+        let function = lambda->function;
+        let mut expected: *HIRFunctionType = null;
+
+        if target != null && target->IsFunction() && !target->IsInferredFunction() && !target->IsVariadic() && target->Parameters().Length() == function->parameters.Length() {
+            expected = target as *HIRFunctionType;
+        }
+
+        let mut parameters = Vector<*HIRParameterDeclaration>();
+        let mut parameter_types = Vector<*HIRType>();
+
+        for i in 0..function->parameters.Length() {
+            let parameter = function->parameters[i];
+            let mut _type: *HIRType = null;
+
+            if parameter->_type != null {
+                _type = this.LowerType(parameter->_type);
+                if _type == null { return null; }
+            } else if expected != null {
+                _type = expected->parameters[i];
+            } else {
+                let name = if parameter->pattern != null { "#" + String::FromInteger((i + 1) as HostUnsigned) } else { "'" + parameter->name + "'" };
+                Logger::Log("Cannot infer the type of lambda parameter " + name + "; annotate it.", parameter, LogSeverity::Error);
+                return null;
+            }
+
+            if _type->IsNever() {
+                Logger::Log("Lambda parameter cannot have type '" + _type->Name() + "'.", parameter, LogSeverity::Error);
+                return null;
+            }
+
+            parameters.PushBack(this.builder.BuildParameterDeclaration(parameter->name.Copy(), _type, parameter->mutable));
+            parameter_types.PushBack(_type);
+        }
+
+        let mut _return: *HIRType = null;
+
+        if function->_return != null {
+            _return = this.LowerType(function->_return);
+            if _return == null { return null; }
+        } else if expected != null {
+            _return = expected->_return;
+        }
+
+        let name = "lambda." + String::FromInteger(this.lambda_count as HostUnsigned);
+        this.lambda_count += 1;
+        let declaration = this.builder.BuildLambdaDeclaration(name, parameters, _return, if _return != null { this.context.FunctionType(parameter_types.Copy(), _return, false) as *HIRType } else { null }, function);
+
+        let mut scope = this.scope_manager.current;
+        while !scope->global { scope = scope->parent; }
+
+        let statement_node = this.statement_node;
+        this.scope_manager.lambda_scopes.PushBack(this.scope_manager.current);
+        let mut frame = HIRLoweringFrame(scope, this.current_generic, this.current_type);
+        this.SwapFrame(&mut frame);
+        this.LowerFunctionDeclarationSecondPass(declaration, function);
+        this.SwapFrame(&mut frame);
+        this.scope_manager.lambda_scopes.PopBack();
+        this.statement_node = statement_node;
+
+        if declaration->_return == null {
+            declaration->_return = if declaration->body != null && declaration->body->_type->IsNever() { this.context.NeverType() as *HIRType } else { this.context.UnitType() as *HIRType };
+        }
+
+        if declaration->_type == null {
+            declaration->_type = this.context.FunctionType(parameter_types, declaration->_return, false);
+        }
+
+        this.module->declarations.PushBack(declaration);
+        this.builder.ReferenceDeclaration(declaration, false)
+    }
+
     fn LowerReturnExpression(&mut this, _return: *ASTReturnExpression) -> *HIRExpression {
         let mut value: *HIRExpression = null;
 
         if _return->value != null {
             let return_type = this.builder.GetCurrentFunction()->_return;
-            value = this.LowerExpectedExpression(_return->value, if return_type->IsNever() { null } else { return_type });
+            value = this.LowerExpectedExpression(_return->value, if return_type == null || return_type->IsNever() { null } else { return_type });
             if value == null { return null; }
         }
 
@@ -6673,7 +6760,18 @@ class HIRLowerer {
     }
 
     fn LowerReturn(&mut this, mut value: *HIRExpression, node: *ASTNode, value_node: *ASTNode) -> *HIRExpression {
-        let return_type = this.builder.GetCurrentFunction()->_return;
+        let function = this.builder.GetCurrentFunction();
+
+        if function->_return == null {
+            if value != null {
+                value = this.Coerce(value);
+                if value == null { return null; }
+            }
+
+            function->_return = if value == null || value->_type->IsNever() { this.context.UnitType() as *HIRType } else { value->_type };
+        }
+
+        let return_type = function->_return;
 
         if return_type->IsNever() {
             Logger::Log("Cannot return from a function with return type '!'.", node, LogSeverity::Error);

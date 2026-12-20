@@ -271,6 +271,11 @@ class HIRType {
     }
 
     pub fn ScoreParameter(&this, other: &HIRType) -> usize {
+        if other.IsInferredFunction() {
+            if !this.IsFunction() || this.IsInferredFunction() || this.IsVariadic() { return 0; }
+            return if this.Parameters().Length() == other.Parameters().Length() { 100 } else { 0 };
+        }
+
         if other.IsLiteral() {
             if this.IsInteger() && other.IsInteger() {
                 let (left, right) = (this as *HIRIntegerType, other as *HIRIntegerType);
@@ -566,6 +571,10 @@ class HIRType {
         this.IsFunction() && (this as *HIRFunctionType)->var_arg
     }
 
+    pub fn IsInferredFunction(&this) -> bool {
+        this.IsFunction() && (this as *HIRFunctionType)->inferred
+    }
+
     pub fn Return(&this) -> &HIRType {
         if !this.IsFunction() {
             Logger::Log("HIRType", "Not a function!", LogSeverity::Fatal);
@@ -825,7 +834,7 @@ class HIRType {
 
                 for i in 0..function->parameters.Length() {
                     if i != 0 { result += ", "; }
-                    result += function->parameters[i]->Name();
+                    result += if function->parameters[i] != null { function->parameters[i]->Name() } else { "_".ToString() };
                 }
 
                 if function->var_arg {
@@ -833,7 +842,7 @@ class HIRType {
                     result += "...";
                 } result += ')';
 
-                if function->_return->kind != HIRTypeKind::Void {
+                if function->_return != null && function->_return->kind != HIRTypeKind::Void {
                     result += " -> " + function->_return->Name();
                 }
 
@@ -1011,10 +1020,15 @@ class HIRTupleType : HIRType {
 class HIRFunctionType : HIRType {
     pub parameters: Vector<*HIRType>,
     pub _return: *HIRType,
-    pub var_arg: bool;
+    pub var_arg: bool,
+    pub inferred = false;
 
     HIRFunctionType(&mut this, parameters: Vector<*HIRType>, _return: *HIRType, var_arg: bool) : HIRType(HIRTypeKind::Function) {
         (this.parameters, this._return, this.var_arg) = (parameters, _return, var_arg);
+    }
+
+    HIRFunctionType(&mut this, parameters: Vector<*HIRType>, _return: *HIRType, var_arg: bool, inferred: bool) : HIRType(HIRTypeKind::Function) {
+        (this.parameters, this._return, this.var_arg, this.inferred) = (parameters, _return, var_arg, inferred);
     }
 
     pub override fn ToString(&this) -> String {
@@ -1022,7 +1036,7 @@ class HIRFunctionType : HIRType {
 
         for i in 0..this.parameters.Length() {
             if i != 0 { result += ", "; }
-            result += this.parameters[i]->ToString();
+            result += if this.parameters[i] != null { this.parameters[i]->ToString() } else { "_".ToString() };
         }
 
         if this.var_arg {
@@ -1030,7 +1044,7 @@ class HIRFunctionType : HIRType {
             result += "...";
         } result += ')';
 
-        if this._return->kind != HIRTypeKind::Void {
+        if this._return != null && this._return->kind != HIRTypeKind::Void {
             result += " -> " + this._return->ToString();
         }
 
@@ -3268,6 +3282,11 @@ class HIRFunctionDeclaration : HIRLinkableDeclaration {
         (this._virtual, this._override, this._unsafe, this.abstract) = (_virtual, _override, _unsafe, abstract);
     }
 
+    HIRFunctionDeclaration(&mut this, name: String, parameters: Vector<*HIRParameterDeclaration>, _return: *HIRType, _type: *HIRType, node: *ASTFunctionDeclaration, linkage: HIRDeclarationLinkage) : HIRLinkableDeclaration(HIRDeclarationKind::Function, name, _type, HIRDeclarationABI::Native, linkage) {
+        (this.parameters, this._return, this.no_mangle, this.public, this.node) = (parameters, _return, false, false, node);
+        (this._virtual, this._override, this._unsafe, this.abstract) = (false, false, false, false);
+    }
+
     pub override fn ToString(&this) -> String {
         this.ToString(0)
     }
@@ -3783,6 +3802,12 @@ class HIRContext {
 
     pub fn FunctionType(&mut this, parameters: Vector<*HIRType>, _return: *HIRType, var_arg: bool) -> *mut HIRFunctionType {
         this.arena.New<HIRFunctionType>(parameters, _return, var_arg)
+    }
+
+    pub fn InferredFunctionType(&mut this, count: usize) -> *mut HIRFunctionType {
+        let mut parameters = Vector<*HIRType>();
+        for _ in 0..count { parameters.PushBack(null); }
+        this.arena.New<HIRFunctionType>(parameters, null as *HIRType, false, true)
     }
 
     pub fn ClassType(&mut this, declaration: *HIRClassDeclaration) -> *mut HIRClassType {
@@ -4401,6 +4426,10 @@ class HIRBuilder {
 
     pub fn BuildFunctionDeclaration(&mut this, name: String, parameters: Vector<*HIRParameterDeclaration>, _return: *HIRType, _type: *HIRType, no_mangle: bool, public: bool, abi: HIRDeclarationABI, node: *ASTFunctionDeclaration, _virtual: bool, _override: bool, _unsafe: bool, abstract: bool) -> *mut HIRFunctionDeclaration {
         this.context->arena.New<HIRFunctionDeclaration>(name, parameters, _return, _type, no_mangle, public, abi, node, _virtual, _override, _unsafe, abstract)
+    }
+
+    pub fn BuildLambdaDeclaration(&mut this, name: String, parameters: Vector<*HIRParameterDeclaration>, _return: *HIRType, _type: *HIRType, node: *ASTFunctionDeclaration) -> *mut HIRFunctionDeclaration {
+        this.context->arena.New<HIRFunctionDeclaration>(name, parameters, _return, _type, node, HIRDeclarationLinkage::Internal)
     }
 
     pub fn SetCurrentFunction(&mut this, function: *mut HIRFunctionDeclaration) {
