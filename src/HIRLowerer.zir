@@ -66,10 +66,11 @@ class HIRDeferredMethod {
     pub method: *ASTFunctionDeclaration,
     pub scope: *mut Scope,
     pub generic: *mut GenericDeclaration,
-    pub _type: *HIRType;
+    pub _type: *HIRType,
+    pub probe: bool;
 
-    HIRDeferredMethod(&mut this, function: *mut HIRFunctionDeclaration, method: *ASTFunctionDeclaration, scope: *mut Scope, generic: *mut GenericDeclaration, _type: *HIRType) {
-        (this.function, this.method, this.scope, this.generic, this._type) = (function, method, scope, generic, _type);
+    HIRDeferredMethod(&mut this, function: *mut HIRFunctionDeclaration, method: *ASTFunctionDeclaration, scope: *mut Scope, generic: *mut GenericDeclaration, _type: *HIRType, probe: bool) {
+        (this.function, this.method, this.scope, this.generic, this._type, this.probe) = (function, method, scope, generic, _type, probe);
     }
 }
 
@@ -126,6 +127,20 @@ class HIRLowerer {
     clonable_types = Map<*HIRType, bool>(),
     argument_nodes = Map<*HIRExpression, *ASTNode>(),
     lambda_count = 0usize,
+    protocols = Map<String, *mut HIRProtocol>(),
+    declared_protocols = Map<*HIRTypedDeclaration, Vector<*HIRProtocol>>(),
+    conditional_protocols = Map<*HIRTypedDeclaration, Vector<(*HIRType, Vector<*HIRProtocol>)>>(),
+    pending_extensions = Vector<(*ASTExtendDeclaration, *HIRType)>(),
+    default_archetypes = Map<*HIRType, *HIRProtocol>(),
+    type_scopes = Map<*HIRType, *mut Scope>(),
+    archetypes = Set<*HIRTypedDeclaration>(),
+    builtin_conformances = Vector<(*HIRType, *HIRProtocol)>(),
+    generic_extensions = Vector<*ASTExtendDeclaration>(),
+    extension_instances = Vector<(*ASTExtendDeclaration, *HIRType, *HIRExtendDeclaration)>(),
+    pending_conformances = Vector<(*HIRType, *HIRProtocol, *ASTNode, String)>(),
+    pending_derivations = Vector<(*HIRType, *ASTType, *mut Scope, *ASTNode, String)>(),
+    requirement_checks = Vector<(*HIRType, Vector<*HIRProtocol>, *ASTNode)>(),
+    unsatisfied = Map<*HIRFunctionDeclaration, String>(),
     pub current_type: *HIRType = null;
 
     HIRLowerer(&mut this, target_info: TargetInfo) {
@@ -201,6 +216,7 @@ class HIRLowerer {
         this.module = this.context.arena.New<HIRModule>();
         this.builder = HIRBuilder(&mut this.context, this.module);
         let mut declared = Map<*ASTNode, bool>();
+        this.RegisterProtocols(module);
 
         for declaration in module->declarations {
             this.current_pass = HIRLoweringPass::First;
@@ -233,6 +249,8 @@ class HIRLowerer {
 
         this.pending_types.Clear();
         this.pending_constants.Clear();
+        this.current_pass = HIRLoweringPass::Third;
+        this.CheckPendingConformances();
 
         for declaration in module->declarations {
             this.current_pass = HIRLoweringPass::Third;
@@ -240,6 +258,8 @@ class HIRLowerer {
         }
 
         this.LowerGenericInstances();
+        this.current_pass = HIRLoweringPass::Fourth;
+        this.CheckQueuedRequirements();
 
         for declaration in module->declarations {
             this.current_pass = HIRLoweringPass::Fourth;
@@ -265,12 +285,1311 @@ class HIRLowerer {
             }
         }
 
+        this.ProbeGenerics();
         this.class_data.Clear();
         this.structure_data.Clear();
         this.variant_data.Clear();
         this.extend_data.Clear();
         this.function_data.Clear();
         this.module
+    }
+
+    fn RegisterProtocols(&mut this, module: *ASTModule) {
+        for declaration in module->declarations {
+            if declaration->kind != ASTDeclarationKind::Protocol { continue; }
+            let _protocol = declaration as *ASTProtocolDeclaration;
+
+            if this.protocols.Has(&_protocol->name) {
+                Logger::Log("Protocol '" + _protocol->name + "' is already declared.", _protocol, LogSeverity::Error);
+                continue;
+            }
+
+            this.protocols[&_protocol->name] = this.context.arena.New<HIRProtocol>(_protocol->name.Copy(), _protocol);
+        }
+
+        for declaration in module->declarations {
+            if declaration->kind != ASTDeclarationKind::Protocol { continue; }
+            let node = declaration as *ASTProtocolDeclaration;
+            let _protocol = this.protocols.Get(&node->name, null);
+            if _protocol == null || _protocol->node != node { continue; }
+
+            for parent_node in node->parents {
+                let parent = this.ResolveProtocol(parent_node, true);
+                if parent == null { continue; }
+
+                if this.ProtocolImplies(parent, _protocol) {
+                    Logger::Log("Protocol '" + node->name + "' cannot inherit from itself.", parent_node, LogSeverity::Error);
+                    continue;
+                }
+
+                _protocol->parents.PushBack(parent);
+            }
+        }
+
+        for declaration in module->declarations {
+            this.ValidateProtocolUses(declaration);
+        }
+    }
+
+    fn ResolveProtocol(&mut this, _type: *ASTType, report: bool) -> *mut HIRProtocol {
+        if _type->kind == ASTTypeKind::Path {
+            let path = (_type as *ASTPathType)->path;
+
+            if !path->absolute && path->segments.Length() == 1 && path->segments[0].types.Empty() {
+                let _protocol = this.protocols.Get(&path->segments[0].name, null);
+                if _protocol != null { return _protocol; }
+            }
+        }
+
+        if report {
+            Logger::Log("'" + _type->ToString() + "' is not a protocol.", _type, LogSeverity::Error);
+        }
+
+        null
+    }
+
+    fn ResolveProtocols(&mut this, types: &Vector<*ASTType>) -> Vector<*HIRProtocol> {
+        let mut result = Vector<*HIRProtocol>();
+
+        for _type in types {
+            let _protocol = this.ResolveProtocol(_type, false);
+            if _protocol != null { result.PushBack(_protocol); }
+        }
+
+        result
+    }
+
+    fn ProtocolImplies(&this, _protocol: *HIRProtocol, other: *HIRProtocol) -> bool {
+        if _protocol == other { return true; }
+
+        for parent in _protocol->parents {
+            if this.ProtocolImplies(parent, other) { return true; }
+        }
+
+        false
+    }
+
+    fn IsTypeParameter(&this, _type: *ASTType, types: &Vector<String>) -> bool {
+        if _type->kind != ASTTypeKind::Path { return false; }
+        let path = (_type as *ASTPathType)->path;
+        if path->absolute || path->segments.Length() != 1 || !path->segments[0].types.Empty() { return false; }
+
+        for name in types {
+            if name == path->segments[0].name { return true; }
+        }
+
+        false
+    }
+
+    fn ValidateProtocolList(&mut this, types: &Vector<*ASTType>) {
+        for _type in types {
+            this.ResolveProtocol(_type, true);
+        }
+    }
+
+    fn ValidateBoundList(&mut this, types: &Vector<*ASTType>) {
+        for i in 1..types.Length() {
+            if this.ResolveProtocol(types[i], false) == null {
+                Logger::Log("A type parameter can be bound by only one class, and it must come first; '" + types[i]->ToString() + "' is not a protocol.", types[i], LogSeverity::Error);
+            }
+        }
+    }
+
+    fn ValidateFunctionBounds(&mut this, function: *ASTFunctionDeclaration, types: &Vector<String>) {
+        for i in 0..function->bounds.Length() {
+            this.ValidateBoundList(&function->bounds[i]);
+        }
+
+        for i in 0..function->where_clauses.Length() {
+            let subject = function->where_clauses[i].0;
+            this.ValidateProtocolList(&function->where_clauses[i].1);
+
+            if !this.IsTypeParameter(subject, types) {
+                Logger::Log("A 'where' clause must constrain a type parameter of the enclosing type, but '" + subject->ToString() + "' is not one.", subject, LogSeverity::Error);
+            }
+        }
+    }
+
+    fn ValidateMethodBounds(&mut this, methods: &Vector<*ASTFunctionDeclaration>, types: &Vector<String>) {
+        for method in methods {
+            this.ValidateFunctionBounds(method, types);
+        }
+    }
+
+    fn CountParameter(&this, _type: *ASTType, name: &String) -> usize {
+        match _type->kind {
+            ASTTypeKind::Pointer => this.CountParameter((_type as *ASTPointerType)->pointee, name),
+            ASTTypeKind::Reference => this.CountParameter((_type as *ASTReferenceType)->pointee, name),
+            ASTTypeKind::Array => this.CountParameter((_type as *ASTArrayType)->element, name),
+            ASTTypeKind::Tuple => {
+                let mut count: usize = 0;
+
+                for element in (_type as *ASTTupleType)->elements {
+                    count += this.CountParameter(element, name);
+                }
+
+                count
+            },
+            ASTTypeKind::Path => if this.IsParameterNamed(_type, name) { 1 } else { 0 },
+            _ => 0
+        }
+    }
+
+    fn IsSlicePattern(&this, _type: *ASTType) -> bool {
+        _type->kind == ASTTypeKind::Array && (_type as *ASTArrayType)->length == null
+    }
+
+    fn IsExtendPattern(&this, _type: *ASTType) -> bool {
+        match _type->kind {
+            ASTTypeKind::Pointer => this.IsExtendPattern((_type as *ASTPointerType)->pointee),
+            ASTTypeKind::Reference => {
+                let pointee = (_type as *ASTReferenceType)->pointee;
+                if this.IsSlicePattern(pointee) { this.IsExtendPattern((pointee as *ASTArrayType)->element) } else { this.IsExtendPattern(pointee) }
+            },
+            ASTTypeKind::Tuple => {
+                for element in (_type as *ASTTupleType)->elements {
+                    if !this.IsExtendPattern(element) { return false; }
+                }
+
+                true
+            },
+            ASTTypeKind::Path => {
+                for segment in (_type as *ASTPathType)->path->segments {
+                    if !segment.types.Empty() { return false; }
+                }
+
+                true
+            },
+            _ => false
+        }
+    }
+
+    fn ValidateExtendPattern(&mut this, _extend: *ASTExtendDeclaration) -> bool {
+        let root = _extend->_type->kind;
+
+        if (root != ASTTypeKind::Pointer && root != ASTTypeKind::Reference && root != ASTTypeKind::Tuple) || !this.IsExtendPattern(_extend->_type) {
+            Logger::Log("A generic 'extend' must extend a pointer, slice or tuple built from its type parameters, such as 'extend<T> *T', 'extend<T> &[T]' or 'extend<A, B> (A, B)'.", _extend->_type, LogSeverity::Error);
+            return false;
+        }
+
+        for i in 0.._extend->types.Length() {
+            if this.CountParameter(_extend->_type, &_extend->types[i]) == 0 {
+                Logger::Log("Type parameter '" + _extend->types[i] + "' does not appear in '" + _extend->_type->ToString() + "'.", _extend->_type, LogSeverity::Error);
+                return false;
+            }
+        }
+
+        for i in 0.._extend->bounds.Length() {
+            this.ValidateBoundList(&_extend->bounds[i]);
+        }
+
+        true
+    }
+
+    fn ValidateConditions(&mut this, conditions: &Vector<(*ASTType, Vector<*ASTType>)>, types: &Vector<String>, protocols: &Vector<*ASTType>, node: *ASTNode) {
+        if conditions.Empty() { return; }
+
+        if this.ResolveProtocols(protocols).Empty() {
+            Logger::Log("A 'where' clause on a type makes its protocol conformances conditional, but the type declares no protocol.", node, LogSeverity::Error);
+            return;
+        }
+
+        for i in 0..conditions.Length() {
+            this.ValidateProtocolList(&conditions[i].1);
+
+            if !this.IsTypeParameter(conditions[i].0, types) {
+                Logger::Log("A 'where' clause must constrain a type parameter of the enclosing type, but '" + conditions[i].0->ToString() + "' is not one.", conditions[i].0, LogSeverity::Error);
+            }
+        }
+    }
+
+    fn ValidateProtocolUses(&mut this, declaration: *ASTDeclaration) {
+        match declaration->kind {
+            ASTDeclarationKind::Class => {
+                let _class = declaration as *ASTClassDeclaration;
+
+                for i in 1.._class->inherits.Length() {
+                    if this.ResolveProtocol(_class->inherits[i], false) == null {
+                        Logger::Log("A class can inherit from only one class, and it must come first; '" + _class->inherits[i]->ToString() + "' is not a protocol.", _class->inherits[i], LogSeverity::Error);
+                    }
+                }
+
+                for i in 0.._class->bounds.Length() { this.ValidateBoundList(&_class->bounds[i]); }
+                this.ValidateConditions(&_class->conditions, &_class->types, &_class->inherits, _class);
+                this.ValidateMethodBounds(&_class->methods, &_class->types);
+            },
+            ASTDeclarationKind::Structure => {
+                let structure = declaration as *ASTStructureDeclaration;
+                this.ValidateProtocolList(&structure->protocols);
+                for i in 0..structure->bounds.Length() { this.ValidateBoundList(&structure->bounds[i]); }
+                this.ValidateConditions(&structure->conditions, &structure->types, &structure->protocols, structure);
+                this.ValidateMethodBounds(&structure->methods, &structure->types);
+            },
+            ASTDeclarationKind::Variant => {
+                let variant = declaration as *ASTVariantDeclaration;
+                this.ValidateProtocolList(&variant->protocols);
+                for i in 0..variant->bounds.Length() { this.ValidateBoundList(&variant->bounds[i]); }
+                this.ValidateConditions(&variant->conditions, &variant->types, &variant->protocols, variant);
+                this.ValidateMethodBounds(&variant->methods, &variant->types);
+            },
+            ASTDeclarationKind::Enumeration => {
+                let enumeration = declaration as *ASTEnumerationDeclaration;
+                this.ValidateProtocolList(&enumeration->protocols);
+                this.ValidateMethodBounds(&enumeration->methods, &Vector<String>());
+            },
+            ASTDeclarationKind::Function => {
+                this.ValidateFunctionBounds(declaration as *ASTFunctionDeclaration, &Vector<String>());
+            },
+            ASTDeclarationKind::Extend => {
+                let _extend = declaration as *ASTExtendDeclaration;
+                this.ValidateProtocolList(&_extend->protocols);
+                this.ValidateMethodBounds(&_extend->methods, &Vector<String>());
+
+                if !_extend->types.Empty() && this.ValidateExtendPattern(_extend) {
+                    this.generic_extensions.PushBack(_extend);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn NominalDeclaration(&this, _type: *HIRType) -> *HIRTypedDeclaration {
+        if _type->IsClass() { return (_type as *HIRClassType)->declaration as *HIRTypedDeclaration; }
+        if _type->IsStructure() { return (_type as *HIRStructureType)->declaration as *HIRTypedDeclaration; }
+        if _type->IsVariant() { return (_type as *HIRVariantType)->declaration as *HIRTypedDeclaration; }
+        if _type->IsEnumeration() { return (_type as *HIREnumerationType)->declaration as *HIRTypedDeclaration; }
+        null
+    }
+
+    fn RecordProtocols(&mut this, declaration: *HIRTypedDeclaration, types: &Vector<*ASTType>, conditions: &Vector<(*ASTType, Vector<*ASTType>)>) {
+        let protocols = this.ResolveProtocols(types);
+        if protocols.Empty() { return; }
+        this.declared_protocols[declaration] = protocols;
+        if conditions.Empty() { return; }
+        let mut resolved = Vector<(*HIRType, Vector<*HIRProtocol>)>();
+
+        for i in 0..conditions.Length() {
+            let subject = this.LowerType(conditions[i].0);
+            if subject != null { resolved.PushBack((subject, this.ResolveProtocols(&conditions[i].1))); }
+        }
+
+        this.conditional_protocols[declaration] = resolved;
+    }
+
+    fn DeclaredProtocols(&mut this, declaration: *HIRTypedDeclaration) -> Vector<*HIRProtocol> {
+        if !this.declared_protocols.Has(&declaration) { return Vector<*HIRProtocol>(); }
+
+        if this.conditional_protocols.Has(&declaration) {
+            let conditions = this.conditional_protocols[declaration].Copy();
+
+            for i in 0..conditions.Length() {
+                for j in 0..conditions[i].1.Length() {
+                    if !this.Conforms(conditions[i].0, conditions[i].1[j]) { return Vector<*HIRProtocol>(); }
+                }
+            }
+        }
+
+        this.declared_protocols[declaration].Copy()
+    }
+
+    fn ImpliesAny(&this, protocols: &Vector<*HIRProtocol>, _protocol: *HIRProtocol) -> bool {
+        for candidate in protocols {
+            if this.ProtocolImplies(candidate, _protocol) { return true; }
+        }
+
+        false
+    }
+
+    fn FailedCondition(&mut this, _type: *HIRType, _protocol: *HIRProtocol) -> String {
+        let declaration = this.NominalDeclaration(_type);
+
+        if declaration != null {
+            if !this.declared_protocols.Has(&declaration) || !this.conditional_protocols.Has(&declaration) { return String(); }
+            if !this.ImpliesAny(&this.declared_protocols[declaration].Copy(), _protocol) { return String(); }
+            let conditions = this.conditional_protocols[declaration].Copy();
+
+            for i in 0..conditions.Length() {
+                for j in 0..conditions[i].1.Length() {
+                    if !this.Conforms(conditions[i].0, conditions[i].1[j]) {
+                        return "its conformance requires '" + conditions[i].0->Name() + ": " + conditions[i].1[j]->name + "'";
+                    }
+                }
+            }
+
+            return String();
+        }
+
+        if _type->IsReference() { return String(); }
+
+        for _extend in this.generic_extensions {
+            if !this.ImpliesAny(&this.ResolveProtocols(&_extend->protocols), _protocol) { continue; }
+            let bindings = this.MatchExtension(_extend, _type);
+            if bindings.Empty() { continue; }
+
+            for i in 0.._extend->bounds.Length() {
+                for j in 0.._extend->bounds[i].Length() {
+                    let bound = this.ResolveProtocol(_extend->bounds[i][j], false);
+
+                    if bound != null && i < bindings.Length() && !this.Conforms(bindings[i], bound) {
+                        return "the 'extend' that provides it requires '" + bindings[i]->Name() + ": " + bound->name + "'";
+                    }
+                }
+            }
+        }
+
+        String()
+    }
+
+    fn ProtocolRequires(&this, _protocol: *HIRProtocol, name: &String) -> bool {
+        for requirement in _protocol->node->methods {
+            if requirement->name == name { return true; }
+        }
+
+        for parent in _protocol->parents {
+            if this.ProtocolRequires(parent, name) { return true; }
+        }
+
+        false
+    }
+
+    fn ConditionClauses(&mut this, owner: *ASTDeclaration, function: *ASTFunctionDeclaration) -> Vector<(*ASTType, Vector<*ASTType>)> {
+        let (conditions, protocols) = match owner->kind {
+            ASTDeclarationKind::Class => ((owner as *ASTClassDeclaration)->conditions.Copy(), (owner as *ASTClassDeclaration)->inherits.Copy()),
+            ASTDeclarationKind::Structure => ((owner as *ASTStructureDeclaration)->conditions.Copy(), (owner as *ASTStructureDeclaration)->protocols.Copy()),
+            ASTDeclarationKind::Variant => ((owner as *ASTVariantDeclaration)->conditions.Copy(), (owner as *ASTVariantDeclaration)->protocols.Copy()),
+            _ => (Vector<(*ASTType, Vector<*ASTType>)>(), Vector<*ASTType>())
+        };
+
+        if conditions.Empty() { return conditions; }
+
+        for _protocol in this.ResolveProtocols(&protocols) {
+            if this.ProtocolRequires(_protocol, &function->name) { return conditions; }
+        }
+
+        Vector<(*ASTType, Vector<*ASTType>)>()
+    }
+
+    fn MethodClauses(&mut this, function: *ASTFunctionDeclaration) -> Vector<(*ASTType, Vector<*ASTType>)> {
+        let mut clauses = function->where_clauses.Copy();
+        let instance = this.InstanceOf(this.current_type);
+
+        if instance != null && instance->generic != null {
+            clauses += this.ConditionClauses(instance->generic->declaration, function);
+        }
+
+        clauses
+    }
+
+    fn ClassParent(&mut this, _class: *ASTClassDeclaration) -> *ASTType {
+        if _class->inherits.Empty() || this.ResolveProtocol(_class->inherits[0], false) != null { return null; }
+        _class->inherits[0]
+    }
+
+    fn ConcretePatternType(&mut this, pattern: *ASTType) -> *HIRType {
+        let scope = this.scope_manager.current;
+        this.scope_manager.current = this.type_scope;
+        let _type = this.LowerType(pattern);
+        this.scope_manager.current = scope;
+        _type
+    }
+
+    fn Pointee(&this, _type: *HIRType) -> *HIRType {
+        if _type->IsReference() { (_type as *HIRReferenceType)->referent } else { (_type as *HIRPointerType)->pointee }
+    }
+
+    fn MatchPattern(&mut this, pattern: *ASTType, _type: *HIRType, _extend: *ASTExtendDeclaration, bindings: &mut Vector<*HIRType>) -> bool {
+        match pattern->kind {
+            ASTTypeKind::Pointer => {
+                if !_type->IsPointer() || _type->IsNullPointer() { return false; }
+                this.MatchPattern((pattern as *ASTPointerType)->pointee, this.Pointee(_type), _extend, bindings)
+            },
+            ASTTypeKind::Reference => {
+                let pointee = (pattern as *ASTReferenceType)->pointee;
+
+                if this.IsSlicePattern(pointee) {
+                    return _type->IsSlice() && this.MatchPattern((pointee as *ASTArrayType)->element, (_type as *HIRSliceType)->element, _extend, bindings);
+                }
+
+                if !_type->IsPointer() || _type->IsNullPointer() { return false; }
+                this.MatchPattern(pointee, this.Pointee(_type), _extend, bindings)
+            },
+            ASTTypeKind::Tuple => {
+                let tuple = pattern as *ASTTupleType;
+                if !_type->IsTuple() || (_type as *HIRTupleType)->elements.Length() != tuple->elements.Length() { return false; }
+
+                for i in 0..tuple->elements.Length() {
+                    if !this.MatchPattern(tuple->elements[i], (_type as *HIRTupleType)->elements[i], _extend, bindings) { return false; }
+                }
+
+                true
+            },
+            ASTTypeKind::Path => {
+                for i in 0.._extend->types.Length() {
+                    if this.IsParameterNamed(pattern, &_extend->types[i]) {
+                        if bindings[i] == null {
+                            bindings[i] = _type;
+                            return true;
+                        }
+
+                        return *bindings[i] == *_type;
+                    }
+                }
+
+                let concrete = this.ConcretePatternType(pattern);
+                concrete != null && *concrete == *_type
+            },
+            _ => false
+        }
+    }
+
+    fn MatchExtension(&mut this, _extend: *ASTExtendDeclaration, _type: *HIRType) -> Vector<*HIRType> {
+        let mut bindings = Vector<*HIRType>();
+
+        while bindings.Length() < _extend->types.Length() {
+            bindings.PushBack(null);
+        }
+
+        if !this.MatchPattern(_extend->_type, _type, _extend, &mut bindings) {
+            bindings.Clear();
+        }
+
+        bindings
+    }
+
+    fn ExtensionBoundsHold(&mut this, _extend: *ASTExtendDeclaration, bindings: &Vector<*HIRType>) -> bool {
+        for i in 0.._extend->bounds.Length() {
+            if i >= bindings.Length() { break; }
+
+            for j in 0.._extend->bounds[i].Length() {
+                let bound = _extend->bounds[i][j];
+                let _protocol = this.ResolveProtocol(bound, false);
+
+                if _protocol != null {
+                    if !this.Conforms(bindings[i], _protocol) { return false; }
+                } else if j == 0 {
+                    let base = this.ClassBound(bound, this.type_scope);
+                    if base != null && !this.DerivesFrom(bindings[i], base) { return false; }
+                }
+            }
+        }
+
+        true
+    }
+
+    fn ExtensionReceiver(&mut this, _extend: *ASTExtendDeclaration, pattern: *ASTType, bindings: &Vector<*HIRType>) -> *HIRType {
+        match pattern->kind {
+            ASTTypeKind::Pointer => {
+                let pointer = pattern as *ASTPointerType;
+                let pointee = this.ExtensionReceiver(_extend, pointer->pointee, bindings);
+                if pointee == null { null } else { this.context.PointerType(pointee, pointer->mutable) as *HIRType }
+            },
+            ASTTypeKind::Reference => {
+                let reference = pattern as *ASTReferenceType;
+
+                if this.IsSlicePattern(reference->pointee) {
+                    let element = this.ExtensionReceiver(_extend, (reference->pointee as *ASTArrayType)->element, bindings);
+                    return if element == null { null } else { this.context.SliceType(element, reference->mutable) as *HIRType };
+                }
+
+                let referent = this.ExtensionReceiver(_extend, reference->pointee, bindings);
+                if referent == null { null } else { this.context.ReferenceType(referent, reference->mutable) as *HIRType }
+            },
+            ASTTypeKind::Tuple => {
+                let mut elements = Vector<*HIRType>();
+
+                for element in (pattern as *ASTTupleType)->elements {
+                    let lowered = this.ExtensionReceiver(_extend, element, bindings);
+                    if lowered == null { return null; }
+                    elements.PushBack(lowered);
+                }
+
+                this.context.TupleType(elements) as *HIRType
+            },
+            _ => {
+                for i in 0.._extend->types.Length() {
+                    if this.IsParameterNamed(pattern, &_extend->types[i]) { return bindings[i]; }
+                }
+
+                this.ConcretePatternType(pattern)
+            }
+        }
+    }
+
+    fn InstantiateExtensions(&mut this, _type: *HIRType, name: &String) -> bool {
+        if this.generic_extensions.Empty() || this.type_scope == null || _type->IsReference() || _type->IsNullPointer() || !(_type->IsPointer() || _type->IsSlice() || _type->IsTuple()) { return false; }
+        let mut result = false;
+
+        for _extend in this.generic_extensions {
+            let mut declared = false;
+
+            for method in _extend->methods {
+                if method->name == name { declared = true; }
+            }
+
+            if !declared && !this.ProvidesDefault(&_extend->protocols, name) { continue; }
+            let bindings = this.MatchExtension(_extend, _type);
+            if bindings.Empty() || !this.ExtensionBoundsHold(_extend, &bindings) { continue; }
+            let receiver = this.ExtensionReceiver(_extend, _extend->_type, &bindings);
+            if receiver == null { continue; }
+            let mut instantiated = false;
+
+            for instance in this.extension_instances {
+                if instance.0 == _extend && instance.1->IsSame(&*receiver) { instantiated = true; }
+            }
+
+            for pending in this.pending_extensions {
+                if pending.0 == _extend && pending.1->IsSame(&*receiver) { instantiated = true; }
+            }
+
+            result = true;
+            if instantiated { continue; }
+            this.InstantiateExtension(_extend, &bindings, receiver);
+        }
+
+        result
+    }
+
+    fn ExtensionCandidates(&mut this, _type: *HIRType, name: &String) -> Vector<*HIRFunctionDeclaration> {
+        let mut result = this.extension_registry.GetCandidates(_type, name, null, true);
+        if !this.InstantiateExtensions(_type, name) { return result; }
+
+        for instance in this.extension_instances {
+            if *instance.1 != *_type { continue; }
+
+            for method in instance.2->methods {
+                if method->name == name && method->public { result.PushBack(method); }
+            }
+        }
+
+        result
+    }
+
+    fn InstantiateExtension(&mut this, _extend: *ASTExtendDeclaration, bindings: &Vector<*HIRType>, receiver: *HIRType) -> *mut HIRExtendDeclaration {
+        let mut frame = HIRLoweringFrame(this.type_scope, null, null);
+        this.SwapFrame(&mut frame);
+        this.scope_manager.PushScope("<generic>".ToString(), true);
+
+        for i in 0.._extend->types.Length() {
+            this.scope_manager.current->Set(&_extend->types[i], bindings[i], _extend);
+        }
+
+        this.pending_extensions.PushBack((_extend, receiver));
+        let pair = this.LowerExtensionFirstPass(receiver, &_extend->methods, &this.ResolveProtocols(&_extend->protocols), false);
+        this.pending_extensions.PopBack();
+        this.scope_manager.PopScope();
+        this.SwapFrame(&mut frame);
+        this.extension_instances.PushBack((_extend, receiver, pair.0 as *HIRExtendDeclaration));
+
+        for function in pair.0->methods {
+            function->deferred = true;
+            this.deferred_methods.PushBack(this.context.arena.New<HIRDeferredMethod>(function, function->node, pair.1, null, receiver, this.module->probing));
+        }
+
+        pair.0
+    }
+
+
+    fn Conformances(&mut this, _type: *HIRType) -> Vector<*HIRProtocol> {
+        let declaration = this.NominalDeclaration(_type);
+
+        if declaration != null {
+            let mut result = this.DeclaredProtocols(declaration);
+
+            if _type->IsClass() && (_type as *HIRClassType)->declaration->parent != null {
+                result += this.Conformances((_type as *HIRClassType)->declaration->parent);
+            }
+
+            return result;
+        }
+
+        let mut result = Vector<*HIRProtocol>();
+
+        for conformance in this.builtin_conformances {
+            if *conformance.0 == *_type { result.PushBack(conformance.1); }
+        }
+
+        if _type->IsReference() { return result; }
+
+        for _extend in this.generic_extensions {
+            let bindings = this.MatchExtension(_extend, _type);
+            if bindings.Empty() || !this.ExtensionBoundsHold(_extend, &bindings) { continue; }
+
+            for _protocol in this.ResolveProtocols(&_extend->protocols) {
+                for existing in result {
+                    if existing == _protocol {
+                        Logger::Log("Type '" + _type->Name() + "' gets protocol '" + _protocol->name + "' from more than one 'extend'.", _extend, LogSeverity::Error);
+                    }
+                }
+
+                result.PushBack(_protocol);
+            }
+        }
+
+        result
+    }
+
+    pub fn Conforms(&mut this, _type: *HIRType, _protocol: *HIRProtocol) -> bool {
+        let conformances = this.Conformances(_type);
+
+        for conformance in conformances {
+            if this.ProtocolImplies(conformance, _protocol) { return true; }
+        }
+
+        false
+    }
+
+    fn RequireConformance(&mut this, _type: *HIRType, _protocol: *HIRProtocol, node: *ASTNode, name: &String) -> bool {
+        if this.current_pass < HIRLoweringPass::Third {
+            this.pending_conformances.PushBack((_type, _protocol, node, name.Copy()));
+            return true;
+        }
+
+        if this.Conforms(_type, _protocol) { return true; }
+        let condition = this.FailedCondition(_type, _protocol);
+        let hint = if !condition.Empty() { condition } else if this.IsArchetype(_type) { "add the bound '" + _type->Name() + ": " + _protocol->name + "'" } else if this.NominalDeclaration(_type) != null { "add it to the declaration of '" + _type->Name() + "'" } else { "declare it with 'extend " + _type->Name() + ": " + _protocol->name + "'" };
+        Logger::Log("Type '" + _type->Name() + "' does not conform to protocol '" + _protocol->name + "' required by '" + name + "'; " + hint + ".", node, LogSeverity::Error);
+        false
+    }
+
+    fn CheckPendingConformances(&mut this) {
+        let mut pending = Vector<(*HIRType, *HIRProtocol, *ASTNode, String)>();
+        pending.Swap(&mut this.pending_conformances);
+
+        for i in 0..pending.Length() {
+            this.RequireConformance(pending[i].0, pending[i].1, pending[i].2, &pending[i].3);
+        }
+
+        let mut derivations = Vector<(*HIRType, *ASTType, *mut Scope, *ASTNode, String)>();
+        derivations.Swap(&mut this.pending_derivations);
+
+        for i in 0..derivations.Length() {
+            this.RequireDerivation(derivations[i].0, derivations[i].1, derivations[i].2, derivations[i].3, &derivations[i].4);
+        }
+    }
+
+    fn IsClassBound(&mut this, bounds: &Vector<*ASTType>) -> bool {
+        !bounds.Empty() && this.ResolveProtocol(bounds[0], false) == null
+    }
+
+    fn ClassBound(&mut this, bound: *ASTType, scope: *mut Scope) -> *HIRType {
+        let previous = this.scope_manager.current;
+        this.scope_manager.current = scope;
+        let _type = this.LowerType(bound);
+        this.scope_manager.current = previous;
+
+        if _type != null && !_type->IsClass() {
+            Logger::Log("'" + bound->ToString() + "' is neither a protocol nor a class.", bound, LogSeverity::Error);
+            return null;
+        }
+
+        _type
+    }
+
+    fn DerivesFrom(&mut this, _type: *HIRType, base: *HIRType) -> bool {
+        let mut current = _type;
+
+        while current != null && current->IsClass() {
+            if current->IsSame(&*base) { return true; }
+            this.CompleteType(current);
+            current = (current as *HIRClassType)->declaration->parent;
+        }
+
+        false
+    }
+
+    fn RequireDerivation(&mut this, _type: *HIRType, bound: *ASTType, scope: *mut Scope, node: *ASTNode, name: &String) -> bool {
+        if this.current_pass < HIRLoweringPass::Third {
+            this.pending_derivations.PushBack((_type, bound, scope, node, name.Copy()));
+            return true;
+        }
+
+        let base = this.ClassBound(bound, scope);
+        if base == null || this.DerivesFrom(_type, base) { return true; }
+        Logger::Log("Type '" + _type->Name() + "' does not derive from class '" + base->Name() + "' required by '" + name + "'.", node, LogSeverity::Error);
+        false
+    }
+
+    fn BoundsOf(&this, declaration: *ASTDeclaration) -> Vector<Vector<*ASTType>> {
+        match declaration->kind {
+            ASTDeclarationKind::Class => (declaration as *ASTClassDeclaration)->bounds.Copy(),
+            ASTDeclarationKind::Structure => (declaration as *ASTStructureDeclaration)->bounds.Copy(),
+            ASTDeclarationKind::Variant => (declaration as *ASTVariantDeclaration)->bounds.Copy(),
+            ASTDeclarationKind::Function => (declaration as *ASTFunctionDeclaration)->bounds.Copy(),
+            _ => Vector<Vector<*ASTType>>()
+        }
+    }
+
+    pub fn CheckBounds(&mut this, declaration: *ASTDeclaration, name: &String, types: &Vector<*HIRType>, node: *ASTNode, scope: *mut Scope) -> bool {
+        let bounds = this.BoundsOf(declaration);
+        let mut result = true;
+
+        for i in 0..bounds.Length() {
+            if i >= types.Length() || types[i] == null { break; }
+
+            if this.IsClassBound(&bounds[i]) && !this.RequireDerivation(types[i], bounds[i][0], scope, node, name) {
+                result = false;
+            }
+
+            for j in 0..bounds[i].Length() {
+                let _protocol = this.ResolveProtocol(bounds[i][j], false);
+
+                if _protocol != null && !this.RequireConformance(types[i], _protocol, node, name) {
+                    result = false;
+                }
+            }
+        }
+
+        result
+    }
+
+    fn UnsatisfiedRequirement(&mut this, clauses: &Vector<(*ASTType, Vector<*ASTType>)>) -> String {
+        for i in 0..clauses.Length() {
+            let subject = this.LowerType(clauses[i].0);
+            if subject == null { continue; }
+
+            for j in 0..clauses[i].1.Length() {
+                let _protocol = this.ResolveProtocol(clauses[i].1[j], false);
+
+                if _protocol != null && !this.Conforms(subject, _protocol) {
+                    return "'" + subject->Name() + ": " + _protocol->name + "'";
+                }
+            }
+        }
+
+        String()
+    }
+
+    fn QueueRequirementCheck(&mut this, _type: *HIRType, protocols: Vector<*HIRProtocol>, node: *ASTNode) {
+        if protocols.Empty() { return; }
+
+        if this.current_pass < HIRLoweringPass::Fourth {
+            this.requirement_checks.PushBack((_type, protocols, node));
+            return;
+        }
+
+        this.CheckProtocolRequirements(_type, &protocols, node);
+    }
+
+    fn CheckQueuedRequirements(&mut this) {
+        let mut checks = Vector<(*HIRType, Vector<*HIRProtocol>, *ASTNode)>();
+        checks.Swap(&mut this.requirement_checks);
+
+        for i in 0..checks.Length() {
+            this.CheckProtocolRequirements(checks[i].0, &checks[i].1, checks[i].2);
+        }
+    }
+
+    fn AllProtocols(&this, protocols: &Vector<*HIRProtocol>) -> Vector<*HIRProtocol> {
+        let mut all = Vector<*HIRProtocol>();
+        for _protocol in protocols { all.PushBack(_protocol); }
+        let mut index = 0usize;
+
+        while index < all.Length() {
+            let current = all[index];
+            index += 1;
+
+            for parent in current->parents {
+                let mut seen = false;
+
+                for existing in all {
+                    if existing == parent { seen = true; }
+                }
+
+                if !seen { all.PushBack(parent); }
+            }
+        }
+
+        all
+    }
+
+    fn AddDefaultMethods(&mut this, _type: *HIRType, protocols: &Vector<*HIRProtocol>, methods: &mut Vector<*mut HIRFunctionDeclaration>) {
+        for _protocol in this.AllProtocols(protocols) {
+            let mut single = Vector<*HIRProtocol>();
+            single.PushBack(_protocol);
+            let mut complete = true;
+
+            for current in this.AllProtocols(&single) {
+                for requirement in current->node->methods {
+                    if requirement->body == null && !this.ImplementsRequirement(_type, requirement, methods) { complete = false; }
+                }
+            }
+
+            if !complete { continue; }
+
+            for requirement in _protocol->node->methods {
+                if requirement->body == null || this.ImplementsRequirement(_type, requirement, methods) { continue; }
+                let function = this.LowerFunctionDeclarationFirstPass(requirement, null);
+                if function == null { continue; }
+                function->public = true;
+                methods.PushBack(function);
+            }
+        }
+    }
+
+    fn ProvidesDefault(&mut this, protocols: &Vector<*ASTType>, name: &String) -> bool {
+        for _protocol in this.AllProtocols(&this.ResolveProtocols(protocols)) {
+            for requirement in _protocol->node->methods {
+                if requirement->body != null && requirement->name == name { return true; }
+            }
+        }
+
+        false
+    }
+
+    fn ArchetypeHint(&mut this, _type: *HIRType) -> String {
+        if this.default_archetypes.Has(&_type) {
+            return "; declare it in protocol '" + this.default_archetypes[_type]->name + "' or one it inherits.";
+        }
+
+        "; constrain '" + _type->Name() + "' with a protocol that declares it."
+    }
+
+    fn DefaultSource(&mut this, name: &String) -> *HIRProtocol {
+        for _protocol in this.protocols.Values() {
+            for requirement in _protocol->node->methods {
+                if requirement->body != null && requirement->name == name { return _protocol; }
+            }
+        }
+
+        null
+    }
+
+    fn ProbeDefaults(&mut this) {
+        for _protocol in this.protocols.Values() {
+            let mut defaults = false;
+
+            for requirement in _protocol->node->methods {
+                if requirement->body != null { defaults = true; }
+            }
+
+            if !defaults { continue; }
+            let mut protocols = Vector<*HIRProtocol>();
+            protocols.PushBack(_protocol);
+            let _type = this.ArchetypeOf(&"This".ToString(), null, &protocols);
+            this.default_archetypes[_type] = _protocol;
+            let declaration = this.NominalDeclaration(_type) as *HIRStructureDeclaration;
+            let (previous_type, previous_scope) = (this.current_type, this.scope_manager.current);
+            (this.current_type, this.scope_manager.current) = (_type, this.type_scopes[_type]);
+
+            for function in declaration->methods {
+                if function->node == null || function->node->body == null { continue; }
+
+                for requirement in _protocol->node->methods {
+                    if requirement == function->node { this.LowerMethodDeclarationSecondPass(function, function->node, null); }
+                }
+            }
+
+            (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
+        }
+    }
+
+    fn CheckProtocolRequirements(&mut this, _type: *HIRType, protocols: &Vector<*HIRProtocol>, node: *ASTNode) {
+        let none = Vector<*mut HIRFunctionDeclaration>();
+
+        for _protocol in this.AllProtocols(protocols) {
+            for requirement in _protocol->node->methods {
+                if requirement->body != null { continue; }
+
+                if !this.ImplementsRequirement(_type, requirement, &none) {
+                    Logger::Log("Type '" + _type->Name() + "' does not implement '" + this.RequirementSignature(requirement) + "' required by protocol '" + _protocol->name + "'.", node, LogSeverity::Error);
+                }
+            }
+        }
+    }
+
+    fn RequirementSignature(&this, requirement: *ASTFunctionDeclaration) -> String {
+        let mut parts = Vector<String>();
+
+        match requirement->instance_kind {
+            ASTInstanceKind::Copy => parts.PushBack("this".ToString()),
+            ASTInstanceKind::ConstRef => parts.PushBack("&this".ToString()),
+            ASTInstanceKind::MutRef => parts.PushBack("&mut this".ToString()),
+            _ => {}
+        }
+
+        for parameter in requirement->parameters {
+            parts.PushBack(parameter->name + ": " + parameter->_type->ToString());
+        }
+
+        let mut result = requirement->name + "(";
+
+        for i in 0..parts.Length() {
+            if i > 0 { result += ", "; }
+            result += parts[i];
+        }
+
+        result += ")";
+
+        if requirement->_return != null {
+            result += " -> " + requirement->_return->ToString();
+        }
+
+        result
+    }
+
+    fn RequirementCandidates(&mut this, _type: *HIRType, name: &String) -> Vector<*HIRFunctionDeclaration> {
+        let mut result = Vector<*HIRFunctionDeclaration>();
+
+        if _type->IsClass() {
+            let mut current = _type;
+
+            while current != null && current->IsClass() {
+                let declaration = (current as *HIRClassType)->declaration;
+
+                for method in declaration->methods {
+                    if method->name == name && method->public { result.PushBack(method); }
+                }
+
+                current = declaration->parent;
+            }
+        } else if _type->IsStructure() {
+            for method in (_type as *HIRStructureType)->declaration->methods {
+                if method->name == name && method->public { result.PushBack(method); }
+            }
+        } else if _type->IsVariant() {
+            for method in (_type as *HIRVariantType)->declaration->methods {
+                if method->name == name && method->public { result.PushBack(method); }
+            }
+        } else {
+            for method in this.ExtensionCandidates(_type, name) {
+                if method->public { result.PushBack(method); }
+            }
+        }
+
+        result
+    }
+
+    fn HasBuiltinOperator(&mut this, _type: *HIRType, requirement: *ASTFunctionDeclaration, parameters: &Vector<*HIRType>, _return: *HIRType) -> bool {
+        if requirement->instance_kind != ASTInstanceKind::ConstRef || parameters.Length() != 1 || !_return->IsBoolean() { return false; }
+        if *parameters[0] != *this.context.ReferenceType(_type, false) { return false; }
+        let name = &requirement->name;
+
+        if name == "operator==" || name == "operator!=" {
+            return _type->IsInteger() || _type->IsFloat() || _type->IsBoolean() || _type->IsCharacter() || _type->IsPointer() || _type->IsEnumeration();
+        }
+
+        if name == "operator<" || name == "operator<=" || name == "operator>" || name == "operator>=" {
+            return _type->IsInteger() || _type->IsFloat() || _type->IsCharacter() || _type->IsPointer();
+        }
+
+        false
+    }
+
+
+    pub fn TypeScope(&mut this, _type: *HIRType) -> *mut Scope {
+        if this.type_scopes.Has(&_type) { this.type_scopes[_type] } else { null }
+    }
+
+    fn BindThis(&mut this, scope: *mut Scope, _type: *HIRType, node: *ASTNode) {
+        if node != null && !this.type_scopes.Has(&_type) {
+            this.type_scopes[_type] = scope;
+        }
+
+        let name = "This".ToString();
+
+        if !scope->Has(&name) {
+            scope->Set(&name, _type, node);
+        }
+    }
+
+    fn ImplementsRequirement(&mut this, _type: *HIRType, requirement: *ASTFunctionDeclaration, extra: &Vector<*mut HIRFunctionDeclaration>) -> bool {
+        let scope = this.scope_manager.current;
+        this.scope_manager.current = this.type_scope;
+        this.scope_manager.PushScope("<protocol>".ToString(), true);
+        let name = "This".ToString();
+        this.scope_manager.current->Set(&name, _type, requirement);
+        let mut parameters = Vector<*HIRType>();
+        let mut valid = true;
+
+        for parameter in requirement->parameters {
+            let lowered = this.LowerType(parameter->_type);
+            if lowered == null { valid = false; break; }
+            parameters.PushBack(lowered);
+        }
+
+        let _return: *HIRType = if requirement->_return != null { this.LowerType(requirement->_return) } else { this.context.UnitType() as *HIRType };
+        this.scope_manager.PopScope();
+        this.scope_manager.current = scope;
+        if !valid || _return == null || this.HasBuiltinOperator(_type, requirement, &parameters, _return) { return true; }
+        let offset: usize = if requirement->instance_kind != ASTInstanceKind::None { 1 } else { 0 };
+
+        let mut candidates = this.RequirementCandidates(_type, &requirement->name);
+
+        for method in extra {
+            if method->name == requirement->name { candidates.PushBack(method); }
+        }
+
+        for candidate in candidates {
+            if candidate->node == null { continue; }
+            let by_value = candidate->node->instance_kind == ASTInstanceKind::Copy && requirement->instance_kind == ASTInstanceKind::ConstRef && _type->IsTrivial();
+            if candidate->node->instance_kind != requirement->instance_kind && !by_value { continue; }
+            if candidate->parameters.Length() != parameters.Length() + offset || candidate->_return == null { continue; }
+            let mut _match = *candidate->_return == *_return;
+
+            for i in 0..parameters.Length() {
+                if *candidate->parameters[i + offset]->_type != *parameters[i] { _match = false; }
+            }
+
+            if _match { return true; }
+        }
+
+        false
+    }
+
+    fn InstanceOf(&this, _type: *HIRType) -> *GenericInstance {
+        if _type == null { return null; }
+        if _type->IsClass() { return (_type as *HIRClassType)->declaration->instance; }
+        if _type->IsStructure() { return (_type as *HIRStructureType)->declaration->instance; }
+        if _type->IsVariant() { return (_type as *HIRVariantType)->declaration->instance; }
+        null
+    }
+
+    pub fn IsArchetype(&this, _type: *HIRType) -> bool {
+        if _type == null { return false; }
+        let declaration = this.NominalDeclaration(_type);
+        declaration != null && this.archetypes.Has(&declaration)
+    }
+
+    pub fn IsProbe(&this, types: &Vector<*HIRType>, owner: *HIRType) -> bool {
+        this.HasArchetype(types) || (!this.archetypes.Empty() && this.ContainsArchetype(owner))
+    }
+
+    pub fn HasArchetype(&this, types: &Vector<*HIRType>) -> bool {
+        if this.archetypes.Empty() { return false; }
+
+        for _type in types {
+            if this.ContainsArchetype(_type) { return true; }
+        }
+
+        false
+    }
+
+    fn ContainsArchetype(&this, _type: *HIRType) -> bool {
+        if _type == null { return false; }
+
+        if _type->IsPointer() {
+            if _type->IsNullPointer() { return false; }
+            return this.ContainsArchetype(if _type->IsReference() { (_type as *HIRReferenceType)->referent } else { (_type as *HIRPointerType)->pointee });
+        }
+
+        if _type->IsArray() { return this.ContainsArchetype((_type as *HIRArrayType)->element); }
+        if _type->IsSlice() { return this.ContainsArchetype((_type as *HIRSliceType)->element); }
+
+        if _type->IsTuple() {
+            for element in (_type as *HIRTupleType)->elements {
+                if this.ContainsArchetype(element) { return true; }
+            }
+
+            return false;
+        }
+
+        if this.IsArchetype(_type) { return true; }
+        let instance = this.InstanceOf(_type);
+        instance != null && instance->probe
+    }
+
+    fn Archetype(&mut this, name: &String, bounds: &Vector<*ASTType>, scope: *mut Scope) -> *HIRType {
+        let base = if this.IsClassBound(bounds) { this.ClassBound(bounds[0], scope) } else { null };
+        this.ArchetypeOf(name, base, &this.ResolveProtocols(bounds))
+    }
+
+    fn ArchetypeOf(&mut this, name: &String, base: *HIRType, protocols: &Vector<*HIRProtocol>) -> *HIRType {
+        let mut class_declaration: *mut HIRClassDeclaration = null;
+        let mut structure_declaration: *mut HIRStructureDeclaration = null;
+        let mut _type: *HIRType = null;
+
+        if base != null {
+            let class_type = this.context.ClassType(null);
+            class_declaration = this.builder.BuildClassDeclaration(name.Copy(), class_type);
+            class_type->declaration = class_declaration;
+            class_declaration->parent = base;
+            _type = class_type;
+        } else {
+            let structure_type = this.context.StructureType(null);
+            structure_declaration = this.builder.BuildStructureDeclaration(name.Copy(), structure_type, false);
+            structure_type->declaration = structure_declaration;
+            _type = structure_type;
+        }
+
+        let declaration = this.NominalDeclaration(_type);
+        this.archetypes.Insert(declaration);
+
+        if !protocols.Empty() {
+            this.declared_protocols[declaration] = protocols.Copy();
+        }
+
+        let mut frame = HIRLoweringFrame(this.type_scope, null, _type);
+        this.SwapFrame(&mut frame);
+        this.scope_manager.PushScope(name, true);
+        this.BindThis(this.scope_manager.current, _type, null);
+        this.type_scopes[_type] = this.scope_manager.current;
+        let mut methods = Vector<*mut HIRFunctionDeclaration>();
+        let mut seen = Vector<*HIRProtocol>();
+
+        for _protocol in protocols {
+            this.AddRequirements(&mut methods, _protocol, &mut seen);
+        }
+
+        let copy = this.LowerImplicitDeclaration(name.Copy(), _type, this.context.UnitType(), true, null);
+        let destructor = this.LowerImplicitDeclaration('~' + name, _type, this.context.UnitType(), false, null);
+
+        if class_declaration != null {
+            class_declaration->constructors.PushBack(this.LowerImplicitDeclaration(name.Copy(), _type, this.context.UnitType(), false, null));
+            class_declaration->constructors.PushBack(copy);
+            class_declaration->destructor = destructor;
+            class_declaration->methods += methods;
+        } else {
+            structure_declaration->copy_constructor = copy;
+            structure_declaration->destructor = destructor;
+            structure_declaration->methods += methods;
+        }
+
+        this.scope_manager.PopScope();
+        this.SwapFrame(&mut frame);
+        _type
+    }
+
+    fn AddRequirements(&mut this, methods: &mut Vector<*mut HIRFunctionDeclaration>, _protocol: *HIRProtocol, seen: &mut Vector<*HIRProtocol>) {
+        for i in 0..seen.Length() {
+            if seen[i] == _protocol { return; }
+        }
+
+        seen.PushBack(_protocol);
+
+        for parent in _protocol->parents {
+            this.AddRequirements(methods, parent, seen);
+        }
+
+        for requirement in _protocol->node->methods {
+            let function = this.LowerFunctionDeclarationFirstPass(requirement, null);
+            if function == null { continue; }
+            function->public = true;
+            methods.PushBack(function);
+        }
+    }
+
+    fn InstanceMethods(&this, instance: *GenericInstance) -> Vector<*mut HIRFunctionDeclaration> {
+        let mut result = Vector<*mut HIRFunctionDeclaration>();
+        let declaration = instance->declaration;
+
+        if declaration->kind == HIRDeclarationKind::Class {
+            let _class = declaration as *HIRClassDeclaration;
+            for constructor in _class->constructors { result.PushBack(constructor); }
+            if _class->destructor != null { result.PushBack(_class->destructor); }
+            if _class->copy != null { result.PushBack(_class->copy); }
+            for method in _class->methods { result.PushBack(method); }
+        } else if declaration->kind == HIRDeclarationKind::Structure {
+            let structure = declaration as *HIRStructureDeclaration;
+            if structure->destructor != null { result.PushBack(structure->destructor); }
+            if structure->copy_constructor != null { result.PushBack(structure->copy_constructor); }
+            for method in structure->methods { result.PushBack(method); }
+        } else if declaration->kind == HIRDeclarationKind::Variant {
+            let variant = declaration as *HIRVariantDeclaration;
+            if variant->destructor != null { result.PushBack(variant->destructor); }
+            if variant->copy_constructor != null { result.PushBack(variant->copy_constructor); }
+            for method in variant->methods { result.PushBack(method); }
+        }
+
+        result
+    }
+
+    fn ProbeInstance(&mut this, generic: *mut GenericDeclaration, bounds: &Vector<Vector<*ASTType>>, node: *ASTNode) -> *GenericInstance {
+        let mut types = Vector<*HIRType>();
+        let empty = Vector<*ASTType>();
+
+        for i in 0..generic->types.Length() {
+            types.PushBack(this.Archetype(&generic->types[i], if i < bounds.Length() { &bounds[i] } else { &empty }, generic->scope));
+        }
+
+        let instance = generic->Instantiate(&types, node);
+        if instance == null || instance->rejected { return null; }
+        this.CompleteInstance(instance);
+        if instance->declaration == null { return null; }
+        instance
+    }
+
+    fn IsParameterNamed(&this, _type: *ASTType, name: &String) -> bool {
+        if _type->kind != ASTTypeKind::Path { return false; }
+        let path = (_type as *ASTPathType)->path;
+        !path->absolute && path->segments.Length() == 1 && path->segments[0].types.Empty() && path->segments[0].name == name
+    }
+
+    fn ProbeWhereMethod(&mut this, generic: *mut GenericDeclaration, bounds: &Vector<Vector<*ASTType>>, method: *ASTFunctionDeclaration) {
+        let mut clauses = method->where_clauses.Copy();
+        clauses += this.ConditionClauses(generic->declaration, method);
+        let mut extended = Vector<Vector<*ASTType>>();
+
+        for i in 0..generic->types.Length() {
+            let mut list = if i < bounds.Length() { bounds[i].Copy() } else { Vector<*ASTType>() };
+
+            for clause in clauses {
+                if this.IsParameterNamed(clause.0, &generic->types[i]) { list += clause.1.Copy(); }
+            }
+
+            extended.PushBack(list);
+        }
+
+        let instance = this.ProbeInstance(generic, &extended, method);
+        if instance == null { return; }
+
+        for function in this.InstanceMethods(instance) {
+            if function->node == method { function->referenced = true; }
+        }
+    }
+
+    fn ProbeGeneric(&mut this, generic: *mut GenericDeclaration) {
+        if generic->declaration->kind == ASTDeclarationKind::Type { return; }
+        let bounds = this.BoundsOf(generic->declaration);
+        let instance = this.ProbeInstance(generic, &bounds, generic->declaration);
+        if instance == null { return; }
+
+        for function in this.InstanceMethods(instance) {
+            let key = function as *HIRFunctionDeclaration;
+
+            if this.unsatisfied.Has(&key) {
+                this.ProbeWhereMethod(generic, &bounds, function->node);
+            } else {
+                function->referenced = true;
+            }
+        }
+    }
+
+    fn ProbeGenerics(&mut this) {
+        let probing = this.module->probing;
+        this.module->probing = true;
+        let mut i: usize = 0;
+
+        while i < this.generics.Length() {
+            let generic = this.generics[i];
+            i += 1;
+            let owner = this.InstanceOf(generic->_type);
+            if owner != null && !owner->probe { continue; }
+            this.ProbeGeneric(generic);
+        }
+
+        for _extend in this.generic_extensions {
+            let mut bindings = Vector<*HIRType>();
+            let empty = Vector<*ASTType>();
+
+            for i in 0.._extend->types.Length() {
+                bindings.PushBack(this.Archetype(&_extend->types[i], if i < _extend->bounds.Length() { &_extend->bounds[i] } else { &empty }, this.type_scope));
+            }
+
+            let receiver = this.ExtensionReceiver(_extend, _extend->_type, &bindings);
+            if receiver == null { continue; }
+            let declaration = this.InstantiateExtension(_extend, &bindings, receiver);
+
+            for function in declaration->methods {
+                function->referenced = true;
+            }
+
+            let protocols = this.ResolveProtocols(&_extend->protocols);
+            if !protocols.Empty() { this.CheckProtocolRequirements(receiver, &protocols, _extend); }
+        }
+
+        this.ProbeDefaults();
+        this.LowerDeferredMethods();
+        this.module->probing = probing;
     }
 
     fn LowerGenericInstances(&mut this) {
@@ -311,6 +1630,7 @@ class HIRLowerer {
             ASTDeclarationKind::Assembly => {
                 this.LowerAssemblyDeclaration(declaration as *ASTAssemblyDeclaration);
             },
+            ASTDeclarationKind::Protocol => {},
             _ => {
                 return false;
             }
@@ -353,6 +1673,19 @@ class HIRLowerer {
             },
             ASTDeclarationKind::Type => {
                 this.LowerTypeDeclaration(declaration as *ASTTypeDeclaration);
+            },
+            ASTDeclarationKind::Extend => {
+                let _extend = declaration as *ASTExtendDeclaration;
+
+                if _extend->types.Empty() && !_extend->protocols.Empty() {
+                    let _type = this.LowerType(_extend->_type);
+
+                    if _type != null && this.NominalDeclaration(_type) == null {
+                        for _protocol in this.ResolveProtocols(&_extend->protocols) {
+                            this.builtin_conformances.PushBack((_type, _protocol));
+                        }
+                    }
+                }
             },
             _ => {
                 return false;
@@ -405,7 +1738,7 @@ class HIRLowerer {
                 let data = this.LowerFunctionDeclarationFirstPass(function, null);
 
                 if !function->generic && function->pack_name.Empty() && data != null {
-                    this.module->declarations.PushBack(data);
+                    this.module->Add(data);
                     this.function_data[declaration] = data;
                 }
             },
@@ -434,18 +1767,27 @@ class HIRLowerer {
                 }
             },
             ASTDeclarationKind::Extend => {
-                let pair = this.LowerExtendDeclarationFirstPass(declaration as *ASTExtendDeclaration);
+                let _extend = declaration as *ASTExtendDeclaration;
+                if !_extend->types.Empty() { return true; }
+                let pair = this.LowerExtendDeclarationFirstPass(_extend);
 
                 if pair.0 != null && pair.1 != null {
                     this.extend_data[declaration] = pair;
+                    this.QueueRequirementCheck(pair.0->_type, this.ResolveProtocols(&_extend->protocols), _extend->_type);
                 }
             },
             ASTDeclarationKind::Enumeration => {
                 let enumeration = declaration as *ASTEnumerationDeclaration;
                 let _type = this.enumeration_types.Get(&declaration, null);
 
-                if _type != null && !enumeration->methods.Empty() {
-                    this.extend_data[declaration] = this.LowerExtensionFirstPass(_type, &enumeration->methods);
+                let protocols = this.ResolveProtocols(&enumeration->protocols);
+
+                if _type != null && (!enumeration->methods.Empty() || !protocols.Empty()) {
+                    this.extend_data[declaration] = this.LowerExtensionFirstPass(_type, &enumeration->methods, &protocols, true);
+                }
+
+                if _type != null {
+                    this.QueueRequirementCheck(_type, protocols, enumeration);
                 }
             },
             ASTDeclarationKind::Extern => {
@@ -1076,6 +2418,16 @@ class HIRLowerer {
             this.scope_manager.current->Set(&function->name, declaration, this.abi == HIRDeclarationABI::Native && !function->no_mangle, function);
         }
 
+        let clauses = if this.current_type != null { this.MethodClauses(function) } else { Vector<(*ASTType, Vector<*ASTType>)>() };
+
+        if !clauses.Empty() {
+            let requirement = this.UnsatisfiedRequirement(&clauses);
+
+            if !requirement.Empty() {
+                this.unsatisfied[declaration as *HIRFunctionDeclaration] = "'" + this.current_type->Name() + "::" + function->name + "' requires " + requirement + ".";
+            }
+        }
+
         declaration
     }
 
@@ -1085,8 +2437,9 @@ class HIRLowerer {
             return;
         }
 
+        if instance->rejected { return; }
         declaration->deferred = true;
-        this.deferred_methods.PushBack(this.context.arena.New<HIRDeferredMethod>(declaration, method, this.scope_manager.current, this.current_generic, this.current_type));
+        this.deferred_methods.PushBack(this.context.arena.New<HIRDeferredMethod>(declaration, method, this.scope_manager.current, this.current_generic, this.current_type, this.module->probing));
     }
 
     pub fn CompleteInstance(&mut this, instance: *GenericInstance) {
@@ -1135,7 +2488,10 @@ class HIRLowerer {
 
                 let mut frame = HIRLoweringFrame(deferred->scope, deferred->generic, deferred->_type);
                 this.SwapFrame(&mut frame);
+                let probing = this.module->probing;
+                this.module->probing = deferred->probe;
                 this.LowerFunctionDeclarationSecondPass(deferred->function, deferred->method);
+                this.module->probing = probing;
                 this.SwapFrame(&mut frame);
                 lowered = true;
             }
@@ -1188,6 +2544,7 @@ class HIRLowerer {
         let declaration = this.builder.BuildClassDeclaration(_class->name.Copy(), _type);
         _type->declaration = declaration;
         declaration->node = _class;
+        this.RecordProtocols(declaration, &_class->inherits, &_class->conditions);
 
         if instance == null {
             this.scope_manager.current->Set(&_class->name, _type, _class);
@@ -1195,6 +2552,8 @@ class HIRLowerer {
             scope = this.scope_manager.current;
             this.scope_manager.PopScope();
         }
+
+        this.BindThis(if scope != null { scope } else { this.scope_manager.current }, _type, _class);
 
         (declaration, scope)
     }
@@ -1310,12 +2669,14 @@ class HIRLowerer {
         let (previous_type, previous_scope) = (this.current_type, this.scope_manager.current);
         (this.current_type, this.scope_manager.current) = (declaration->_type, scope);
 
-        if _class->parent != null {
-            let parent = this.LowerType(_class->parent);
+        let parent_node = this.ClassParent(_class);
+
+        if parent_node != null {
+            let parent = this.LowerType(parent_node);
             let mut visited = Set<*HIRType>();
 
             if parent != null && !parent->IsClass() {
-                Logger::Log("The parent of class '" + declaration->name + "' must be a class.", _class->parent, LogSeverity::Error);
+                Logger::Log("The parent of class '" + declaration->name + "' must be a class.", parent_node, LogSeverity::Error);
             } else if parent != null && this.ContainsByValue(parent, declaration->_type, &mut visited) {
                 Logger::Log("Class '" + declaration->name + "' cannot inherit from itself.", _class, LogSeverity::Error);
             } else if parent != null {
@@ -1337,10 +2698,10 @@ class HIRLowerer {
             declaration->fields.PushBack(this.builder.BuildFieldDeclaration(field->name.Copy(), field_type, index, field->initializer, field->public, this.scope_manager.current));
         }
 
-        declaration->vptr = _class->parent == null && _class->destructor != null && _class->destructor->_virtual;
+        declaration->vptr = parent_node == null && _class->destructor != null && _class->destructor->_virtual;
 
         for method in _class->methods {
-            if _class->parent == null && method->_virtual { declaration->vptr = true; }
+            if parent_node == null && method->_virtual { declaration->vptr = true; }
         }
 
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
@@ -1401,7 +2762,7 @@ class HIRLowerer {
             }
 
             this.scope_manager.PopScope();
-            this.module->declarations.PushBack(function);
+            this.module->Add(function);
             _type->copy_constructor = function;
         }
 
@@ -1426,7 +2787,7 @@ class HIRLowerer {
             }
 
             this.scope_manager.PopScope();
-            this.module->declarations.PushBack(function);
+            this.module->Add(function);
             _type->destructor = function;
         }
 
@@ -1471,7 +2832,7 @@ class HIRLowerer {
             }
 
             this.scope_manager.PopScope();
-            this.module->declarations.PushBack(function);
+            this.module->Add(function);
             _type->copy_constructor = function;
         }
 
@@ -1493,7 +2854,7 @@ class HIRLowerer {
             }
 
             this.scope_manager.PopScope();
-            this.module->declarations.PushBack(function);
+            this.module->Add(function);
             _type->destructor = function;
         }
 
@@ -1823,6 +3184,9 @@ class HIRLowerer {
             }
         }
 
+        let protocols = this.DeclaredProtocols(declaration);
+        this.AddDefaultMethods(declaration->_type, &protocols, &mut declaration->methods);
+        this.QueueRequirementCheck(declaration->_type, protocols, _class);
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
     }
 
@@ -2344,6 +3708,7 @@ class HIRLowerer {
         let _type = this.context.StructureType(null);
         let declaration = this.builder.BuildStructureDeclaration(structure->name.Copy(), _type, structure->packed);
         _type->declaration = declaration;
+        this.RecordProtocols(declaration, &structure->protocols, &structure->conditions);
 
         if instance == null {
             this.scope_manager.current->Set(&structure->name, _type, structure);
@@ -2351,6 +3716,8 @@ class HIRLowerer {
             scope = this.scope_manager.current;
             this.scope_manager.PopScope();
         }
+
+        this.BindThis(if scope != null { scope } else { this.scope_manager.current }, _type, structure);
 
         (declaration, scope)
     }
@@ -2395,8 +3762,11 @@ class HIRLowerer {
             }
         }
 
+        let protocols = this.DeclaredProtocols(declaration);
+        this.AddDefaultMethods(declaration->_type, &protocols, &mut declaration->methods);
         declaration->copy_constructor = this.LowerImplicitDeclaration(declaration->name.Copy(), declaration->_type, this.context.UnitType(), true, structure);
         declaration->destructor = this.LowerImplicitDeclaration('~' + declaration->name, declaration->_type, this.context.UnitType(), false, structure);
+        this.QueueRequirementCheck(declaration->_type, protocols, structure);
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
     }
 
@@ -2548,12 +3918,16 @@ class HIRLowerer {
         let _type = this.context.EnumerationType(null, underlying_type as *HIRIntegerType);
         let declaration = this.builder.BuildEnumerationDeclaration(enumeration->name.Copy(), _type);
         _type->declaration = declaration;
+        this.RecordProtocols(declaration, &enumeration->protocols, &Vector<(*ASTType, Vector<*ASTType>)>());
         this.enumeration_types[enumeration as *ASTNode] = _type;
 
         let mut value: *HIRExpression = this.builder.IntegerLiteral(0, _type);
         let mut values = Map<HostUnsigned, String>();
         this.scope_manager.current->Set(&enumeration->name, _type, enumeration);
         this.scope_manager.PushScope(&enumeration->name, true);
+        let mut shadowed = false;
+        for member in enumeration->members { shadowed = shadowed || member->name == "This"; }
+        if !shadowed { this.BindThis(this.scope_manager.current, _type, enumeration); }
 
         for member in enumeration->members {
             if member->value != null {
@@ -2604,6 +3978,7 @@ class HIRLowerer {
         let _type = this.context.VariantType(null);
         let declaration = this.builder.BuildVariantDeclaration(variant->name.Copy(), _type);
         _type->declaration = declaration;
+        this.RecordProtocols(declaration, &variant->protocols, &variant->conditions);
 
         if instance == null {
             this.scope_manager.current->Set(&variant->name, _type, variant);
@@ -2619,6 +3994,10 @@ class HIRLowerer {
         let (previous_type, previous_scope) = (this.current_type, this.scope_manager.current);
         (this.current_type, this.scope_manager.current) = (declaration->_type, scope);
         let mut index: usize = 0;
+
+        let mut shadowed = false;
+        for member in variant->members { shadowed = shadowed || member->name == "This"; }
+        if !shadowed { this.BindThis(scope, declaration->_type, variant); }
 
         for member in variant->members {
             let lowered_member = this.builder.BuildVariantMember(member->name.Copy(), declaration->_type, index);
@@ -2659,8 +4038,11 @@ class HIRLowerer {
             }
         }
 
+        let protocols = this.DeclaredProtocols(declaration);
+        this.AddDefaultMethods(declaration->_type, &protocols, &mut declaration->methods);
         declaration->copy_constructor = this.LowerImplicitDeclaration(declaration->name.Copy(), declaration->_type, this.context.UnitType(), true, variant);
         declaration->destructor = this.LowerImplicitDeclaration('~' + declaration->name, declaration->_type, this.context.UnitType(), false, variant);
+        this.QueueRequirementCheck(declaration->_type, protocols, variant);
         (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
     }
 
@@ -2760,14 +4142,14 @@ class HIRLowerer {
             return (null, null);
         }
 
-        this.LowerExtensionFirstPass(_type, &_extend->methods)
+        this.LowerExtensionFirstPass(_type, &_extend->methods, &this.ResolveProtocols(&_extend->protocols), true)
     }
 
-    fn LowerExtensionFirstPass(&mut this, _type: *HIRType, methods: &Vector<*ASTFunctionDeclaration>) -> (*mut HIRExtendDeclaration, *mut Scope) {
+    fn LowerExtensionFirstPass(&mut this, _type: *HIRType, methods: &Vector<*ASTFunctionDeclaration>, protocols: &Vector<*HIRProtocol>, register: bool) -> (*mut HIRExtendDeclaration, *mut Scope) {
         let declaration = this.builder.BuildExtendDeclaration(_type);
-        this.extension_registry.Register(declaration);
         this.scope_manager.PushScope(_type->ToString(), true);
         let scope = this.scope_manager.current;
+        this.BindThis(scope, _type, null);
         let previous_type = this.current_type;
         this.current_type = _type;
 
@@ -2779,8 +4161,10 @@ class HIRLowerer {
             }
         }
 
+        this.AddDefaultMethods(_type, protocols, &mut declaration->methods);
         this.current_type = previous_type;
         this.scope_manager.PopScope();
+        if register { this.extension_registry.Register(declaration); }
         (declaration, scope)
     }
 
@@ -4784,6 +6168,7 @@ class HIRLowerer {
 
                     let target_type: *HIRType = target->_type->Pointee();
                     if this.RejectAbstractClass(target_type, call) { return null; }
+                    if this.IsArchetype(target_type) { return target; }
 
                     if target_type->IsClass() && values.Length() == 2 && !values[1]->_type->IsReference() && values[1]->_type->IsSame(&*target_type) {
                         let value = this.LowerCopyOrMoveValue(values[1]);
@@ -4880,6 +6265,10 @@ class HIRLowerer {
                 let path = (call->expression as *ASTPathExpression)->path;
 
                 for symbol in this.scope_manager.ResolveType(path, true) {
+                    if symbol->kind == SymbolKind::Type && this.IsArchetype(symbol->_type) {
+                        return this.builder.UndefLiteral(symbol->_type);
+                    }
+
                     if symbol->kind != SymbolKind::Type || !symbol->_type->IsClass() {
                         continue;
                     }
@@ -4961,7 +6350,7 @@ class HIRLowerer {
                 let mut candidates = Vector<*HIRFunctionDeclaration>();
 
                 if !instance->_type->HasMethods() {
-                    candidates += this.extension_registry.GetCandidates(instance->_type, &member_access->member, call, true);
+                    candidates += this.ExtensionCandidates(instance->_type, &member_access->member);
                 } else {
                     candidates += instance->_type->GetCandidates(&member_access->member, call, true);
                 }
@@ -5151,6 +6540,11 @@ class HIRLowerer {
     }
 
     fn LowerResolvedCallExpression(&mut this, function: *HIRFunctionDeclaration, values: &Vector<*HIRExpression>, node: *ASTNode) -> *mut HIRCallExpression {
+        if this.unsatisfied.Has(&function) {
+            Logger::Log(this.unsatisfied[function].Copy(), node, LogSeverity::Error);
+            return null;
+        }
+
         this.LowerResolvedCallExpression(this.builder.ReferenceDeclaration(function, false), values.Copy(), node)
     }
 
@@ -5259,6 +6653,10 @@ class HIRLowerer {
             let mut values = this.LowerCallArguments(&_new->arguments, _new, &mut invalid);
             if invalid { return null; }
 
+            if this.IsArchetype(_type) {
+                return this.builder.New(_type, null, false, null, Vector<*HIRExpression>());
+            }
+
             if _type->IsClass() && values.Length() == 1 && !values[0]->_type->IsReference() && values[0]->_type->IsSame(&*_type) {
                 let value = this.LowerCopyOrMoveValue(values[0]);
                 if value == null { return null; }
@@ -5357,6 +6755,11 @@ class HIRLowerer {
 
         let expression = this.LowerExpression(cast->expression);
         if expression == null { return null; }
+
+        if this.ContainsArchetype(expression->_type) || this.ContainsArchetype(target) {
+            return this.builder.Cast(expression, target);
+        }
+
         let default_integer = target->IsInteger() && !target->IsIntegerPointer() && target->IsSigned() && target->Width() == 32;
         let default_float = target->IsFloat() && target->Width() == 64;
         let retyped = (expression->_type->IsIntegerLiteral() && !default_integer) || (expression->_type->IsFloatLiteral() && !default_float);
@@ -5654,7 +7057,8 @@ class HIRLowerer {
             Logger::Log("Method '" + member_access->member + "' of type '" + instance->_type->Name() + "' is private.", member_access->member_span, LogSeverity::Error);
             null
         } else {
-            Logger::Log("Type '" + instance->_type->Name() + "' has no field or method named '" + member_access->member + "'.", member_access->member_span, LogSeverity::Error);
+            let hint = if this.IsArchetype(instance->_type) { this.ArchetypeHint(instance->_type) } else { ".".ToString() };
+            Logger::Log("Type '" + instance->_type->Name() + "' has no field or method named '" + member_access->member + "'" + hint, member_access->member_span, LogSeverity::Error);
             null
         }
     }
@@ -5685,7 +7089,7 @@ class HIRLowerer {
         let mut values = Vector<*HIRExpression>();
         values.PushBack(value);
         let name = "operator" + unary->kind.ToString();
-        let candidates = this.extension_registry.GetCandidates(value->_type, &name, unary, true);
+        let candidates = this.ExtensionCandidates(value->_type, &name);
         let function = this.ResolveOverload(&candidates, &values, unary, true);
 
         if function != null {
@@ -5858,21 +7262,38 @@ class HIRLowerer {
         values.PushBack(right);
 
         let name = "operator" + kind.ToString();
-        let candidates = this.extension_registry.GetCandidates(left->_type, &name, node, true);
+        let candidates = this.ExtensionCandidates(left->_type, &name);
         let function = this.ResolveOverload(&candidates, &values, node, true);
 
         if function != null {
             return this.LowerResolvedCallExpression(function, &values, node);
-        } else if left->_type->HasFields() || right->_type->HasFields() {
+        } else if left->_type->HasMethods() || right->_type->HasMethods() {
             let mut values = Vector<*HIRExpression>();
-            let reciever = if left->_type->HasFields() { left } else { right };
+            let reciever = if left->_type->HasMethods() { left } else { right };
             values.PushBack(reciever);
-            values.PushBack(if left->_type->HasFields() { right } else { left });
-            let candidates = reciever->_type->GetCandidates(&name, node, false);
-            if candidates.Empty() { return null }
-            let function = this.ResolveOverload(&candidates, &values, node, false);
-            if function == null { return null }
-            return this.LowerResolvedCallExpression(function, &values, node);
+            values.PushBack(if reciever == left { right } else { left });
+
+            if this.IsArchetype(reciever->_type) && reciever->_type->GetCandidates(&name, node, true).Empty() {
+                Logger::Log("Type '" + reciever->_type->Name() + "' does not support '" + name + "'" + this.ArchetypeHint(reciever->_type), node, LogSeverity::Error);
+                return null;
+            }
+
+            let source = if reciever->_type->GetCandidates(&name, node, true).Empty() { this.DefaultSource(&name) } else { null };
+
+            if source != null {
+                Logger::Log("Type '" + reciever->_type->Name() + "' has no '" + name + "'; protocol '" + source->name + "' provides it, add '" + source->name + "' to the declaration of '" + reciever->_type->Name() + "'.", node, LogSeverity::Error);
+                return null;
+            }
+
+            let fields = reciever->_type->HasFields();
+            let candidates = reciever->_type->GetCandidates(&name, node, !fields);
+
+            if fields || !candidates.Empty() {
+                if candidates.Empty() { return null }
+                let function = this.ResolveOverload(&candidates, &values, node, false);
+                if function == null { return null }
+                return this.LowerResolvedCallExpression(function, &values, node);
+            }
         }
 
         if kind == ASTBinaryKind::LeftShift || kind == ASTBinaryKind::RightShift {
@@ -6676,7 +8097,7 @@ class HIRLowerer {
             declaration->_type = this.context.FunctionType(parameter_types, declaration->_return, false);
         }
 
-        this.module->declarations.PushBack(declaration);
+        this.module->Add(declaration);
         this.builder.ReferenceDeclaration(declaration, false)
     }
 

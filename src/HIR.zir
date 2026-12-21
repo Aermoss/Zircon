@@ -22,7 +22,7 @@ enum HIRTypeKind: u8 {
     Slice, Array, Tuple, Function, Class, Structure, Enumeration, Variant
 }
 
-class HIRType {
+class HIRType: Equatable {
     pub kind: HIRTypeKind;
 
     HIRType(&mut this, kind: HIRTypeKind) {
@@ -794,9 +794,6 @@ class HIRType {
         }
     }
 
-    pub fn operator!=(&this, other: &HIRType) -> bool {
-        !(this == other)
-    }
 
     pub virtual fn ToString(&this) -> String;
 
@@ -3563,19 +3560,29 @@ class HIRExtendDeclaration : HIRTypedDeclaration {
     }
 }
 
+class HIRProtocol {
+    pub name: String,
+    pub node: *ASTProtocolDeclaration,
+    pub parents = Vector<*HIRProtocol>();
+
+    HIRProtocol(&mut this, name: String, node: *ASTProtocolDeclaration) {
+        (this.name, this.node) = (name, node);
+    }
+}
+
 class HIRExtensionRegistry {
-    pub extensions = Vector<*HIRExtendDeclaration>();
+    methods = Map<String, Vector<(*HIRType, *HIRFunctionDeclaration)>>();
 
     pub fn Register(&mut this, extension: *HIRExtendDeclaration) {
-        this.extensions.PushBack(extension);
+        for method in extension->methods {
+            this.methods[&method->name].PushBack((extension->_type, method as *HIRFunctionDeclaration));
+        }
     }
 
     pub fn HasPrivateMethod(&this, _type: *HIRType, name: &String) -> bool {
-        for extension in this.extensions {
-            if *extension->_type != *_type { continue; }
-
-            for method in extension->methods {
-                if method->name == name && !method->public { return true; }
+        if let Option<usize>::Some(index) = this.methods.Index(name) {
+            for entry in this.methods.AsSlice()[index].1 {
+                if *entry.0 == *_type && !entry.1->public { return true; }
             }
         }
 
@@ -3586,18 +3593,12 @@ class HIRExtensionRegistry {
         let mut result = Vector<*HIRFunctionDeclaration>();
         let mut found = false;
 
-        for extension in this.extensions {
-            if *extension->_type != *_type {
-                continue;
-            }
+        if let Option<usize>::Some(index) = this.methods.Index(name) {
+            for entry in this.methods.AsSlice()[index].1 {
+                if *entry.0 != *_type { continue; }
 
-            for method in extension->methods {
-                if method->name != name {
-                    continue;
-                }
-
-                if method->public || (HIRLowerer::Get()->current_type != null && *HIRLowerer::Get()->current_type == *_type) {
-                    result.PushBack(method);
+                if entry.1->public || (HIRLowerer::Get()->current_type != null && *HIRLowerer::Get()->current_type == *_type) {
+                    result.PushBack(entry.1);
                 } found = true;
             }
         }
@@ -3659,7 +3660,17 @@ class HIRAssemblyDeclaration : HIRDeclaration {
 }
 
 class HIRModule {
-    pub declarations = Vector<*HIRDeclaration>();
+    pub declarations = Vector<*HIRDeclaration>(),
+    pub probes = Vector<*HIRDeclaration>(),
+    pub probing = false;
+
+    pub fn Add(&mut this, declaration: *HIRDeclaration) {
+        if this.probing {
+            this.probes.PushBack(declaration);
+        } else {
+            this.declarations.PushBack(declaration);
+        }
+    }
 
     pub fn ToString(&this) -> String {
         let mut result = String();
@@ -4452,13 +4463,13 @@ class HIRBuilder {
 
     pub fn BuildClassDeclaration(&mut this, name: String, _type: *HIRType) -> *mut HIRClassDeclaration {
         let declaration = this.context->arena.New<HIRClassDeclaration>(name, _type);
-        this.module->declarations.PushBack(declaration);
+        this.module->Add(declaration);
         declaration
     }
 
     pub fn BuildStructureDeclaration(&mut this, name: String, _type: *HIRType, packed: bool) -> *mut HIRStructureDeclaration {
         let declaration = this.context->arena.New<HIRStructureDeclaration>(name, _type, packed);
-        this.module->declarations.PushBack(declaration);
+        this.module->Add(declaration);
         declaration
     }
 
@@ -4468,7 +4479,7 @@ class HIRBuilder {
 
     pub fn BuildEnumerationDeclaration(&mut this, name: String, _type: *HIRType) -> *mut HIREnumerationDeclaration {
         let declaration = this.context->arena.New<HIREnumerationDeclaration>(name, _type);
-        this.module->declarations.PushBack(declaration);
+        this.module->Add(declaration);
         declaration
     }
 
@@ -4482,31 +4493,31 @@ class HIRBuilder {
 
     pub fn BuildVariantDeclaration(&mut this, name: String, _type: *HIRType) -> *mut HIRVariantDeclaration {
         let declaration = this.context->arena.New<HIRVariantDeclaration>(name, _type);
-        this.module->declarations.PushBack(declaration);
+        this.module->Add(declaration);
         declaration
     }
 
     pub fn BuildExtendDeclaration(&mut this, _type: *HIRType) -> *mut HIRExtendDeclaration {
         let declaration = this.context->arena.New<HIRExtendDeclaration>(_type);
-        this.module->declarations.PushBack(declaration);
+        this.module->Add(declaration);
         declaration
     }
 
     pub fn BuildConstantDeclaration(&mut this, name: String, _type: *HIRType, initializer: *HIRExpression) -> *mut HIRConstantDeclaration {
         let declaration = this.context->arena.New<HIRConstantDeclaration>(name, _type, initializer);
-        this.module->declarations.PushBack(declaration);
+        this.module->Add(declaration);
         declaration
     }
 
     pub fn BuildStaticDeclaration(&mut this, name: String, _type: *HIRType, initializer: *HIRExpression, alignment: *HIRExpression, mutable: bool, linkage: HIRDeclarationLinkage) -> *mut HIRStaticDeclaration {
         let declaration = this.context->arena.New<HIRStaticDeclaration>(name, _type, initializer, alignment, mutable, linkage);
-        this.module->declarations.PushBack(declaration);
+        this.module->Add(declaration);
         declaration
     }
 
     pub fn BuildAssemblyDeclaration(&mut this, text: String) -> *mut HIRAssemblyDeclaration {
         let declaration = this.context->arena.New<HIRAssemblyDeclaration>(text);
-        this.module->declarations.PushBack(declaration);
+        this.module->Add(declaration);
         declaration
     }
 }

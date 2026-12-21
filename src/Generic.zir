@@ -26,10 +26,12 @@ class GenericInstance {
     pub completed = ::HIRLoweringPass::None,
     pub active = ::HIRLoweringPass::None,
     pub types: Vector<*HIRType>,
-    pub node: *ASTNode;
+    pub node: *ASTNode,
+    pub rejected: bool,
+    pub probe: bool;
 
-    GenericInstance(&mut this, types: &Vector<*HIRType>, node: *ASTNode) {
-        (this.types, this.node) = (types.Copy(), node);
+    GenericInstance(&mut this, types: &Vector<*HIRType>, node: *ASTNode, rejected: bool, probe: bool) {
+        (this.types, this.node, this.rejected, this.probe) = (types.Copy(), node, rejected, probe);
     }
 }
 
@@ -81,6 +83,8 @@ class GenericDeclaration {
         let mut frame = HIRLoweringFrame(this.scope, this, this._type);
         HIRLowerer::Get()->SwapFrame(&mut frame);
         HIRLowerer::Get()->scope_manager.PushScope("<generic>".ToString(), true);
+        let probing = HIRLowerer::Get()->module->probing;
+        HIRLowerer::Get()->module->probing = instance->probe;
 
         for i in 0..this.types.Length() {
             HIRLowerer::Get()->scope_manager.current->Set(&this.types[i], instance->types[i], this.declaration);
@@ -197,13 +201,13 @@ class GenericDeclaration {
                     (instance->completed, instance->active) = (HIRLoweringPass::Third, HIRLoweringPass::None);
 
                     if declaration != null {
-                        HIRLowerer::Get()->module->declarations.PushBack(declaration);
+                        HIRLowerer::Get()->module->Add(declaration);
                         (instance->declaration, declaration->instance) = (declaration, instance);
                         instance->symbol = this.arena.New<Symbol>(declaration);
                     }
                 }
 
-                if instance->declaration != null && instance->completed < HIRLoweringPass::Fourth && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Fourth {
+                if instance->declaration != null && !instance->rejected && instance->completed < HIRLoweringPass::Fourth && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Fourth {
                     instance->active = HIRLoweringPass::Fourth;
                     HIRLowerer::Get()->LowerFunctionDeclarationSecondPass(instance->declaration as *mut HIRFunctionDeclaration, function);
                     (instance->completed, instance->active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
@@ -211,6 +215,7 @@ class GenericDeclaration {
             }
         }
 
+        HIRLowerer::Get()->module->probing = probing;
         HIRLowerer::Get()->scope_manager.PopScope();
         HIRLowerer::Get()->SwapFrame(&mut frame);
     }
@@ -266,7 +271,8 @@ class GenericDeclaration {
         }
 
         if instance == null {
-            instance = this.arena.New<GenericInstance>(types, node);
+            let rejected = !HIRLowerer::Get()->CheckBounds(this.declaration, &this.name, types, if node != null { node } else { this.declaration as *ASTNode }, this.scope);
+            instance = this.arena.New<GenericInstance>(types, node, rejected, HIRLowerer::Get()->IsProbe(types, this._type));
             instance->generic = this;
             this.instances.PushBack(instance);
         }
