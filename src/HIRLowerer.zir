@@ -2628,7 +2628,7 @@ class HIRLowerer {
             return false;
         }
 
-        value = (expression as *HIRIntegerLiteral)->value;
+        *value = (expression as *HIRIntegerLiteral)->value;
         true
     }
 
@@ -2713,11 +2713,44 @@ class HIRLowerer {
     }
 
     fn CollapseReferences(&mut this, mut expression: *HIRExpression) -> *HIRExpression {
-        while expression != null && expression->_type->IsReference() && expression->_type->Pointee().IsReference() {
+        while expression != null && expression->_type->IsReference() && expression->_type->Pointee().IsReference() && !this.IsOpaque(expression->_type->Pointee()) {
             expression = this.builder.Dereference(expression);
         }
 
         expression
+    }
+
+    fn IsOpaque(&mut this, _type: *HIRType) -> bool {
+        if !_type->IsReference() { return false; }
+        let mut scope: *Scope = this.scope_manager.current;
+
+        while scope != null {
+            if scope->name == "<generic>" {
+                for pair in scope->symbols {
+                    for symbol in pair.1 {
+                        if symbol->kind == SymbolKind::Type && symbol->_type != null && symbol->_type->IsSame(&*_type) { return true; }
+                    }
+                }
+            }
+
+            scope = scope->parent;
+        }
+
+        false
+    }
+
+    fn DereferenceValue(&mut this, mut expression: *HIRExpression) -> *HIRExpression {
+        while expression != null && expression->_type->IsReference() && !this.IsOpaque(expression->_type) {
+            expression = this.builder.Dereference(expression);
+        }
+
+        expression
+    }
+
+    fn LowerAssignee(&mut this, assignee: *ASTExpression) -> *HIRExpression {
+        let place = this.LowerExpression(assignee);
+        if place == null || !place->_type->IsReference() || place->category == HIRExpressionCategory::Place || assignee->kind != ASTExpressionKind::IndexAccess { return place; }
+        this.builder.Dereference(place)
     }
 
     fn CoerceToSlice(&mut this, expression: *HIRExpression, target: *HIRType) -> *HIRExpression {
@@ -6289,7 +6322,7 @@ class HIRLowerer {
         let temporaries = this.temporaries.Length();
 
         for assignee in _let->assignees {
-            let place = this.ImplicitDereference(this.LowerExpression(assignee));
+            let place = this.LowerAssignee(assignee);
             if place == null { this.temporaries.Resize(temporaries); return null; }
             types.PushBack(place->_type);
         }
@@ -6495,7 +6528,7 @@ class HIRLowerer {
             this.temporaries.Resize(temporaries);
 
             if place == null {
-                valid = false;
+                *valid = false;
                 return false;
             }
 
@@ -6548,13 +6581,42 @@ class HIRLowerer {
         this.LowerExpression(block)
     }
 
+    fn LowerReferenceAssignment(&mut this, left: *HIRExpression, assignment: *ASTAssignmentExpression) -> *HIRExpression {
+        let mut right = if this.IsUndef(assignment->right) { this.LowerUndef(left->_type, assignment->right) } else { this.LowerExpression(assignment->right) };
+        if right == null { return null; }
+
+        if !right->_type->IsReference() && !right->_type->IsNever() {
+            let hint = if left->category == HIRExpressionCategory::Place { "'=' changes which value this reference refers to" } else { "This expression is a reference" };
+            Logger::Log(hint.ToString() + "; write '*' before it to assign to the value it refers to.", assignment, LogSeverity::Error);
+            return null;
+        }
+
+        if left->category != HIRExpressionCategory::Place {
+            Logger::Log("Cannot assign to non-place value.", assignment, LogSeverity::Error);
+            return null;
+        }
+
+        let deferred = left->kind == HIRExpressionKind::BindingReference && (left as *HIRBindingReference)->binding->deferred;
+
+        if !left->mutable && !deferred {
+            Logger::Log("Cannot make an immutable reference refer to another value; declare it with 'mut', or write '*' before it to assign to the value it refers to.", assignment, LogSeverity::Error);
+            return null;
+        }
+
+        right = this.Validate(right, left->_type, "Incompatible assignment types", assignment);
+        if right == null { return null; }
+        this.builder.Assignment(left, right)
+    }
+
     fn LowerAssignmentExpression(&mut this, assignment: *ASTAssignmentExpression) -> *HIRExpression {
         if this.IsDestructuringAssignee(assignment->left) {
             return this.LowerDestructuringAssignment(assignment);
         }
 
-        let mut left = this.ImplicitDereference(this.LowerExpression(assignment->left));
+        let mut left = this.LowerAssignee(assignment->left);
         if left == null { return null; }
+        if assignment->kind != ASTAssignmentKind::Assign { left = this.ImplicitDereference(left); }
+        if left->_type->IsReference() { return this.LowerReferenceAssignment(left, assignment); }
 
         if left->category != HIRExpressionCategory::Place {
             Logger::Log("Cannot assign to non-place value.", assignment, LogSeverity::Error);
@@ -6657,7 +6719,7 @@ class HIRLowerer {
                 let value = this.LowerExpression(argument);
 
                 if value == null {
-                    invalid = true;
+                    *invalid = true;
                     return Vector<*HIRExpression>();
                 }
 
@@ -6691,7 +6753,7 @@ class HIRLowerer {
 
             if !expanded {
                 Logger::Log("Pack splat can only expand the current function's parameter pack.", node, LogSeverity::Error);
-                invalid = true;
+                *invalid = true;
                 return Vector<*HIRExpression>();
             }
         }
@@ -6713,7 +6775,7 @@ class HIRLowerer {
         if bindings[index] == null {
             bindings[index] = _type;
         } else if !bindings[index]->IsSame(&*_type) && conflict.Empty() {
-            conflict = "'" + names[index] + "' is both '" + bindings[index]->Name() + "' and '" + _type->Name() + "'";
+            *conflict = "'" + names[index] + "' is both '" + bindings[index]->Name() + "' and '" + _type->Name() + "'";
         }
     }
 
@@ -6821,13 +6883,13 @@ class HIRLowerer {
         }
 
         if !conflict.Empty() {
-            error = "Cannot infer the type arguments of '" + function->name + "': " + conflict + "; write them explicitly, as in '" + function->name + "<...>(...)'.";
+            *error = "Cannot infer the type arguments of '" + function->name + "': " + conflict + "; write them explicitly, as in '" + function->name + "<...>(...)'.";
             return Vector<*HIRType>();
         }
 
         for i in 0..bindings.Length() {
             if bindings[i] == null {
-                error = "Cannot infer type argument '" + function->types[i] + "' of '" + function->name + "' from the arguments; write it explicitly, as in '" + function->name + "<...>(...)'.";
+                *error = "Cannot infer type argument '" + function->types[i] + "' of '" + function->name + "' from the arguments; write it explicitly, as in '" + function->name + "<...>(...)'.";
                 return Vector<*HIRType>();
             }
         }
@@ -7339,7 +7401,13 @@ class HIRLowerer {
             ASTExpressionKind::MemberAccess => {
                 let member_access = call->expression as *ASTMemberAccessExpression;
                 let mut instance = this.LowerExpression(member_access->expression);
-                instance = if member_access->arrow { this.LowerArrowInstance(instance, member_access) } else { this.ImplicitDereference(instance) };
+
+                if member_access->member == "Copy" && values.Empty() && !member_access->arrow && member_access->types.Empty() {
+                    let value = this.DereferenceValue(instance);
+                    if value != null && value->_type->IsReference() { return this.LowerExplicitCopy(value, call); }
+                }
+
+                instance = if member_access->arrow { this.LowerArrowInstance(instance, member_access) } else { this.ReachMember(this.ImplicitDereference(instance), &member_access->member, member_access) };
                 if instance == null { return null; }
 
                 if instance->_type->IsSlice() && (member_access->member == "Length" || member_access->member == "Data") && member_access->types.Empty() {
@@ -7764,9 +7832,50 @@ class HIRLowerer {
         }
     }
 
+    fn LowerOptionalCast(&mut this, cast: *ASTCastExpression, target: *HIRType) -> *HIRExpression {
+        let value = this.CollapseReferences(this.LowerExpression(cast->expression));
+        if value == null { return null; }
+        let path = this.context.arena.New<ASTPath>(false, cast->span);
+        let mut segment = ASTPathSegment("Option".ToString());
+        segment.types.PushBack(cast->target);
+        path->segments.PushBack(segment);
+        let result = this.LowerType(this.context.arena.New<ASTPathType>(path, cast->span));
+        if result == null { return null; }
+        if this.ContainsArchetype(value->_type) || this.ContainsArchetype(target) { return this.builder.OptionalCast(value, target, result); }
+
+        if !target->IsReference() || !target->Pointee().IsClass() || !value->_type->IsReference() || !value->_type->Pointee().IsClass() {
+            Logger::Log("'as?' converts a reference to a class into a reference to a class derived from it, but found '" + value->_type->Name() + "' and '" + target->Name() + "'.", cast, LogSeverity::Error);
+            return null;
+        }
+
+        let (source, destination) = (value->_type->Pointee(), target->Pointee());
+
+        if !destination.IsDerivedFrom(source) {
+            Logger::Log(if source.IsDerivedFrom(destination) || source == destination { "This cast always succeeds, use 'as' instead of 'as?'.".ToString() } else { "Cannot cast class '" + source.Name() + "' to unrelated class '" + destination.Name() + "'." }, cast, LogSeverity::Error);
+            return null;
+        }
+
+        if !this.IsPolymorphic(source) {
+            Logger::Log("Cannot check at run time whether a '" + source.Name() + "' is a '" + destination.Name() + "'; '" + source.Name() + "' needs a virtual method or destructor.", cast, LogSeverity::Error);
+            return null;
+        }
+
+        if target->IsMutable() && !value->_type->IsMutable() {
+            Logger::Log("Cannot cast an immutable reference to a mutable reference.", cast, LogSeverity::Error);
+            return null;
+        }
+
+        this.builder.OptionalCast(value, target, result)
+    }
+
+    fn IsPolymorphic(&this, _type: &HIRType) -> bool {
+        _type.IsClass() && !(_type as *HIRClassType)->declaration->vtable.Empty()
+    }
+
     fn LowerCastExpression(&mut this, cast: *ASTCastExpression) -> *HIRExpression {
         let mut target = this.LowerType(cast->target);
         if target == null { return null; }
+        if cast->optional { return this.LowerOptionalCast(cast, target); }
 
         let expression = this.LowerExpression(cast->expression);
         if expression == null { return null; }
@@ -7874,6 +7983,11 @@ class HIRLowerer {
                     Logger::Log("Cannot cast class '" + source_name + "' to unrelated class '" + destination_name + "'.", cast, LogSeverity::Error);
                     return null;
                 }
+
+                if value->_type->IsReference() && target->IsReference() && destination.IsDerivedFrom(source) {
+                    if this.IsPolymorphic(source) { return this.builder.CheckedCast(value, target, this.LowerLocation(cast->span)); }
+                    this.RequireUnsafe(cast, "Casting to '" + target->Name() + "', which cannot be checked because '" + source.Name() + "' has no virtual methods,");
+                }
             } else if !target->Pointee().IsVoid() && !value->_type->IsNullPointer() {
                 this.RequireUnsafe(cast, "Casting '" + value->_type->Name() + "' to '" + target->Name() + "'");
             }
@@ -7886,7 +8000,7 @@ class HIRLowerer {
     }
 
     fn LowerIndexAccessExpression(&mut this, index_access: *ASTIndexAccessExpression) -> *HIRExpression {
-        let value = this.ImplicitDereference(this.LowerExpression(index_access->expression));
+        let value = this.ReachMember(this.ImplicitDereference(this.LowerExpression(index_access->expression)), &"operator[]".ToString(), index_access);
         if value == null { return null; }
 
         if index_access->index->kind == ASTExpressionKind::Range {
@@ -7989,6 +8103,40 @@ class HIRLowerer {
         false
     }
 
+    fn HasMember(&mut this, _type: *HIRType, name: &String) -> bool {
+        let mut depth: u32 = 0;
+        if _type->FindField(name, &mut depth) != null { return true; }
+        let mut current = _type;
+
+        while current != null && current->HasMethods() {
+            for method in current->Methods() { if method->name == name { return true; } }
+            if this.DeclaredGenericMethod(current, name) != null { return true; }
+            if !current->IsClass() { break; }
+            current = (current as *HIRClassType)->declaration->parent;
+        }
+
+        name == "Copy"
+    }
+
+    fn ReachMember(&mut this, mut instance: *HIRExpression, name: &String, node: *ASTNode) -> *HIRExpression {
+        while instance != null && instance->_type->HasFields() {
+            this.CompleteType(instance->_type);
+            if this.HasMember(instance->_type, name) { break; }
+            let mut candidates = Vector<*HIRFunctionDeclaration>();
+
+            for candidate in instance->_type->GetCandidates("operator*".ToString(), node, true) {
+                if candidate->parameters.Length() == 1 && candidate->_return != null && candidate->_return->IsReference() { candidates.PushBack(candidate); }
+            }
+
+            if candidates.Empty() { break; }
+            let mut values = Vector<*HIRExpression>();
+            values.PushBack(instance);
+            instance = this.ImplicitDereference(this.LowerResolvedCallExpression(&candidates, &values, node));
+        }
+
+        instance
+    }
+
     fn LowerArrowInstance(&mut this, expression: *HIRExpression, node: *ASTNode) -> *HIRExpression {
         if expression == null { return null; }
         let mut instance = this.ImplicitDereference(expression);
@@ -8019,7 +8167,7 @@ class HIRLowerer {
 
     fn LowerTupleAccessExpression(&mut this, tuple_access: *ASTTupleAccessExpression) -> *HIRExpression {
         let mut instance = this.LowerExpression(tuple_access->expression);
-        instance = if tuple_access->arrow { this.LowerArrowInstance(instance, tuple_access) } else { this.ImplicitDereference(instance) };
+        instance = if tuple_access->arrow { this.LowerArrowInstance(instance, tuple_access) } else { this.ReachMember(this.ImplicitDereference(instance), &"0".ToString(), tuple_access) };
         if instance == null { return null; }
 
         if !instance->_type->IsTuple() {
@@ -8037,7 +8185,7 @@ class HIRLowerer {
 
     fn LowerMemberAccessExpression(&mut this, member_access: *ASTMemberAccessExpression) -> *HIRExpression {
         let mut instance = this.LowerExpression(member_access->expression);
-        instance = if member_access->arrow { this.LowerArrowInstance(instance, member_access) } else { this.ImplicitDereference(instance) };
+        instance = if member_access->arrow { this.LowerArrowInstance(instance, member_access) } else { this.ReachMember(this.ImplicitDereference(instance), &member_access->member, member_access) };
         if instance == null { return null; }
 
         if !instance->_type->HasFields() {
@@ -8097,8 +8245,11 @@ class HIRLowerer {
             return this.LowerNegatedIntegerLiteral(unary->operand as *ASTIntegerLiteral, target, unary);
         }
 
-        let mut value = this.ImplicitDereference(this.LowerExpression(unary->operand));
-        if value == null { return null; }
+        let operand = this.LowerExpression(unary->operand);
+        if operand == null { return null; }
+        if unary->kind == ASTUnaryKind::Dereference && operand->_type->IsReference() { return this.builder.Dereference(operand); }
+        let slot = unary->kind == ASTUnaryKind::AddressOf && unary->mutable && operand->category == HIRExpressionCategory::Place && operand->mutable;
+        let mut value = if slot { operand } else if unary->kind == ASTUnaryKind::AddressOf { this.DereferenceValue(operand) } else { this.ImplicitDereference(operand) };
 
         let mut values = Vector<*HIRExpression>();
         values.PushBack(value);
@@ -9863,7 +10014,7 @@ class HIRLowerer {
     }
 
     fn LowerPatternNode(&mut this, pattern: *ASTPattern, mut target_type: *HIRType, mut value: *HIRExpression, mode: HIRBindingMode) -> *HIRPattern {
-        if target_type == null && value != null && value->_type->IsReference() && (pattern->kind == ASTPatternKind::Tuple || pattern->kind == ASTPatternKind::Array || pattern->kind == ASTPatternKind::Structure || pattern->kind == ASTPatternKind::Variant || pattern->kind == ASTPatternKind::Path) {
+        if target_type == null && value != null && value->_type->IsReference() && (pattern->kind == ASTPatternKind::Literal || pattern->kind == ASTPatternKind::Range || pattern->kind == ASTPatternKind::Tuple || pattern->kind == ASTPatternKind::Array || pattern->kind == ASTPatternKind::Structure || pattern->kind == ASTPatternKind::Variant || pattern->kind == ASTPatternKind::Path) {
             return this.LowerReferencePattern(pattern, value);
         }
 

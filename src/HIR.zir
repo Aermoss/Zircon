@@ -512,6 +512,7 @@ class HIRType: Equatable {
             if remainder != 0 { size += alignment - remainder; }
             size
         } else if this.IsVariant() {
+            if (this as *HIRVariantType)->IsNullable() { return HIRLowerer::Get()->target_info.pointer_size; }
             let mut size: usize = 0;
             let mut alignment: usize = 1;
 
@@ -706,7 +707,7 @@ class HIRType: Equatable {
 
             if method->public || (HIRLowerer::Get()->current_type != null && *HIRLowerer::Get()->current_type == this) {
                 result.PushBack(method);
-            } found = true;
+            } *found = true;
         }
 
         if !found && this.IsClass() && name != "operator=" && (this as *HIRClassType)->declaration->parent != null && HIRLowerer::Get()->DeclaredGenericMethod(this, name) == null {
@@ -1091,6 +1092,14 @@ class HIRVariantType: HIRType {
 
     HIRVariantType(&mut this, declaration: *HIRVariantDeclaration): HIRType(HIRTypeKind::Variant) {
         this.declaration = declaration;
+    }
+
+    pub fn IsNullable(&this) -> bool {
+        let members = &this.declaration->members;
+        if members.Length() != 2 { return false; }
+        let holder = if members[0]->fields.Empty() { members[1] } else { members[0] };
+        if !members[0]->fields.Empty() && !members[1]->fields.Empty() { return false; }
+        holder->fields.Length() == 1 && holder->fields[0]->_type->IsReference()
     }
 
     pub override fn ToString(&this) -> String {
@@ -1864,11 +1873,18 @@ class HIRCallExpression: HIRExpression {
     }
 }
 
-class HIRCastExpression: HIRExpression {
-    pub value: *HIRExpression;
+enum HIRCastMode: u8 {
+    Direct, Checked, Optional
+}
 
-    HIRCastExpression(&mut this, value: *HIRExpression, _type: *HIRType): HIRExpression(HIRExpressionKind::Cast, _type) {
-        this.value = value;
+class HIRCastExpression: HIRExpression {
+    pub value: *HIRExpression,
+    pub mode: HIRCastMode,
+    pub target: *HIRType,
+    pub location: *HIRExpression;
+
+    HIRCastExpression(&mut this, value: *HIRExpression, mode: HIRCastMode, target: *HIRType, location: *HIRExpression, _type: *HIRType): HIRExpression(HIRExpressionKind::Cast, _type) {
+        (this.value, this.mode, this.target, this.location) = (value, mode, target, location);
     }
 
     pub override fn ToString(&this) -> String {
@@ -2439,15 +2455,15 @@ class HIRPatternChecker {
             let kind = (literal as *HIRLiteral)->kind;
             if kind != HIRLiteralKind::Integer && kind != HIRLiteralKind::Character { return false; }
             let value = this.BoundValue(literal, _type);
-            (low, high) = (value, value);
+            (*low, *high) = (value, value);
             return true;
         } else if pattern->kind == HIRPatternKind::Range {
             let range = pattern as *HIRRangePattern;
-            low = if range->start != null { this.BoundValue(range->start, _type) } else { 0 };
-            high = this.RangeMax(_type);
+            *low = if range->start != null { this.BoundValue(range->start, _type) } else { 0 };
+            *high = this.RangeMax(_type);
 
             if range->end != null {
-                high = this.BoundValue(range->end, _type);
+                *high = this.BoundValue(range->end, _type);
                 if !range->inclusive { high -= 1; }
             } return true;
         }
@@ -4388,7 +4404,15 @@ class HIRBuilder {
             if folded != null { return folded; }
         }
 
-        this.context->arena.New<HIRCastExpression>(value, _type)
+        this.context->arena.New<HIRCastExpression>(value, HIRCastMode::Direct, _type, null, _type)
+    }
+
+    pub fn CheckedCast(&mut this, value: *HIRExpression, target: *HIRType, location: *HIRExpression) -> *mut HIRCastExpression {
+        this.context->arena.New<HIRCastExpression>(value, HIRCastMode::Checked, target, location, target)
+    }
+
+    pub fn OptionalCast(&mut this, value: *HIRExpression, target: *HIRType, _type: *HIRType) -> *mut HIRCastExpression {
+        this.context->arena.New<HIRCastExpression>(value, HIRCastMode::Optional, target, null, _type)
     }
 
     pub fn IndexAccess(&mut this, value: *HIRExpression, index: *HIRExpression) -> *mut HIRIndexAccessExpression {

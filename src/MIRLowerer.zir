@@ -1620,6 +1620,10 @@ class MIRLowerer {
                 this.LowerVariantLiteral(expression as *HIRVariantLiteral, destination);
                 this.Remember(expression, destination);
             },
+            HIRExpressionKind::Cast if (expression as *HIRCastExpression)->mode == HIRCastMode::Optional => {
+                this.LowerOptionalCast(expression as *HIRCastExpression, destination);
+                this.Remember(expression, destination);
+            },
             HIRExpressionKind::Slice => {
                 this.LowerSliceExpression(expression as *HIRSliceExpression, destination);
                 this.Remember(expression, destination);
@@ -1685,7 +1689,7 @@ class MIRLowerer {
             HIRExpressionKind::VTable => this.LowerVTableExpression(expression as *HIRVTableExpression),
             HIRExpressionKind::New => this.LowerNewExpression(expression as *HIRNewExpression),
             HIRExpressionKind::Delete => this.LowerDeleteExpression(expression as *HIRDeleteExpression),
-            HIRExpressionKind::Cast => this.LowerCastExpression(expression as *HIRCastExpression),
+            HIRExpressionKind::Cast if (expression as *HIRCastExpression)->mode != HIRCastMode::Optional => this.LowerCastExpression(expression as *HIRCastExpression),
             HIRExpressionKind::SliceAccess => this.LowerSliceAccessExpression(expression as *HIRSliceAccessExpression),
             HIRExpressionKind::Unary if (expression as *HIRUnaryExpression)->kind != HIRUnaryKind::Dereference => this.LowerUnaryExpression(expression as *HIRUnaryExpression),
             HIRExpressionKind::Binary => this.LowerBinaryExpression(expression as *HIRBinaryExpression),
@@ -1791,8 +1795,30 @@ class MIRLowerer {
         }
     }
 
+    fn IsNullableVariant(&this, _type: *HIRType) -> bool {
+        _type->IsVariant() && (_type as *HIRVariantType)->IsNullable()
+    }
+
+    fn NullablePointer(&mut this, pointer: *MIRValue, _type: *HIRType) -> *MIRValue {
+        let members = &(_type as *HIRVariantType)->declaration->members;
+        let holder = if members[0]->fields.Empty() { members[1] } else { members[0] };
+        this.builder.BuildCast("nullable.cast".ToString(), MIRCastKind::Bitcast, pointer, this.context.PointerType(this.LowerType(holder->fields[0]->_type)))
+    }
+
+    fn NullableTest(&mut this, pointer: *MIRValue, member: *HIRVariantMember) -> *MIRValue {
+        let value = this.builder.BuildLoad("nullable.load".ToString(), pointer);
+        this.builder.BuildBinary("nullable.test".ToString(), if member->fields.Empty() { MIRBinaryKind::ICmpEq } else { MIRBinaryKind::ICmpNe }, value, this.builder.ConstantNull(value->_type), this.context.IntegerType(1))
+    }
+
     fn LowerVariantLiteral(&mut this, literal: *HIRVariantLiteral, destination: *MIRValue) {
         let member = literal->member;
+
+        if this.IsNullableVariant(literal->_type) {
+            let pointer = this.NullablePointer(destination, literal->_type);
+            if member->fields.Empty() { this.builder.BuildStore(this.builder.ConstantNull((pointer->_type as *MIRPointerType)->pointee), pointer); } else { this.LowerExpressionTo(literal->fields[0], pointer); }
+            return;
+        }
+
         let tag_type = this.context.IntegerType(8);
         let mut fields = Vector<*MIRType>();
         fields.PushBack(tag_type);
@@ -2279,7 +2305,43 @@ class MIRLowerer {
         value
     }
 
+    fn TestClass(&mut this, instance: *MIRValue, source: *HIRType, target: &HIRType) -> *MIRValue {
+        let bool_type = this.context.IntegerType(1);
+        let table = this.builder.BuildLoad("cast.vtable".ToString(), this.VTablePointer(instance, source));
+        let mut result: *MIRValue = null;
+
+        for (declaration, candidate) in this.vtables {
+            let _type = (declaration as *HIRTypedDeclaration)->_type;
+            if *_type != target && !_type->IsDerivedFrom(target) { continue; }
+            let expected = this.builder.BuildCast("cast.expected".ToString(), MIRCastKind::Bitcast, this.builder.ReferenceDeclaration(candidate), table->_type);
+            let test = this.builder.BuildBinary("cast.test".ToString(), MIRBinaryKind::ICmpEq, table, expected, bool_type);
+            result = if result == null { test } else { this.builder.BuildBinary("cast.or".ToString(), MIRBinaryKind::Or, result, test, bool_type) };
+        }
+
+        if result == null { this.builder.ConstantInteger(0, bool_type) } else { result }
+    }
+
+    fn LowerCheckedCast(&mut this, cast: *HIRCastExpression) -> *MIRValue {
+        let value = this.LowerExpression(cast->value);
+        if value == null { return null; }
+        let bool_type = this.context.IntegerType(1);
+        let matches = this.TestClass(value, cast->value->_type->Pointee(), cast->target->Pointee());
+        let failed = this.builder.BuildBinary("cast.failed".ToString(), MIRBinaryKind::Xor, matches, this.builder.ConstantInteger(1, bool_type), bool_type);
+        this.LowerBoundsCheck(failed, "__zircon_cast_panic".ToString(), Vector<*MIRValue>(), cast->location);
+        this.builder.BuildCast("cast.checked".ToString(), MIRCastKind::Bitcast, value, this.LowerType(cast->target))
+    }
+
+    fn LowerOptionalCast(&mut this, cast: *HIRCastExpression, destination: *MIRValue) {
+        let value = this.LowerExpression(cast->value);
+        if value == null { return; }
+        let target = this.LowerType(cast->target);
+        let matches = this.TestClass(value, cast->value->_type->Pointee(), cast->target->Pointee());
+        let result = this.builder.BuildSelect("cast.optional".ToString(), matches, this.builder.BuildCast("cast.value".ToString(), MIRCastKind::Bitcast, value, target), this.builder.ConstantNull(target), target);
+        this.builder.BuildStore(result, this.NullablePointer(destination, cast->_type));
+    }
+
     fn LowerCastExpression(&mut this, cast: *HIRCastExpression) -> *MIRValue {
+        if cast->mode == HIRCastMode::Checked { return this.LowerCheckedCast(cast); }
         let target_type = cast->_type;
 
         let value_type = cast->value->_type;
@@ -2498,6 +2560,12 @@ class MIRLowerer {
 
     fn LowerMemberAccessExpression(&mut this, member_access: *HIRMemberAccessExpression) -> *MIRValue {
         let member = member_access->member;
+
+        if this.IsNullableVariant(member_access->instance->_type) {
+            let instance = this.LowerPlaceExpression(member_access->instance);
+            return if instance == null { null } else { this.NullablePointer(instance, member_access->instance->_type) };
+        }
+
         let tag_type = this.context.IntegerType(8);
         let mut fields = Vector<*MIRType>();
         fields.PushBack(tag_type);
@@ -2517,6 +2585,16 @@ class MIRLowerer {
     fn LowerTagAccessExpression(&mut this, tag_access: *HIRTagAccessExpression) -> *MIRValue {
         let instance = this.LowerPlaceExpression(tag_access->instance);
         if instance == null { return null; }
+
+        if this.IsNullableVariant(tag_access->instance->_type) {
+            let members = &(tag_access->instance->_type as *HIRVariantType)->declaration->members;
+            let tag_type = this.context.IntegerType(8);
+            let second = this.NullableTest(this.NullablePointer(instance, tag_access->instance->_type), members[1]);
+            let tag = this.builder.BuildAlloca("nullable.tag".ToString(), tag_type);
+            this.builder.BuildStore(this.builder.BuildCast("nullable.tag".ToString(), MIRCastKind::ZExt, second, tag_type), tag);
+            return tag;
+        }
+
         this.builder.BuildCast("tag.cast".ToString(), MIRCastKind::Bitcast, instance, this.context.PointerType(this.context.IntegerType(8)))
     }
 
@@ -2878,10 +2956,18 @@ class MIRLowerer {
         }
 
         let member_type = this.context.StructureType(fields.Copy());
-        let pointer = this.builder.BuildCast("variant.cast".ToString(), MIRCastKind::Bitcast, target, this.context.PointerType(member_type));
-        let tag_pointer = this.builder.BuildStructGEP("variant.tag".ToString(), pointer, 0, this.context.PointerType(tag_type));
-        let (tag, member_tag) = (this.builder.BuildLoad("variant.tag.load".ToString(), tag_pointer), this.builder.ConstantInteger(member->index as HostUnsigned, tag_type));
-        let tag_test = this.builder.BuildBinary("pattern.tag.eq".ToString(), MIRBinaryKind::ICmpEq, tag, member_tag, bool_type);
+        let nullable = this.IsNullableVariant(member->_type);
+        let pointer = if nullable { this.NullablePointer(target, member->_type) } else { this.builder.BuildCast("variant.cast".ToString(), MIRCastKind::Bitcast, target, this.context.PointerType(member_type)) };
+        let mut tag_test: *MIRValue = null;
+
+        if nullable {
+            tag_test = this.NullableTest(pointer, member);
+        } else {
+            let tag_pointer = this.builder.BuildStructGEP("variant.tag".ToString(), pointer, 0, this.context.PointerType(tag_type));
+            let (tag, member_tag) = (this.builder.BuildLoad("variant.tag.load".ToString(), tag_pointer), this.builder.ConstantInteger(member->index as HostUnsigned, tag_type));
+            tag_test = this.builder.BuildBinary("pattern.tag.eq".ToString(), MIRBinaryKind::ICmpEq, tag, member_tag, bool_type);
+        }
+
         let mut refutable = false;
 
         for pattern in variant->patterns {
@@ -2907,14 +2993,14 @@ class MIRLowerer {
                 }
 
                 if index == -1 { return null; }
-                let field_pointer = this.builder.BuildStructGEP("variant.field".ToString(), pointer, (index + 1) as u32, this.context.PointerType(fields[(index + 1) as usize]));
+                let field_pointer = if nullable { pointer } else { this.builder.BuildStructGEP("variant.field".ToString(), pointer, (index + 1) as u32, this.context.PointerType(fields[(index + 1) as usize])) };
                 let result = this.TestPattern(field->pattern, field_pointer);
                 if result == null { return null; }
                 condition = this.builder.BuildBinary("pattern.and".ToString(), MIRBinaryKind::And, condition, result, bool_type);
             }
         } else {
             for i in 0..variant->patterns.Length() {
-                let field_pointer = this.builder.BuildStructGEP("variant.field".ToString(), pointer, (i + 1) as u32, this.context.PointerType(fields[i + 1]));
+                let field_pointer = if nullable { pointer } else { this.builder.BuildStructGEP("variant.field".ToString(), pointer, (i + 1) as u32, this.context.PointerType(fields[i + 1])) };
                 let result = this.TestPattern(variant->patterns[i], field_pointer);
                 if result == null { return null; }
                 condition = this.builder.BuildBinary("pattern.and".ToString(), MIRBinaryKind::And, condition, result, bool_type);
