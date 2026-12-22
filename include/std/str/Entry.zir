@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#[include "std/std", "std/proto", "std/mem", "std/vec", "std/opt" : *]
+#[include "std/std", "std/cmp", "std/hash", "std/mem", "std/vec", "std/opt" : *]
 
 extern "C" {
     fn strlen(str: *i8) -> usize #[if LIBC] ; #[else] {
@@ -44,7 +44,7 @@ extern "C" {
 }
 
 #[if !SVAROG]
-fn _BigMultiplyAdd(value: &mut Vector<u32>, multiplier: u32, addend: u32) {
+fn BigMultiplyAdd(value: &mut Vector<u32>, multiplier: u32, addend: u32) {
     let mut carry = addend as HostUnsigned;
 
     for i in 0..value.Length() {
@@ -56,7 +56,7 @@ fn _BigMultiplyAdd(value: &mut Vector<u32>, multiplier: u32, addend: u32) {
     if carry != 0 { value.PushBack(carry as u32); }
 }
 
-fn _BigBitLength(value: &Vector<u32>) -> HostSigned {
+fn BigBitLength(value: &Vector<u32>) -> HostSigned {
     let mut limb = value.Length();
     while limb > 0 && value[limb - 1] == 0 { limb -= 1; }
     if limb == 0 { return 0; }
@@ -70,12 +70,12 @@ fn _BigBitLength(value: &Vector<u32>) -> HostSigned {
     (limb as HostSigned - 1) * 32 + bits
 }
 
-fn _BigBit(value: &Vector<u32>, index: HostSigned) -> bool {
+fn BigBit(value: &Vector<u32>, index: HostSigned) -> bool {
     let limb = (index / 32) as usize;
     index >= 0 && limb < value.Length() && ((value[limb] >> (index % 32) as u32) & 1) != 0
 }
 
-fn _BigShiftLeft(value: &Vector<u32>, bits: HostSigned) -> Vector<u32> {
+fn BigShiftLeft(value: &Vector<u32>, bits: HostSigned) -> Vector<u32> {
     let mut result = Vector<u32>();
     let offset = (bits % 32) as u32;
     let mut carry = 0u32;
@@ -97,7 +97,7 @@ fn _BigShiftLeft(value: &Vector<u32>, bits: HostSigned) -> Vector<u32> {
     result
 }
 
-fn _BigCompare(a: &Vector<u32>, b: &Vector<u32>) -> i32 {
+fn BigCompare(a: &Vector<u32>, b: &Vector<u32>) -> i32 {
     let mut i = if a.Length() > b.Length() { a.Length() } else { b.Length() };
 
     while i > 0 {
@@ -110,7 +110,7 @@ fn _BigCompare(a: &Vector<u32>, b: &Vector<u32>) -> i32 {
     0
 }
 
-fn _BigSubtract(a: &mut Vector<u32>, b: &Vector<u32>) {
+fn BigSubtract(a: &mut Vector<u32>, b: &Vector<u32>) {
     let mut borrow: HostSigned = 0;
 
     for i in 0..a.Length() {
@@ -126,8 +126,8 @@ fn _BigSubtract(a: &mut Vector<u32>, b: &Vector<u32>) {
     }
 }
 
-fn _BigToDouble(value: &Vector<u32>, exponent: HostSigned, sticky: bool) -> f64 {
-    let length = _BigBitLength(value);
+fn BigToDouble(value: &Vector<u32>, exponent: HostSigned, sticky: bool) -> f64 {
+    let length = BigBitLength(value);
     if length == 0 { return 0.0; }
     let mut leading = length - 1 + exponent;
     if leading > 1023 { return 1.0 / 0.0; }
@@ -141,7 +141,7 @@ fn _BigToDouble(value: &Vector<u32>, exponent: HostSigned, sticky: bool) -> f64 
             let mut half = true;
 
             for i in 0..(length - 1) {
-                if _BigBit(value, i) {
+                if BigBit(value, i) {
                     half = false;
                     break;
                 }
@@ -157,14 +157,14 @@ fn _BigToDouble(value: &Vector<u32>, exponent: HostSigned, sticky: bool) -> f64 
     let mut mantissa: HostUnsigned = 0;
 
     for i in 0..precision {
-        if _BigBit(value, shift + precision - 1 - i) { mantissa |= 1 as HostUnsigned << (precision - 1 - i) as HostUnsigned; }
+        if BigBit(value, shift + precision - 1 - i) { mantissa |= 1 as HostUnsigned << (precision - 1 - i) as HostUnsigned; }
     }
 
-    if shift > 0 && _BigBit(value, shift - 1) {
+    if shift > 0 && BigBit(value, shift - 1) {
         let mut rest = sticky;
 
         for i in 0..(shift - 1) {
-            if _BigBit(value, i) {
+            if BigBit(value, i) {
                 rest = true;
                 break;
             }
@@ -188,31 +188,31 @@ fn _BigToDouble(value: &Vector<u32>, exponent: HostSigned, sticky: bool) -> f64 
     unsafe { *((&mut bits as *mut HostUnsigned) as *mut f64) }
 }
 
-fn _DecimalToDouble(digits: &Vector<u32>, significant: HostSigned, exponent: HostSigned) -> f64 {
-    if _BigBitLength(digits) == 0 { return 0.0; }
+fn DecimalToDouble(digits: &Vector<u32>, significant: HostSigned, exponent: HostSigned) -> f64 {
+    if BigBitLength(digits) == 0 { return 0.0; }
     if significant - 1 + exponent > 310 { return 1.0 / 0.0; }
     if significant + exponent < -330 { return 0.0; }
 
     if exponent >= 0 {
         let mut value = digits.Copy();
-        for _ in 0..exponent { _BigMultiplyAdd(&mut value, 10, 0); }
-        return _BigToDouble(&value, 0, false);
+        for _ in 0..exponent { BigMultiplyAdd(&mut value, 10, 0); }
+        return BigToDouble(&value, 0, false);
     }
 
     let mut divisor = Vector<u32>();
     divisor.PushBack(1);
-    for _ in 0..(-exponent) { _BigMultiplyAdd(&mut divisor, 10, 0); }
-    let scale = _BigBitLength(&divisor) - _BigBitLength(digits) + 55;
-    let mut remainder = _BigShiftLeft(digits, if scale > 0 { scale } else { 0 });
-    if scale < 0 { divisor = _BigShiftLeft(&divisor, -scale); }
+    for _ in 0..(-exponent) { BigMultiplyAdd(&mut divisor, 10, 0); }
+    let scale = BigBitLength(&divisor) - BigBitLength(digits) + 55;
+    let mut remainder = BigShiftLeft(digits, if scale > 0 { scale } else { 0 });
+    if scale < 0 { divisor = BigShiftLeft(&divisor, -scale); }
     let mut quotient: HostUnsigned = 0;
     let mut bit: HostSigned = 57;
 
     while bit >= 0 {
-        let shifted = _BigShiftLeft(&divisor, bit);
+        let shifted = BigShiftLeft(&divisor, bit);
 
-        if _BigCompare(&remainder, &shifted) >= 0 {
-            _BigSubtract(&mut remainder, &shifted);
+        if BigCompare(&remainder, &shifted) >= 0 {
+            BigSubtract(&mut remainder, &shifted);
             quotient |= 1 as HostUnsigned << bit as HostUnsigned;
         }
 
@@ -222,11 +222,185 @@ fn _DecimalToDouble(digits: &Vector<u32>, significant: HostSigned, exponent: Hos
     let mut result = Vector<u32>();
     result.PushBack((quotient & 0xFFFFFFFF) as u32);
     result.PushBack((quotient >> 32) as u32);
-    _BigToDouble(&result, -scale, _BigBitLength(&remainder) != 0)
+    BigToDouble(&result, -scale, BigBitLength(&remainder) != 0)
+}
+
+fn BigAdd(a: &Vector<u32>, b: &Vector<u32>) -> Vector<u32> {
+    let mut result = Vector<u32>();
+    let length = if a.Length() > b.Length() { a.Length() } else { b.Length() };
+    let mut carry: u64 = 0;
+
+    for i in 0..length {
+        let sum = (if i < a.Length() { a[i] as u64 } else { 0 }) + (if i < b.Length() { b[i] as u64 } else { 0 }) + carry;
+        result.PushBack((sum & 0xFFFFFFFF) as u32);
+        carry = sum >> 32;
+    }
+
+    if carry != 0 { result.PushBack(carry as u32); }
+    result
+}
+
+fn BigFrom(value: u64) -> Vector<u32> {
+    let mut result = Vector<u32>();
+    result.PushBack((value & 0xFFFFFFFF) as u32);
+    result.PushBack((value >> 32) as u32);
+    result
+}
+
+fn BigTimesTen(value: &mut Vector<u32>) {
+    BigMultiplyAdd(value, 10, 0);
+}
+
+fn BigTimesPowerOfTen(value: &mut Vector<u32>, mut power: HostSigned) {
+    while power >= 9 {
+        BigMultiplyAdd(value, 1000000000, 0);
+        power -= 9;
+    }
+
+    let mut factor: u32 = 1;
+    for _ in 0..power { factor *= 10; }
+    if factor != 1 { BigMultiplyAdd(value, factor, 0); }
+}
+
+fn ShortestDigits(mantissa: u64, exponent: HostSigned, lower_closer: bool, digits: &mut String) -> HostSigned {
+    let even = (mantissa & 1) == 0;
+    let (mut r, mut s, mut plus, mut minus) = if exponent >= 0 {
+        let scaled = BigShiftLeft(&BigFrom(mantissa), exponent);
+        let gap = BigShiftLeft(&BigFrom(1), exponent);
+
+        if lower_closer {
+            (BigShiftLeft(&scaled, 2), BigFrom(4), BigShiftLeft(&gap, 1), gap)
+        } else {
+            (BigShiftLeft(&scaled, 1), BigFrom(2), gap.Copy(), gap)
+        }
+    } else if lower_closer {
+        (BigFrom(mantissa << 2), BigShiftLeft(&BigFrom(1), 2 - exponent), BigFrom(2), BigFrom(1))
+    } else {
+        (BigFrom(mantissa << 1), BigShiftLeft(&BigFrom(1), 1 - exponent), BigFrom(1), BigFrom(1))
+    };
+
+    let leading = exponent + BigBitLength(&BigFrom(mantissa)) - 1;
+    let mut k: HostSigned = if leading >= 0 { leading * 78913 / 262144 } else { -((-leading * 78913 + 262143) / 262144) };
+
+    if k >= 0 {
+        BigTimesPowerOfTen(&mut s, k);
+    } else {
+        BigTimesPowerOfTen(&mut r, -k);
+        BigTimesPowerOfTen(&mut plus, -k);
+        BigTimesPowerOfTen(&mut minus, -k);
+    }
+
+    loop {
+        let high = BigCompare(&BigAdd(&r, &plus), &s);
+        if high > 0 || (even && high == 0) { BigTimesTen(&mut s); k += 1; } else { break; }
+    }
+
+    loop {
+        let mut high = BigAdd(&r, &plus);
+        BigTimesTen(&mut high);
+        let compared = BigCompare(&high, &s);
+        if compared < 0 || (!even && compared == 0) { BigTimesTen(&mut r); BigTimesTen(&mut plus); BigTimesTen(&mut minus); k -= 1; } else { break; }
+    }
+
+    loop {
+        BigTimesTen(&mut r);
+        BigTimesTen(&mut plus);
+        BigTimesTen(&mut minus);
+        let mut digit: i8 = 0;
+
+        while BigCompare(&r, &s) >= 0 {
+            BigSubtract(&mut r, &s);
+            digit += 1;
+        }
+
+        let below = BigCompare(&r, &minus);
+        let above = BigCompare(&BigAdd(&r, &plus), &s);
+        let low = below < 0 || (even && below == 0);
+        let high = above > 0 || (even && above == 0);
+
+        if !low && !high {
+            digits += '0' + digit;
+            continue;
+        }
+
+        if low && high {
+            let half = BigCompare(&BigShiftLeft(&r, 1), &s);
+            if half > 0 || (half == 0 && (digit & 1) != 0) { digit += 1; }
+        } else if high {
+            digit += 1;
+        }
+
+        digits += '0' + digit;
+        break;
+    }
+
+    k
+}
+
+fn FormatShortest(negative: bool, mantissa: u64, exponent: HostSigned, lower_closer: bool) -> String {
+    let mut result = if negative { "-".ToString() } else { String() };
+
+    if mantissa == 0 {
+        result += "0.0";
+        return result;
+    }
+
+    let mut digits = String();
+    let k = ShortestDigits(mantissa, exponent, lower_closer, &mut digits);
+    let count = digits.Length() as HostSigned;
+
+    if k - 1 >= -4 && k - 1 < 16 {
+        if k <= 0 {
+            result += "0.";
+            for _ in 0..(-k) { result += '0'; }
+            result += digits;
+        } else if k >= count {
+            result += digits;
+            for _ in 0..(k - count) { result += '0'; }
+            result += ".0";
+        } else {
+            result += digits.SubString(0, k as usize);
+            result += '.';
+            result += digits.SubString(k as usize);
+        }
+    } else {
+        result += digits[0];
+
+        if count > 1 {
+            result += '.';
+            result += digits.SubString(1);
+        }
+
+        result += 'e';
+        result += if k - 1 < 0 { '-' } else { '+' };
+        result += String::FromInteger(if k - 1 < 0 { 1 - k } else { k - 1 });
+    }
+
+    result
+}
+
+fn FormatDouble(value: f64) -> String {
+    if value != value { return "nan".ToString(); }
+    let mut copy = value;
+    let bits = unsafe { *((&mut copy as *mut f64) as *mut u64) };
+    let (negative, biased, fraction) = ((bits >> 63) != 0, ((bits >> 52) & 0x7FF) as HostSigned, bits & 0xFFFFFFFFFFFFF);
+    if biased == 0x7FF { return (if negative { "-inf" } else { "inf" }).ToString(); }
+    if biased == 0 { return FormatShortest(negative, fraction, -1074, false); }
+    FormatShortest(negative, fraction | (1 as u64 << 52), biased - 1075, fraction == 0 && biased > 1)
+}
+
+fn FormatSingle(value: f32) -> String {
+    if value != value { return "nan".ToString(); }
+    let mut copy = value;
+    let bits = unsafe { *((&mut copy as *mut f32) as *mut u32) };
+    let (negative, biased, fraction) = ((bits >> 31) != 0, ((bits >> 23) & 0xFF) as HostSigned, (bits & 0x7FFFFF) as u64);
+    if biased == 0xFF { return (if negative { "-inf" } else { "inf" }).ToString(); }
+    if biased == 0 { return FormatShortest(negative, fraction, -149, false); }
+    FormatShortest(negative, fraction | (1 as u64 << 23), biased - 150, fraction == 0 && biased > 1)
 }
 #[endif]
 
-class String: Hashable {
+class String: Comparable, Hashable, Display {
     data: *mut i8 = null,
     length: usize = 0,
     capacity: usize = 0;
@@ -465,8 +639,8 @@ class String: Hashable {
         }
     }
 
-    pub fn FromFloat(mut value: f64) -> String {
-        String::FromFloat(value, 6)
+    pub fn FromFloat(value: f64) -> String {
+        FormatDouble(value)
     }
 #[endif]
 
@@ -541,7 +715,7 @@ class String: Hashable {
 
         while i < this.length && this.data[i] >= '0' && this.data[i] <= '9' {
             if significant > 0 || this.data[i] != '0' { significant += 1; }
-            _BigMultiplyAdd(&mut mantissa, 10, (this.data[i] - '0') as u32);
+            BigMultiplyAdd(&mut mantissa, 10, (this.data[i] - '0') as u32);
             (i, digits) = (i + 1, digits + 1);
         }
 
@@ -550,7 +724,7 @@ class String: Hashable {
 
             while i < this.length && this.data[i] >= '0' && this.data[i] <= '9' {
                 if significant > 0 || this.data[i] != '0' { significant += 1; }
-                _BigMultiplyAdd(&mut mantissa, 10, (this.data[i] - '0') as u32);
+                BigMultiplyAdd(&mut mantissa, 10, (this.data[i] - '0') as u32);
                 (i, digits, fraction_digits) = (i + 1, digits + 1, fraction_digits + 1);
             }
         }
@@ -592,7 +766,7 @@ class String: Hashable {
         }
 
         if i != this.length { return Option<f64>::None; }
-        let value = _DecimalToDouble(&mantissa, significant, exponent - fraction_digits);
+        let value = DecimalToDouble(&mantissa, significant, exponent - fraction_digits);
         Option<f64>::Some(if negative { -value } else { value })
     }
 
@@ -634,6 +808,79 @@ class String: Hashable {
         result
     }
 
+    pub fn FromBytes(data: *u8, length: usize) -> String {
+        let mut result = String();
+        if length != 0 { unsafe { result.Append(data as *i8, length); } }
+        result
+    }
+
+    pub fn FromCodePoint(code: u32) -> Option<String> {
+        let mut result = String();
+        if !result.PushCodePoint(code) { return Option<String>::None; }
+        Option<String>::Some(result)
+    }
+
+    pub fn PushCodePoint(&mut this, code: u32) -> bool {
+        if code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) { return false; }
+
+        if code < 0x80 {
+            this += code as i8;
+        } else if code < 0x800 {
+            this += (0xC0 | (code >> 6)) as u8 as i8;
+            this += (0x80 | (code & 0x3F)) as u8 as i8;
+        } else if code < 0x10000 {
+            this += (0xE0 | (code >> 12)) as u8 as i8;
+            this += (0x80 | ((code >> 6) & 0x3F)) as u8 as i8;
+            this += (0x80 | (code & 0x3F)) as u8 as i8;
+        } else {
+            this += (0xF0 | (code >> 18)) as u8 as i8;
+            this += (0x80 | ((code >> 12) & 0x3F)) as u8 as i8;
+            this += (0x80 | ((code >> 6) & 0x3F)) as u8 as i8;
+            this += (0x80 | (code & 0x3F)) as u8 as i8;
+        }
+
+        true
+    }
+
+    pub fn ValidUtf8Length(&this) -> usize {
+        let mut i: usize = 0;
+
+        while i < this.length {
+            let lead = this.data[i] as u8 as u32;
+
+            let (count, minimum): (usize, u32) = if lead < 0x80 {
+                i += 1;
+                continue;
+            } else if lead >= 0xC2 && lead <= 0xDF {
+                (1, 0x80)
+            } else if lead >= 0xE0 && lead <= 0xEF {
+                (2, 0x800)
+            } else if lead >= 0xF0 && lead <= 0xF4 {
+                (3, 0x10000)
+            } else {
+                return i;
+            };
+
+            if i + count >= this.length { return i; }
+            let mut code = lead & ((0x3F as u32) >> (count as u32));
+
+            for j in 1..(count + 1) {
+                let next = this.data[i + j] as u8 as u32;
+                if (next & 0xC0) != 0x80 { return i; }
+                code = (code << 6) | (next & 0x3F);
+            }
+
+            if code < minimum || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) { return i; }
+            i += count + 1;
+        }
+
+        this.length
+    }
+
+    pub fn IsValidUtf8(&this) -> bool {
+        this.ValidUtf8Length() == this.length
+    }
+
     pub fn Escape(&this) -> String {
         let mut result = String();
 
@@ -652,6 +899,17 @@ class String: Hashable {
                 result += "\\t";
             } else if this.data[i] == '\v' {
                 result += "\\v";
+            } else if this.data[i] == '\\' {
+                result += "\\\\";
+            } else if this.data[i] == '"' {
+                result += "\\\"";
+            } else if this.data[i] == '\'' {
+                result += "\\'";
+            } else if (this.data[i] >= 0 && this.data[i] < ' ') || this.data[i] == 127 {
+                let digits = "0123456789abcdef";
+                result += "\\x";
+                result += digits[(this.data[i] >> 4) as usize];
+                result += digits[(this.data[i] & 15) as usize];
             } else {
                 result += this.data[i];
             }
@@ -1002,6 +1260,14 @@ class String: Hashable {
         hash
     }
 
+    pub fn Hash(&this, hasher: &mut Hasher) {
+        hasher.Write(this.Hash());
+    }
+
+    pub fn ToString(&this) -> String {
+        this.Copy()
+    }
+
     pub fn Copy(&this) -> String {
         String(this, this.length)
     }
@@ -1111,6 +1377,17 @@ class String: Hashable {
         this.data[0] == character
     }
 
+    pub fn operator<(&this, other: &String) -> bool {
+        let count = if this.length < other.length { this.length } else { other.length };
+
+        for i in 0..count {
+            let (left, right) = (this.data[i] as u8, other.data[i] as u8);
+            if left != right { return left < right; }
+        }
+
+        this.length < other.length
+    }
+
     pub fn operator!=(&this, string: *i8) -> bool {
         !(this == string)
     }
@@ -1127,24 +1404,16 @@ class String: Hashable {
         &mut this.data[index]
     }
 
-    pub fn Begin(&this) -> *i8 {
-        this.data
+    pub fn Iter(&this) -> SliceIterator<i8> {
+        SliceIterator<i8>(this.data, this.data + this.length)
     }
 
-    pub fn End(&this) -> *i8 {
-        this.data + this.length
-    }
-
-    pub fn Begin(&mut this) -> *mut i8 {
-        this.data
-    }
-
-    pub fn End(&mut this) -> *mut i8 {
-        this.data + this.length
+    pub fn Iter(&mut this) -> SliceIteratorMut<i8> {
+        SliceIteratorMut<i8>(this.data, this.data + this.length)
     }
 }
 
-extend i8 {
+extend i8: Display {
     pub fn ToString(this) -> String {
         String(this)
     }
@@ -1158,7 +1427,7 @@ extend i8 {
     }
 }
 
-extend *i8 {
+extend *i8: Display {
     pub fn ToString(this) -> String {
         String(this)
     }
@@ -1169,5 +1438,62 @@ extend *i8 {
 
     pub fn operator*(this, count: usize) -> String {
         String(this) * count
+    }
+}
+
+protocol Display {
+    fn ToString(&this) -> String;
+}
+
+extend bool: Display { pub fn ToString(this) -> String { (if this { "true" } else { "false" }).ToString() } }
+extend u8: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
+extend u16: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
+extend u32: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
+extend usize: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
+extend i16: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }
+extend i32: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }
+extend isize: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }
+#[if !SVAROG]
+extend u64: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
+extend i64: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }
+extend f32: Display { pub fn ToString(this) -> String { FormatSingle(this) } }
+extend f64: Display { pub fn ToString(this) -> String { String::FromFloat(this) } }
+#[endif]
+
+extend<A: Display, B: Display> (A, B): Display {
+    pub fn ToString(&this) -> String {
+        let mut result = "(".ToString();
+        result += this.0.ToString();
+        result += ", ";
+        result += this.1.ToString();
+        result += ")";
+        result
+    }
+}
+
+extend<A: Display, B: Display, C: Display> (A, B, C): Display {
+    pub fn ToString(&this) -> String {
+        let mut result = "(".ToString();
+        result += this.0.ToString();
+        result += ", ";
+        result += this.1.ToString();
+        result += ", ";
+        result += this.2.ToString();
+        result += ")";
+        result
+    }
+}
+
+extend<T: Display> &[T]: Display {
+    pub fn ToString(&this) -> String {
+        let mut result = "[".ToString();
+
+        for i in 0..this.Length() {
+            if i > 0 { result += ", "; }
+            result += this[i].ToString();
+        }
+
+        result += "]";
+        result
     }
 }

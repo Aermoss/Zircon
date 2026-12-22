@@ -1,0 +1,544 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#[include "std/cmp", "std/str", "std/vec", "std/opt", "std/res", "std/map" : *]
+
+#[if !SVAROG]
+class JsonError: Display {
+    pub message: String,
+    pub line: usize,
+    pub column: usize;
+
+    JsonError(&mut this, message: String, line: usize, column: usize) {
+        (this.message, this.line, this.column) = (message, line, column);
+    }
+
+    pub fn ToString(&this) -> String {
+        this.message + " at line " + this.line.ToString() + ", column " + this.column.ToString() + "."
+    }
+}
+
+enum Json: Display, Equatable {
+    Null, Bool(bool), Number(f64), Text(String), Array(Vector<Json>), Object(Map<String, Json>);
+
+    pub fn Parse(text: &String) -> Result<Json, JsonError> {
+        JsonParser(text).ParseDocument()
+    }
+
+    pub fn Parse(text: *i8) -> Result<Json, JsonError> {
+        Json::Parse(&text.ToString())
+    }
+
+    pub fn IsNull(&this) -> bool { match this { Json::Null => true, _ => false } }
+    pub fn IsBool(&this) -> bool { match this { Json::Bool(_) => true, _ => false } }
+    pub fn IsNumber(&this) -> bool { match this { Json::Number(_) => true, _ => false } }
+    pub fn IsText(&this) -> bool { match this { Json::Text(_) => true, _ => false } }
+    pub fn IsArray(&this) -> bool { match this { Json::Array(_) => true, _ => false } }
+    pub fn IsObject(&this) -> bool { match this { Json::Object(_) => true, _ => false } }
+
+    pub fn AsBool(&this) -> Option<bool> {
+        match this { Json::Bool(value) => Option<bool>::Some(value), _ => Option<bool>::None }
+    }
+
+    pub fn AsNumber(&this) -> Option<f64> {
+        match this { Json::Number(value) => Option<f64>::Some(value), _ => Option<f64>::None }
+    }
+
+    pub fn AsInteger(&this) -> Option<i64> {
+        match this {
+            Json::Number(value) if value >= -9007199254740992.0 && value <= 9007199254740992.0 && (value as i64) as f64 == value => Option<i64>::Some(value as i64),
+            _ => Option<i64>::None
+        }
+    }
+
+    pub fn AsText(&this) -> Option<&String> {
+        match this { Json::Text(value) => Option<&String>::Some(value), _ => Option<&String>::None }
+    }
+
+    pub fn AsArray(&this) -> Option<&Vector<Json>> {
+        match this { Json::Array(items) => Option<&Vector<Json>>::Some(items), _ => Option<&Vector<Json>>::None }
+    }
+
+    pub fn AsArray(&mut this) -> Option<&mut Vector<Json>> {
+        match this { Json::Array(items) => Option<&mut Vector<Json>>::Some(items), _ => Option<&mut Vector<Json>>::None }
+    }
+
+    pub fn AsObject(&this) -> Option<&Map<String, Json>> {
+        match this { Json::Object(fields) => Option<&Map<String, Json>>::Some(fields), _ => Option<&Map<String, Json>>::None }
+    }
+
+    pub fn AsObject(&mut this) -> Option<&mut Map<String, Json>> {
+        match this { Json::Object(fields) => Option<&mut Map<String, Json>>::Some(fields), _ => Option<&mut Map<String, Json>>::None }
+    }
+
+    pub fn Get(&this, key: &String) -> Option<&Json> {
+        match this { Json::Object(fields) => fields.Get(key), _ => Option<&Json>::None }
+    }
+
+    pub fn Get(&this, key: *i8) -> Option<&Json> {
+        this.Get(&key.ToString())
+    }
+
+    pub fn Get(&mut this, key: &String) -> Option<&mut Json> {
+        match this { Json::Object(fields) => fields.Get(key), _ => Option<&mut Json>::None }
+    }
+
+    pub fn Get(&mut this, key: *i8) -> Option<&mut Json> {
+        this.Get(&key.ToString())
+    }
+
+    pub fn At(&this, index: usize) -> Option<&Json> {
+        match this {
+            Json::Array(items) if index < items.Length() => Option<&Json>::Some(&items[index]),
+            _ => Option<&Json>::None
+        }
+    }
+
+    pub fn Length(&this) -> usize {
+        match this { Json::Array(items) => items.Length(), Json::Object(fields) => fields.Length(), _ => 0 }
+    }
+
+    pub fn ToString(&this) -> String {
+        let mut result = String();
+        JsonWrite(&mut result, this, 0, 0);
+        result
+    }
+
+    pub fn ToPrettyString(&this, indent: usize) -> String {
+        let mut result = String();
+        JsonWrite(&mut result, this, indent, 0);
+        result
+    }
+
+    pub fn ToPrettyString(&this) -> String {
+        this.ToPrettyString(2)
+    }
+}
+
+fn JsonWriteText(result: &mut String, text: &String) {
+    let digits = "0123456789abcdef";
+    result += '"';
+
+    for character in text {
+        if character == '"' {
+            result += "\\\"";
+        } else if character == '\\' {
+            result += "\\\\";
+        } else if character == '\n' {
+            result += "\\n";
+        } else if character == '\r' {
+            result += "\\r";
+        } else if character == '\t' {
+            result += "\\t";
+        } else if character == '\b' {
+            result += "\\b";
+        } else if character == '\f' {
+            result += "\\f";
+        } else if character >= 0 && character < ' ' {
+            result += "\\u00";
+            result += digits[(character >> 4) as usize];
+            result += digits[(character & 15) as usize];
+        } else {
+            result += character;
+        }
+    }
+
+    result += '"';
+}
+
+fn JsonWriteNumber(result: &mut String, value: f64) {
+    if value != value || value == 1.0 / 0.0 || value == -1.0 / 0.0 {
+        result += "null";
+    } else if value >= -1e15 && value <= 1e15 && (value as i64) as f64 == value {
+        result += String::FromInteger(value as i64 as HostSigned);
+    } else {
+        result += String::FromFloat(value);
+    }
+}
+
+fn JsonWriteBreak(result: &mut String, indent: usize, depth: usize) {
+    if indent == 0 { return; }
+    result += '\n';
+    for _ in 0..(indent * depth) { result += ' '; }
+}
+
+fn JsonWrite(result: &mut String, value: &Json, indent: usize, depth: usize) {
+    match value {
+        Json::Null => { result += "null"; },
+        Json::Bool(flag) => { result += if flag { "true" } else { "false" }; },
+        Json::Number(number) => JsonWriteNumber(result, number),
+        Json::Text(text) => JsonWriteText(result, text),
+        Json::Array(items) => {
+            if items.Empty() {
+                result += "[]";
+                return;
+            }
+
+            result += '[';
+
+            for i in 0..items.Length() {
+                if i > 0 { result += ','; }
+                JsonWriteBreak(result, indent, depth + 1);
+                JsonWrite(result, &items[i], indent, depth + 1);
+            }
+
+            JsonWriteBreak(result, indent, depth);
+            result += ']';
+        },
+        Json::Object(fields) => {
+            if fields.Empty() {
+                result += "{}";
+                return;
+            }
+
+            result += '{';
+            let mut first = true;
+
+            for (key, item) in fields {
+                if !first { result += ','; }
+                first = false;
+                JsonWriteBreak(result, indent, depth + 1);
+                JsonWriteText(result, key);
+                result += if indent == 0 { ":" } else { ": " };
+                JsonWrite(result, item, indent, depth + 1);
+            }
+
+            JsonWriteBreak(result, indent, depth);
+            result += '}';
+        }
+    }
+}
+
+class JsonParser {
+    text: String,
+    index: usize = 0,
+    depth: usize = 0;
+
+    JsonParser(&mut this, text: &String) {
+        this.text = text.Copy();
+    }
+
+    fn Error(&this, message: String) -> JsonError {
+        this.ErrorAt(message, this.index)
+    }
+
+    fn ErrorAt(&this, message: String, index: usize) -> JsonError {
+        let (mut line, mut column): (usize, usize) = (1, 1);
+
+        for i in 0..index {
+            if this.text[i] == '\n' {
+                (line, column) = (line + 1, 1);
+            } else if (this.text[i] as u8 & 0xC0) != 0x80 {
+                column += 1;
+            }
+        }
+
+        JsonError(message, line, column)
+    }
+
+    fn Fail(&this, message: String) -> Result<Json, JsonError> {
+        Result<Json, JsonError>::Err(this.Error(message))
+    }
+
+    fn AtEnd(&this) -> bool {
+        this.index >= this.text.Length()
+    }
+
+    fn Peek(&this) -> i8 {
+        if this.AtEnd() { '\0' } else { this.text[this.index] }
+    }
+
+    fn Unexpected(&this) -> JsonError {
+        if this.AtEnd() { return this.Error("Unexpected end of input".ToString()); }
+        let character = this.Peek();
+        if character >= ' ' && character < 127 { this.Error("Unexpected character '" + character.ToString() + "'") } else { this.Error("Unexpected byte " + (character as u8).ToString()) }
+    }
+
+    fn SkipWhitespace(&mut this) {
+        while !this.AtEnd() && (this.Peek() == ' ' || this.Peek() == '\t' || this.Peek() == '\n' || this.Peek() == '\r') {
+            this.index += 1;
+        }
+    }
+
+    fn Expect(&mut this, character: i8) -> Result<(), JsonError> {
+        if this.Peek() != character || this.AtEnd() {
+            return Result<(), JsonError>::Err(this.Unexpected());
+        }
+
+        this.index += 1;
+        Result<(), JsonError>::Ok(())
+    }
+
+    pub fn ParseDocument(&mut this) -> Result<Json, JsonError> {
+        let valid = this.text.ValidUtf8Length();
+
+        if valid != this.text.Length() {
+            return Result<Json, JsonError>::Err(this.ErrorAt("Invalid UTF-8".ToString(), valid));
+        }
+
+        if this.text.StartsWith("\xef\xbb\xbf") { this.index = 3; }
+        this.SkipWhitespace();
+        let value = this.ParseValue()?;
+        this.SkipWhitespace();
+
+        if !this.AtEnd() {
+            return this.Fail("Expected the end of the input after the value".ToString());
+        }
+
+        Result<Json, JsonError>::Ok(value)
+    }
+
+    fn ParseValue(&mut this) -> Result<Json, JsonError> {
+        match this.Peek() {
+            '{' => this.ParseObject(),
+            '[' => this.ParseArray(),
+            '"' => Result<Json, JsonError>::Ok(Json::Text(this.ParseText()?)),
+            't' => this.ParseWord("true", Json::Bool(true)),
+            'f' => this.ParseWord("false", Json::Bool(false)),
+            'n' => this.ParseWord("null", Json::Null),
+            '-' | '0'..='9' => this.ParseNumber(),
+            _ => Result<Json, JsonError>::Err(this.Unexpected())
+        }
+    }
+
+    fn ParseWord(&mut this, word: *i8, value: Json) -> Result<Json, JsonError> {
+        let text = word.ToString();
+
+        for i in 0..text.Length() {
+            if this.index + i >= this.text.Length() || this.text[this.index + i] != text[i] {
+                return this.Fail("Invalid literal, expected '" + text + "'");
+            }
+        }
+
+        this.index += text.Length();
+        Result<Json, JsonError>::Ok(value)
+    }
+
+    fn Enter(&mut this) -> Result<(), JsonError> {
+        if this.depth >= 512 {
+            return Result<(), JsonError>::Err(this.Error("Nesting is deeper than 512 levels".ToString()));
+        }
+
+        this.depth += 1;
+        this.index += 1;
+        this.SkipWhitespace();
+        Result<(), JsonError>::Ok(())
+    }
+
+    fn ParseArray(&mut this) -> Result<Json, JsonError> {
+        this.Enter()?;
+        let mut items = Vector<Json>();
+
+        if this.Peek() == ']' {
+            (this.index, this.depth) = (this.index + 1, this.depth - 1);
+            return Result<Json, JsonError>::Ok(Json::Array(items));
+        }
+
+        loop {
+            items.PushBack(this.ParseValue()?);
+            this.SkipWhitespace();
+
+            if this.Peek() == ',' {
+                this.index += 1;
+                this.SkipWhitespace();
+            } else {
+                this.Expect(']')?;
+                break;
+            }
+        }
+
+        this.depth -= 1;
+        Result<Json, JsonError>::Ok(Json::Array(items))
+    }
+
+    fn ParseObject(&mut this) -> Result<Json, JsonError> {
+        this.Enter()?;
+        let mut fields = Map<String, Json>();
+
+        if this.Peek() == '}' {
+            (this.index, this.depth) = (this.index + 1, this.depth - 1);
+            return Result<Json, JsonError>::Ok(Json::Object(fields));
+        }
+
+        loop {
+            if this.Peek() != '"' {
+                return if this.AtEnd() { Result<Json, JsonError>::Err(this.Unexpected()) } else { this.Fail("Expected a quoted object key".ToString()) };
+            }
+
+            let start = this.index;
+            let key = this.ParseText()?;
+
+            if fields.Contains(&key) {
+                return Result<Json, JsonError>::Err(this.ErrorAt("Duplicate object key \"" + key + "\"", start));
+            }
+
+            this.SkipWhitespace();
+            this.Expect(':')?;
+            this.SkipWhitespace();
+            fields.Insert(key, this.ParseValue()?);
+            this.SkipWhitespace();
+
+            if this.Peek() == ',' {
+                this.index += 1;
+                this.SkipWhitespace();
+            } else {
+                this.Expect('}')?;
+                break;
+            }
+        }
+
+        this.depth -= 1;
+        Result<Json, JsonError>::Ok(Json::Object(fields))
+    }
+
+    fn ParseHex(&mut this) -> Result<u32, JsonError> {
+        let mut value: u32 = 0;
+
+        for _ in 0..4 {
+            let character = this.Peek();
+
+            let digit: u32 = if character >= '0' && character <= '9' {
+                (character - '0') as u32
+            } else if character >= 'a' && character <= 'f' {
+                (character - 'a' + 10) as u32
+            } else if character >= 'A' && character <= 'F' {
+                (character - 'A' + 10) as u32
+            } else {
+                return Result<u32, JsonError>::Err(this.Error("Expected four hexadecimal digits after '\\u'".ToString()));
+            };
+
+            value = value * 16 + digit;
+            this.index += 1;
+        }
+
+        Result<u32, JsonError>::Ok(value)
+    }
+
+    fn ParseText(&mut this) -> Result<String, JsonError> {
+        let start = this.index;
+        this.index += 1;
+        let mut result = String();
+
+        loop {
+            if this.AtEnd() {
+                return Result<String, JsonError>::Err(this.ErrorAt("Unterminated string".ToString(), start));
+            }
+
+            let character = this.Peek();
+
+            if character == '"' {
+                this.index += 1;
+                break;
+            }
+
+            if character >= 0 && character < ' ' {
+                return Result<String, JsonError>::Err(this.Error("Control characters in strings must be escaped".ToString()));
+            }
+
+            if character != '\\' {
+                result += character;
+                this.index += 1;
+                continue;
+            }
+
+            let escape = this.index;
+            this.index += 1;
+
+            match this.Peek() {
+                '"' => { result += '"'; },
+                '\\' => { result += '\\'; },
+                '/' => { result += '/'; },
+                'b' => { result += '\b'; },
+                'f' => { result += '\f'; },
+                'n' => { result += '\n'; },
+                'r' => { result += '\r'; },
+                't' => { result += '\t'; },
+                'u' => {
+                    this.index += 1;
+                    let mut code = this.ParseHex()?;
+
+                    if code >= 0xD800 && code <= 0xDBFF {
+                        if this.Peek() != '\\' || this.index + 1 >= this.text.Length() || this.text[this.index + 1] != 'u' {
+                            return Result<String, JsonError>::Err(this.ErrorAt("A high surrogate must be followed by a low surrogate".ToString(), escape));
+                        }
+
+                        this.index += 2;
+                        let low = this.ParseHex()?;
+
+                        if low < 0xDC00 || low > 0xDFFF {
+                            return Result<String, JsonError>::Err(this.ErrorAt("A high surrogate must be followed by a low surrogate".ToString(), escape));
+                        }
+
+                        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                    } else if code >= 0xDC00 && code <= 0xDFFF {
+                        return Result<String, JsonError>::Err(this.ErrorAt("Unpaired low surrogate".ToString(), escape));
+                    }
+
+                    result.PushCodePoint(code);
+                    continue;
+                },
+                _ => {
+                    return Result<String, JsonError>::Err(this.ErrorAt("Invalid escape sequence".ToString(), escape));
+                }
+            }
+
+            this.index += 1;
+        }
+
+        Result<String, JsonError>::Ok(result)
+    }
+
+    fn Digits(&mut this) -> usize {
+        let start = this.index;
+        while !this.AtEnd() && this.Peek() >= '0' && this.Peek() <= '9' { this.index += 1; }
+        this.index - start
+    }
+
+    fn ParseNumber(&mut this) -> Result<Json, JsonError> {
+        let start = this.index;
+        if this.Peek() == '-' { this.index += 1; }
+
+        if this.Peek() == '0' {
+            this.index += 1;
+
+            if this.Peek() >= '0' && this.Peek() <= '9' && !this.AtEnd() {
+                return this.Fail("Numbers must not have leading zeros".ToString());
+            }
+        } else if this.Digits() == 0 {
+            return this.Fail("Expected a digit".ToString());
+        }
+
+        if this.Peek() == '.' && !this.AtEnd() {
+            this.index += 1;
+            if this.Digits() == 0 { return this.Fail("Expected a digit after the decimal point".ToString()); }
+        }
+
+        if (this.Peek() == 'e' || this.Peek() == 'E') && !this.AtEnd() {
+            this.index += 1;
+            if (this.Peek() == '+' || this.Peek() == '-') && !this.AtEnd() { this.index += 1; }
+            if this.Digits() == 0 { return this.Fail("Expected a digit in the exponent".ToString()); }
+        }
+
+        let value = this.text.SubString(start, this.index - start).ToFloat().Unwrap();
+
+        if value == 1.0 / 0.0 || value == -1.0 / 0.0 {
+            return Result<Json, JsonError>::Err(this.ErrorAt("Number is out of range".ToString(), start));
+        }
+
+        Result<Json, JsonError>::Ok(Json::Number(value))
+    }
+}
+#[endif]

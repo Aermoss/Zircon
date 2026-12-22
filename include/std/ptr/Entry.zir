@@ -14,19 +14,19 @@
  * limitations under the License.
  */
 
-#[include "std/atom", "std/opt" : *]
+#[include "std/atom", "std/opt", "std/cmp", "std/hash", "std/str" : *]
 
 class SharedControlBlock<T> {
     pub ptr: *mut T,
-    pub strong: u64 = 1,
-    pub weak: u64 = 1;
+    pub strong: u32 = 1,
+    pub weak: u32 = 1;
 
     SharedControlBlock(&mut this, ptr: *mut T) {
         this.ptr = ptr;
     }
 }
 
-class Shared<T>: Equatable {
+class Shared<T>: Equatable, Hashable, Display {
     pub control: *mut SharedControlBlock<T> = null;
 
     Shared(&mut this) {}
@@ -37,17 +37,17 @@ class Shared<T>: Equatable {
 
     Shared(&mut this, control: *mut SharedControlBlock<T>) {
         if control == null { return; }
-        let mut count = AtomicLoad64(&control->strong);
+        let mut count = AtomicLoad32(&control->strong);
 
         loop {
             if count == 0 { return; }
 
-            if AtomicCompareExchangeBool64(&mut control->strong, count, count + 1) {
+            if AtomicCompareExchangeBool32(&mut control->strong, count, count + 1) {
                 this.control = control;
                 break;
             }
 
-            count = AtomicLoad64(&control->strong);
+            count = AtomicLoad32(&control->strong);
             AtomicPause();
         }
     }
@@ -63,11 +63,11 @@ class Shared<T>: Equatable {
     fn Release(&mut this) {
         if this.control == null { return; }
 
-        if AtomicFetchSub64(&mut this.control->strong, 1) == 1 {
+        if AtomicFetchSub32(&mut this.control->strong, 1) == 1 {
             delete this.control->ptr;
             this.control->ptr = null;
 
-            if AtomicFetchSub64(&mut this.control->weak, 1) == 1 {
+            if AtomicFetchSub32(&mut this.control->weak, 1) == 1 {
                 delete this.control;
             }
         }
@@ -84,15 +84,15 @@ class Shared<T>: Equatable {
         this.control->ptr
     }
 
-    pub fn StrongCount(&this) -> u64 {
+    pub fn StrongCount(&this) -> usize {
         if this.control == null { return 0; }
-        AtomicLoad64(&this.control->strong)
+        AtomicLoad32(&this.control->strong) as usize
     }
 
-    pub fn WeakCount(&this) -> u64 {
+    pub fn WeakCount(&this) -> usize {
         if this.control == null { return 0; }
-        let weak = AtomicLoad64(&this.control->weak);
-        if weak > 0 { weak - 1 } else { 0 }
+        let weak = AtomicLoad32(&this.control->weak);
+        if weak > 0 { (weak - 1) as usize } else { 0 }
     }
 
     pub fn Valid(&this) -> bool {
@@ -107,9 +107,20 @@ class Shared<T>: Equatable {
         &mut *this.Ptr()
     }
 
+    pub fn operator==(&this, other: &Shared<T>) -> bool where T: Equatable {
+        let (left, right) = (this.Ptr(), other.Ptr());
+        if left == null || right == null { return left == right; }
+        *left == *right
+    }
 
-    pub fn operator==(&this, other: &Shared<T>) -> bool {
-        this.Ptr() == other.Ptr()
+    pub fn Hash(&this, hasher: &mut Hasher) where T: Hashable {
+        hasher.Write(this.Valid() as HostUnsigned);
+        if this.Valid() { (*this.Ptr()).Hash(hasher); }
+    }
+
+    pub fn ToString(&this) -> String where T: Display {
+        if !this.Valid() { return "null".ToString(); }
+        (*this.Ptr()).ToString()
     }
 
     pub fn operator!=(&this, other: *T) -> bool {
@@ -123,7 +134,7 @@ class Shared<T>: Equatable {
     pub fn ToWeak(&this) -> Weak<T> {
         let mut result = Weak<T>();
         if this.control == null { return result; }
-        AtomicFetchAdd64(&mut this.control->weak, 1);
+        AtomicFetchAdd32(&mut this.control->weak, 1);
         result.control = this.control;
         result
     }
@@ -136,13 +147,13 @@ class Weak<T> {
 
     Weak(&mut this, shared: &Shared<T>) {
         if shared.control == null { return; }
-        AtomicFetchAdd64(&mut shared.control->weak, 1);
+        AtomicFetchAdd32(&mut shared.control->weak, 1);
         this.control = shared.control;
     }
 
     Weak(&mut this, control: *mut SharedControlBlock<T>) {
         if control == null { return; }
-        AtomicFetchAdd64(&mut control->weak, 1);
+        AtomicFetchAdd32(&mut control->weak, 1);
         this.control = control;
     }
 
@@ -157,7 +168,7 @@ class Weak<T> {
     fn Release(&mut this) {
         if this.control == null { return; }
 
-        if AtomicFetchSub64(&mut this.control->weak, 1) == 1 {
+        if AtomicFetchSub32(&mut this.control->weak, 1) == 1 {
             delete this.control;
         }
 
@@ -170,46 +181,131 @@ class Weak<T> {
 
     pub fn Expired(&this) -> bool {
         if this.control == null { return true; }
-        AtomicLoad64(&this.control->strong) == 0
+        AtomicLoad32(&this.control->strong) == 0
     }
 
     pub fn Lock(&this) -> Option<Shared<T>> {
         if this.control == null { return Option<Shared<T>>::None; }
-        let mut count = AtomicLoad64(&this.control->strong);
+        let mut count = AtomicLoad32(&this.control->strong);
 
         loop {
             if count == 0 {
                 return Option<Shared<T>>::None;
             }
 
-            if AtomicCompareExchangeBool64(&mut this.control->strong, count, count + 1) {
+            if AtomicCompareExchangeBool32(&mut this.control->strong, count, count + 1) {
                 let mut result = Shared<T>();
                 result.control = this.control;
                 return Option<Shared<T>>::Some(result);
             }
 
-            count = AtomicLoad64(&this.control->strong);
+            count = AtomicLoad32(&this.control->strong);
             AtomicPause();
         }
     }
 
-    pub fn StrongCount(&this) -> u64 {
+    pub fn StrongCount(&this) -> usize {
         if this.control == null { return 0; }
-        AtomicLoad64(&this.control->strong)
+        AtomicLoad32(&this.control->strong) as usize
     }
 
-    pub fn WeakCount(&this) -> u64 {
+    pub fn WeakCount(&this) -> usize {
         if this.control == null { return 0; }
-        let weak = AtomicLoad64(&this.control->weak);
-        if weak > 0 { weak - 1 } else { 0 }
+        let weak = AtomicLoad32(&this.control->weak);
+        if weak > 0 { (weak - 1) as usize } else { 0 }
     }
 
     pub fn operator=(&mut this, shared: &Shared<T>) -> &mut Weak<T> {
         if this.control == shared.control { return this; }
         this.Release();
         if shared.control == null { return this; }
-        AtomicFetchAdd64(&mut shared.control->weak, 1);
+        AtomicFetchAdd32(&mut shared.control->weak, 1);
         this.control = shared.control;
         this
+    }
+}
+
+class Unique<T>: Equatable, Hashable, Display {
+    ptr: *mut T = null;
+
+    Unique(&mut this) {}
+
+    Unique(&mut this, args...) {
+        this.ptr = new T(args...);
+    }
+
+    pub fn FromRaw(ptr: *mut T) -> Unique<T> {
+        let mut result = Unique<T>();
+        result.Reset(ptr);
+        result
+    }
+
+    ~Unique(&mut this) {
+        this.Clear();
+    }
+
+    pub fn Copy(&this) -> Unique<T> where T: Copyable {
+        if this.ptr == null { return Unique<T>(); }
+        Unique<T>::FromRaw(new T((*this.ptr).Copy()))
+    }
+
+    pub fn Valid(&this) -> bool {
+        this.ptr != null
+    }
+
+    pub fn Ptr(&this) -> *mut T {
+        this.ptr
+    }
+
+    pub fn Get(&this) -> Option<&T> {
+        if this.ptr == null { return Option<&T>::None; }
+        Option<&T>::Some(&*this.ptr)
+    }
+
+    pub fn Get(&mut this) -> Option<&mut T> {
+        if this.ptr == null { return Option<&mut T>::None; }
+        Option<&mut T>::Some(&mut *this.ptr)
+    }
+
+    pub fn Release(&mut this) -> *mut T {
+        let ptr = this.ptr;
+        this.ptr = null;
+        ptr
+    }
+
+    pub fn Reset(&mut this, ptr: *mut T) {
+        if ptr == this.ptr { return; }
+        this.Clear();
+        this.ptr = ptr;
+    }
+
+    pub fn Clear(&mut this) {
+        if this.ptr == null { return; }
+        let ptr = this.ptr;
+        this.ptr = null;
+        delete ptr;
+    }
+
+    pub fn operator->(&this) -> *mut T {
+        this.ptr
+    }
+
+    pub fn operator*(&this) -> &mut T {
+        &mut *this.ptr
+    }
+
+    pub fn operator==(&this, other: &Unique<T>) -> bool where T: Equatable {
+        if this.ptr == null || other.ptr == null { return this.ptr == other.ptr; }
+        *this.ptr == *other.ptr
+    }
+
+    pub fn Hash(&this, hasher: &mut Hasher) where T: Hashable {
+        hasher.Write((this.ptr != null) as HostUnsigned);
+        if this.ptr != null { (*this.ptr).Hash(hasher); }
+    }
+
+    pub fn ToString(&this) -> String where T: Display {
+        if this.ptr == null { return "null".ToString(); }
+        (*this.ptr).ToString()
     }
 }

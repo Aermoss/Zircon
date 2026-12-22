@@ -23,6 +23,7 @@ class MIRLowerer {
     bindings = Map<*HIRIdentifierPattern, *MIRValue>(),
     parameters = Map<*HIRDeclaration, *MIRValue>(),
     temporaries = Map<*HIRExpression, *MIRValue>(),
+    evaluated = Map<*HIRExpression, *MIRValue>(),
     namespaces = Vector<String>(),
     strings = Map<String, *MIRStaticDeclaration>(),
     vtables = Map<*HIRDeclaration, *mut MIRStaticDeclaration>(),
@@ -543,6 +544,7 @@ class MIRLowerer {
         }
 
         this.temporaries.Clear();
+        this.evaluated.Clear();
         this.parameters.Clear();
         this.bindings.Clear();
         this.initialization_places.Clear();
@@ -1286,7 +1288,7 @@ class MIRLowerer {
             let mut fresh = Set<HostUnsigned>();
 
             for case_value in arm_values[i] {
-                if !seen.Has(case_value) { fresh.Insert(case_value); }
+                if !seen.Contains(case_value) { fresh.Insert(case_value); }
             }
 
             if fresh.Empty() { continue; }
@@ -1443,7 +1445,7 @@ class MIRLowerer {
     }
 
     fn StringStatic(&mut this, value: &String) -> *MIRStaticDeclaration {
-        if this.strings.Has(&value) {
+        if this.strings.Contains(&value) {
             return this.strings[&value];
         }
 
@@ -1533,15 +1535,20 @@ class MIRLowerer {
     }
 
     fn LowerPlaceExpression(&mut this, expression: *HIRExpression) -> *MIRValue {
-        if !expression->shared && this.temporaries.Has(&expression) {
+        if !expression->shared && this.temporaries.Contains(&expression) {
             return this.temporaries[expression];
+        } else if this.evaluated.Contains(&expression) {
+            let alloca = this.builder.BuildAlloca("temporary".ToString(), this.LowerType(expression->_type));
+            this.builder.BuildStore(this.evaluated[expression], alloca);
+            this.Remember(expression, alloca);
+            return alloca;
         } else {
             match expression->kind {
                 HIRExpressionKind::BindingReference => {
                     let reference = expression as *HIRBindingReference;
                     let place = this.tracked_bindings.Get(&reference->binding, MIR_NO_PLACE);
 
-                    if place != MIR_NO_PLACE && !this.moved_references.Has(&expression) {
+                    if place != MIR_NO_PLACE && !this.moved_references.Contains(&expression) {
                         this.MarkInitialization(MIRInitializationEvent::Use, place, reference->node);
 
                         if reference->moving {
@@ -1557,7 +1564,7 @@ class MIRLowerer {
                     this.MarkEscape(declaration);
                     let place = this.tracked_parameters.Get(declaration as *HIRDeclaration, MIR_NO_PLACE);
 
-                    if place != MIR_NO_PLACE && !this.moved_references.Has(&expression) {
+                    if place != MIR_NO_PLACE && !this.moved_references.Contains(&expression) {
                         let reference = expression as *HIRDeclarationReference;
                         this.MarkInitialization(MIRInitializationEvent::Use, place, reference->node);
 
@@ -1567,8 +1574,10 @@ class MIRLowerer {
                         }
                     }
 
-                    if this.declarations.Has(&declaration) {
-                        return this.builder.ReferenceDeclaration(this.declarations[declaration]);
+                    if this.declarations.Contains(&declaration) {
+                        let lowered = this.declarations[declaration];
+                        if lowered->kind == MIRDeclarationKind::Constant { (lowered as *mut MIRConstantDeclaration)->referenced = true; }
+                        return this.builder.ReferenceDeclaration(lowered);
                     } else if declaration->kind == HIRDeclarationKind::Parameter && ((declaration as *HIRParameterDeclaration)->addressable || this.IsAggregate((declaration as *HIRParameterDeclaration)->_type)) {
                         return this.parameters.Get(&declaration, null);
                     }
@@ -1640,7 +1649,23 @@ class MIRLowerer {
         }
     }
 
+    fn EvaluateOnce(&mut this, expression: *HIRExpression) -> bool {
+        if this.IsAggregate(expression->_type) {
+            let place = this.LowerPlaceExpression(expression);
+            if place == null { return false; }
+            this.Remember(expression, place);
+        } else {
+            let value = this.LowerExpression(expression);
+            if value == null { return false; }
+            this.evaluated[expression] = value;
+        }
+
+        true
+    }
+
     fn LowerExpression(&mut this, expression: *HIRExpression) -> *MIRValue {
+        if this.evaluated.Contains(&expression) { return this.evaluated[expression]; }
+
         if expression->kind == HIRExpressionKind::DeclarationReference {
             let declaration = (expression as *HIRDeclarationReference)->declaration;
             this.MarkEscape(declaration);
@@ -1819,6 +1844,7 @@ class MIRLowerer {
     fn LowerAssignmentExpression(&mut this, assignment: *HIRAssignmentExpression) -> *MIRValue {
         let tracked = this.TrackedPlace(assignment->left);
         let node = if assignment->left->kind == HIRExpressionKind::BindingReference { (assignment->left as *HIRBindingReference)->node } else { null as *ASTNode };
+        if assignment->operand != null && !this.EvaluateOnce(assignment->operand) { return null; }
 
         if this.IsUndef(assignment->right) {
             if tracked != MIR_NO_PLACE {
@@ -1851,14 +1877,28 @@ class MIRLowerer {
             return this.UnitConstant();
         }
 
-        let place = this.LowerPlaceExpression(assignment->left);
-        let value = this.LowerExpression(assignment->right);
-        if place == null || value == null { return null; }
+        let mut value: *MIRValue = null;
 
-        if !assignment->initializing && assignment->drop != null {
-            this.LowerExpression(assignment->drop);
+        if assignment->operand == null {
+            value = this.LowerExpression(assignment->right);
+            if value == null { return null; }
         }
 
+        let place = this.LowerPlaceExpression(assignment->left);
+        if place == null { return null; }
+        this.Remember(assignment->left, place);
+
+        if value == null {
+            value = this.LowerExpression(assignment->right);
+        } else if !assignment->initializing && assignment->drop != null {
+            let target = assignment->drop->instance;
+            this.evaluated[target] = place;
+            this.LowerExpression(assignment->drop);
+            this.evaluated.Remove(&target);
+        }
+
+        this.temporaries.Remove(&assignment->left);
+        if value == null { return null; }
         this.builder.BuildStore(value, place);
         this.UnitConstant()
     }
@@ -1946,7 +1986,7 @@ class MIRLowerer {
             result->attributes.PushBack(this.ABIAttributes(&abi.parameters[i], parameters[i]));
         }
 
-        while !result->attributes.Empty() && result->attributes.Back().Empty() {
+        while !result->attributes.Empty() && result->attributes.Back().Unwrap().Empty() {
             result->attributes.PopBack();
         }
 
@@ -2047,7 +2087,7 @@ class MIRLowerer {
             parameters.PushBack(this.builder.BuildParameter('_' + String::FromInteger(i as HostUnsigned), i as u32, parameter_types[i]));
         }
 
-        if this.runtime_functions.Has(&name) { return this.runtime_functions[&name]; }
+        if this.runtime_functions.Contains(&name) { return this.runtime_functions[&name]; }
         let function = this.builder.BuildFunction(name.Copy(), parameters, _return, MIRDeclarationLinkage::External, false);
         this.runtime_functions[&name] = function;
         function
@@ -2903,21 +2943,82 @@ class MIRLowerer {
         condition
     }
 
+    fn BindingRoot(&this, identifier: *HIRIdentifierPattern) -> *HIRIdentifierPattern {
+        let mut root = identifier;
+
+        while root->canonical != null && root->canonical != root {
+            root = root->canonical;
+        }
+
+        root
+    }
+
+    fn BindOrPattern(&mut this, or: *HIROrPattern) {
+        if or->target == null || or->patterns.Length() == 1 {
+            for pattern in or->patterns {
+                this.BindPattern(pattern);
+            }
+
+            return;
+        }
+
+        let target = this.LowerPlaceExpression(or->target);
+        if target == null { return; }
+        let mut discarded = Vector<*HIRIdentifierPattern>();
+        or->CollectDiscarded(&mut discarded);
+
+        for identifier in discarded {
+            if identifier->moved && !this.tracked_bindings.Contains(&identifier) {
+                this.tracked_bindings[identifier] = this.TrackPlace(identifier->name.Copy(), false, identifier->_type, false);
+            }
+        }
+
+        let merge_block = this.builder.BuildBlock("or.merge".ToString());
+
+        for i in 0..or->patterns.Length() {
+            let alternative = or->patterns[i];
+
+            if i + 1 < or->patterns.Length() {
+                let condition = this.TestPattern(alternative, target);
+                if condition == null { return; }
+                let bind_block = this.builder.BuildBlock("or.bind".ToString());
+                let next_block = this.builder.BuildBlock("or.next".ToString());
+                this.builder.BuildConditionalBranch(condition, bind_block, next_block);
+                this.builder.SetCurrentBlock(bind_block);
+                this.BindPattern(alternative);
+                this.builder.BuildBranch(merge_block);
+                this.builder.SetCurrentBlock(next_block);
+            } else {
+                this.BindPattern(alternative);
+                this.builder.BuildBranch(merge_block);
+            }
+        }
+
+        this.builder.SetCurrentBlock(merge_block);
+    }
+
     fn BindPattern(&mut this, pattern: *HIRPattern) {
         match pattern->kind {
             HIRPatternKind::Identifier => {
                 let identifier = pattern as *HIRIdentifierPattern;
+                let root = this.BindingRoot(identifier);
                 let _type = this.LowerType(identifier->_type);
                 if _type == null { return; }
-                let alloca = this.builder.BuildAlloca(identifier->name.Copy(), _type);
+                let mut alloca = this.bindings.Get(&root, null);
+
+                if identifier->canonical == null || alloca == null {
+                    alloca = this.builder.BuildAlloca(root->name.Copy(), _type);
+                    this.bindings[root] = alloca;
+                }
+
                 this.bindings[identifier] = alloca;
 
                 if identifier->value == null {
-                    let mut place = this.tracked_bindings.Get(&identifier, MIR_NO_PLACE);
+                    let mut place = this.tracked_bindings.Get(&root, MIR_NO_PLACE);
 
                     if place == MIR_NO_PLACE {
                         place = this.TrackPlace(identifier->name.Copy(), false, identifier->_type, !identifier->mutable);
-                        this.tracked_bindings[identifier] = place;
+                        this.tracked_bindings[root] = place;
                     } else if this.initialization_places[place]->flag != null {
                         this.builder.BuildStore(this.builder.ConstantInteger(0, this.context.IntegerType(1)), this.initialization_places[place]->flag);
                     }
@@ -2926,22 +3027,22 @@ class MIRLowerer {
                 } else if !this.IsUndef(identifier->value) {
                     this.LowerExpressionTo(identifier->value, alloca);
 
-                    if identifier->moved {
-                        let mut place = this.tracked_bindings.Get(&identifier, MIR_NO_PLACE);
+                    if root->moved {
+                        let mut place = this.tracked_bindings.Get(&root, MIR_NO_PLACE);
 
                         if place == MIR_NO_PLACE {
                             place = this.TrackPlace(identifier->name.Copy(), false, identifier->_type, false);
-                            this.tracked_bindings[identifier] = place;
+                            this.tracked_bindings[root] = place;
                         }
 
                         this.MarkInitialized(place);
                     }
-                } else if identifier->moved {
-                    let mut place = this.tracked_bindings.Get(&identifier, MIR_NO_PLACE);
+                } else if root->moved {
+                    let mut place = this.tracked_bindings.Get(&root, MIR_NO_PLACE);
 
                     if place == MIR_NO_PLACE {
                         place = this.TrackPlace(identifier->name.Copy(), false, identifier->_type, false);
-                        this.tracked_bindings[identifier] = place;
+                        this.tracked_bindings[root] = place;
                     }
 
                     this.MarkInitialized(place);
@@ -2974,6 +3075,9 @@ class MIRLowerer {
                 let dereference = pattern as *HIRDereferencePattern;
                 this.BindPattern(dereference->binding);
                 this.BindPattern(dereference->pattern);
+            },
+            HIRPatternKind::Or => {
+                this.BindOrPattern(pattern as *HIROrPattern);
             },
             _ => {}
         }

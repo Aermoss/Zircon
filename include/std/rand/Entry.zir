@@ -1,0 +1,111 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#[include "std/vec", "std/opt", "std/time" : *]
+
+fn SplitMix32(state: &mut u32) -> u32 {
+    state += 0x9e3779b9;
+    let mut value = state;
+    value = (value ^ (value >> 16)) * 0x85ebca6b;
+    value = (value ^ (value >> 13)) * 0xc2b2ae35;
+    value ^ (value >> 16)
+}
+
+class Random {
+    s0: u32,
+    s1: u32,
+    s2: u32,
+    s3: u32;
+
+    Random(&mut this, seed: u32) {
+        let mut state = seed;
+        this.s0 = SplitMix32(&mut state);
+        this.s1 = SplitMix32(&mut state);
+        this.s2 = SplitMix32(&mut state);
+        this.s3 = SplitMix32(&mut state);
+    }
+
+    pub fn FromClock() -> Random {
+#[if TRIGLAV]
+        Random(Instant::Now().ElapsedMilliseconds() ^ 0x9e3779b9)
+#[else]
+        Random(SystemTime::Now().UnixMilliseconds() as u32 ^ 0x9e3779b9)
+#[endif]
+    }
+
+    pub fn NextU32(&mut this) -> u32 {
+        let scrambled = this.s1 * 5;
+        let result = ((scrambled << 7) | (scrambled >> 25)) * 9;
+        let shifted = this.s1 << 9;
+        this.s2 ^= this.s0;
+        this.s3 ^= this.s1;
+        this.s1 ^= this.s2;
+        this.s0 ^= this.s3;
+        this.s2 ^= shifted;
+        this.s3 = (this.s3 << 11) | (this.s3 >> 21);
+        result
+    }
+
+    pub fn Next(&mut this, bound: u32) -> u32 {
+        if bound == 0 { return 0; }
+        let threshold = (0xFFFFFFFF - bound + 1) % bound;
+
+        loop {
+            let value = this.NextU32();
+            if value >= threshold { return value % bound; }
+        }
+    }
+
+    pub fn Range(&mut this, low: i32, high: i32) -> i32 {
+        if high <= low { return low; }
+        low + this.Next((high - low) as u32) as i32
+    }
+
+    pub fn NextBool(&mut this) -> bool {
+        (this.NextU32() >> 31) == 1
+    }
+
+#[if !SVAROG]
+    pub fn NextU64(&mut this) -> u64 {
+        let high = this.NextU32() as u64;
+        (high << 32) | this.NextU32() as u64
+    }
+
+    pub fn NextFloat(&mut this) -> f32 {
+        (this.NextU32() >> 8) as f32 * (1.0 / 16777216.0)
+    }
+
+    pub fn NextDouble(&mut this) -> f64 {
+        (this.NextU64() >> 11) as f64 * (1.0 / 9007199254740992.0)
+    }
+#[endif]
+
+    pub fn Shuffle<T>(&mut this, items: &mut Vector<T>) {
+        let data = items.Data();
+        let mut i = items.Length();
+
+        while i > 1 {
+            let j = this.Next(i as u32) as usize;
+            i -= 1;
+
+            if i != j {
+                let value = take(data + i);
+                construct(data + i, take(data + j));
+                construct(data + j, value);
+            }
+        }
+    }
+}

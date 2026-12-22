@@ -1,0 +1,1142 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#[include "std/cmp", "std/str", "std/vec", "std/opt", "std/res", "std/map" : *]
+
+#[if !SVAROG]
+class TomlError: Display {
+    pub message: String,
+    pub line: usize,
+    pub column: usize;
+
+    TomlError(&mut this, message: String, line: usize, column: usize) {
+        (this.message, this.line, this.column) = (message, line, column);
+    }
+
+    pub fn ToString(&this) -> String {
+        this.message + " at line " + this.line.ToString() + ", column " + this.column.ToString() + "."
+    }
+}
+
+class TomlDateTime: Display, Equatable {
+    pub year: i32,
+    pub month: i32,
+    pub day: i32,
+    pub hour: i32,
+    pub minute: i32,
+    pub second: i32,
+    pub nanosecond: i32,
+    pub offset: Option<i32>,
+    pub has_date: bool,
+    pub has_time: bool;
+
+    TomlDateTime(&mut this, date: (i32, i32, i32), time: (i32, i32, i32, i32), offset: Option<i32>, has_date: bool, has_time: bool) {
+        (this.year, this.month, this.day) = date;
+        (this.hour, this.minute, this.second, this.nanosecond) = time;
+        (this.offset, this.has_date, this.has_time) = (offset, has_date, has_time);
+    }
+
+    pub fn IsLocal(&this) -> bool {
+        this.offset.IsNone()
+    }
+
+    pub fn ToString(&this) -> String {
+        let mut result = String();
+
+        if this.has_date {
+            TomlPad(&mut result, this.year, 4);
+            result += '-';
+            TomlPad(&mut result, this.month, 2);
+            result += '-';
+            TomlPad(&mut result, this.day, 2);
+            if this.has_time { result += 'T'; }
+        }
+
+        if this.has_time {
+            TomlPad(&mut result, this.hour, 2);
+            result += ':';
+            TomlPad(&mut result, this.minute, 2);
+            result += ':';
+            TomlPad(&mut result, this.second, 2);
+
+            if this.nanosecond != 0 {
+                let (mut digits, mut fraction) = (9, this.nanosecond);
+
+                while fraction % 10 == 0 {
+                    (digits, fraction) = (digits - 1, fraction / 10);
+                }
+
+                result += '.';
+                TomlPad(&mut result, fraction, digits);
+            }
+        }
+
+        match this.offset {
+            Option<i32>::Some(minutes) => {
+                if minutes == 0 {
+                    result += 'Z';
+                } else {
+                    result += if minutes < 0 { '-' } else { '+' };
+                    let magnitude = if minutes < 0 { -minutes } else { minutes };
+                    TomlPad(&mut result, magnitude / 60, 2);
+                    result += ':';
+                    TomlPad(&mut result, magnitude % 60, 2);
+                }
+            },
+            Option<i32>::None => {}
+        }
+
+        result
+    }
+}
+
+fn TomlPad(result: &mut String, value: i32, width: i32) {
+    let text = value.ToString();
+    for _ in (text.Length() as i32)..width { result += '0'; }
+    result += text;
+}
+
+enum Toml: Display, Equatable {
+    Text(String), Integer(i64), Float(f64), Bool(bool), DateTime(TomlDateTime), Array(Vector<Toml>), Table(Map<String, Toml>);
+
+    pub fn Parse(text: &String) -> Result<Toml, TomlError> {
+        TomlParser(text).ParseDocument()
+    }
+
+    pub fn Parse(text: *i8) -> Result<Toml, TomlError> {
+        Toml::Parse(&text.ToString())
+    }
+
+    pub fn IsText(&this) -> bool { match this { Toml::Text(_) => true, _ => false } }
+    pub fn IsInteger(&this) -> bool { match this { Toml::Integer(_) => true, _ => false } }
+    pub fn IsFloat(&this) -> bool { match this { Toml::Float(_) => true, _ => false } }
+    pub fn IsBool(&this) -> bool { match this { Toml::Bool(_) => true, _ => false } }
+    pub fn IsDateTime(&this) -> bool { match this { Toml::DateTime(_) => true, _ => false } }
+    pub fn IsArray(&this) -> bool { match this { Toml::Array(_) => true, _ => false } }
+    pub fn IsTable(&this) -> bool { match this { Toml::Table(_) => true, _ => false } }
+
+    pub fn AsText(&this) -> Option<&String> {
+        match this { Toml::Text(value) => Option<&String>::Some(value), _ => Option<&String>::None }
+    }
+
+    pub fn AsInteger(&this) -> Option<i64> {
+        match this { Toml::Integer(value) => Option<i64>::Some(value), _ => Option<i64>::None }
+    }
+
+    pub fn AsFloat(&this) -> Option<f64> {
+        match this { Toml::Float(value) => Option<f64>::Some(value), _ => Option<f64>::None }
+    }
+
+    pub fn AsBool(&this) -> Option<bool> {
+        match this { Toml::Bool(value) => Option<bool>::Some(value), _ => Option<bool>::None }
+    }
+
+    pub fn AsDateTime(&this) -> Option<&TomlDateTime> {
+        match this { Toml::DateTime(value) => Option<&TomlDateTime>::Some(value), _ => Option<&TomlDateTime>::None }
+    }
+
+    pub fn AsArray(&this) -> Option<&Vector<Toml>> {
+        match this { Toml::Array(items) => Option<&Vector<Toml>>::Some(items), _ => Option<&Vector<Toml>>::None }
+    }
+
+    pub fn AsArray(&mut this) -> Option<&mut Vector<Toml>> {
+        match this { Toml::Array(items) => Option<&mut Vector<Toml>>::Some(items), _ => Option<&mut Vector<Toml>>::None }
+    }
+
+    pub fn AsTable(&this) -> Option<&Map<String, Toml>> {
+        match this { Toml::Table(fields) => Option<&Map<String, Toml>>::Some(fields), _ => Option<&Map<String, Toml>>::None }
+    }
+
+    pub fn AsTable(&mut this) -> Option<&mut Map<String, Toml>> {
+        match this { Toml::Table(fields) => Option<&mut Map<String, Toml>>::Some(fields), _ => Option<&mut Map<String, Toml>>::None }
+    }
+
+    pub fn Get(&this, key: &String) -> Option<&Toml> {
+        match this { Toml::Table(fields) => fields.Get(key), _ => Option<&Toml>::None }
+    }
+
+    pub fn Get(&this, key: *i8) -> Option<&Toml> {
+        this.Get(&key.ToString())
+    }
+
+    pub fn Get(&mut this, key: &String) -> Option<&mut Toml> {
+        match this { Toml::Table(fields) => fields.Get(key), _ => Option<&mut Toml>::None }
+    }
+
+    pub fn Get(&mut this, key: *i8) -> Option<&mut Toml> {
+        this.Get(&key.ToString())
+    }
+
+    pub fn At(&this, index: usize) -> Option<&Toml> {
+        match this {
+            Toml::Array(items) if index < items.Length() => Option<&Toml>::Some(&items[index]),
+            _ => Option<&Toml>::None
+        }
+    }
+
+    pub fn Length(&this) -> usize {
+        match this { Toml::Array(items) => items.Length(), Toml::Table(fields) => fields.Length(), _ => 0 }
+    }
+
+    pub fn ToString(&this) -> String {
+        let mut result = String();
+        TomlWriteValue(&mut result, this);
+        result
+    }
+
+    pub fn ToDocument(&this) -> String {
+        let mut result = String();
+
+        match this {
+            Toml::Table(fields) => TomlWriteTable(&mut result, fields, &Vector<String>()),
+            _ => TomlWriteValue(&mut result, this)
+        }
+
+        result
+    }
+
+    pub fn operator==(&this, other: &Toml) -> bool {
+        match (this, other) {
+            (Toml::Text(left), Toml::Text(right)) => left == right,
+            (Toml::Integer(left), Toml::Integer(right)) => left == right,
+            (Toml::Float(left), Toml::Float(right)) => left == right || (left != left && right != right),
+            (Toml::Bool(left), Toml::Bool(right)) => left == right,
+            (Toml::DateTime(left), Toml::DateTime(right)) => left == right,
+            (Toml::Array(left), Toml::Array(right)) => left == right,
+            (Toml::Table(left), Toml::Table(right)) => left == right,
+            _ => false
+        }
+    }
+}
+
+fn TomlIsBareKey(key: &String) -> bool {
+    if key.Empty() { return false; }
+
+    for i in 0..key.Length() {
+        let character = key[i];
+        if !((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || (character >= '0' && character <= '9') || character == '_' || character == '-') { return false; }
+    }
+
+    true
+}
+
+fn TomlWriteText(result: &mut String, text: &String) {
+    let digits = "0123456789ABCDEF";
+    result += '"';
+
+    for character in text {
+        if character == '"' {
+            result += "\\\"";
+        } else if character == '\\' {
+            result += "\\\\";
+        } else if character == '\n' {
+            result += "\\n";
+        } else if character == '\r' {
+            result += "\\r";
+        } else if character == '\t' {
+            result += "\\t";
+        } else if character == '\b' {
+            result += "\\b";
+        } else if character == '\f' {
+            result += "\\f";
+        } else if (character >= 0 && character < ' ') || character == 127 {
+            result += "\\u00";
+            result += digits[(character >> 4) as usize];
+            result += digits[(character & 15) as usize];
+        } else {
+            result += character;
+        }
+    }
+
+    result += '"';
+}
+
+fn TomlWriteKey(result: &mut String, key: &String) {
+    if TomlIsBareKey(key) { result += key; } else { TomlWriteText(result, key); }
+}
+
+fn TomlWriteValue(result: &mut String, value: &Toml) {
+    match value {
+        Toml::Text(text) => TomlWriteText(result, text),
+        Toml::Integer(number) => { result += String::FromInteger(number as HostSigned); },
+        Toml::Float(number) => { result += String::FromFloat(number); },
+        Toml::Bool(flag) => { result += if flag { "true" } else { "false" }; },
+        Toml::DateTime(moment) => { result += moment.ToString(); },
+        Toml::Array(items) => {
+            result += '[';
+
+            for i in 0..items.Length() {
+                if i > 0 { result += ", "; }
+                TomlWriteValue(result, &items[i]);
+            }
+
+            result += ']';
+        },
+        Toml::Table(fields) => {
+            if fields.Empty() {
+                result += "{}";
+                return;
+            }
+
+            result += "{ ";
+            let mut first = true;
+
+            for (key, item) in fields {
+                if !first { result += ", "; }
+                first = false;
+                TomlWriteKey(result, key);
+                result += " = ";
+                TomlWriteValue(result, item);
+            }
+
+            result += " }";
+        }
+    }
+}
+
+fn TomlIsTableArray(value: &Toml) -> bool {
+    match value {
+        Toml::Array(items) => {
+            if items.Empty() { return false; }
+
+            for item in items {
+                if !item.IsTable() { return false; }
+            }
+
+            true
+        },
+        _ => false
+    }
+}
+
+fn TomlWriteHeader(result: &mut String, path: &Vector<String>, array: bool) {
+    if !result.Empty() { result += '\n'; }
+    result += if array { "[[" } else { "[" };
+
+    for i in 0..path.Length() {
+        if i > 0 { result += '.'; }
+        TomlWriteKey(result, &path[i]);
+    }
+
+    result += if array { "]]\n" } else { "]\n" };
+}
+
+fn TomlWriteTable(result: &mut String, fields: &Map<String, Toml>, path: &Vector<String>) {
+    for (key, value) in fields {
+        if value.IsTable() || TomlIsTableArray(value) { continue; }
+        TomlWriteKey(result, key);
+        result += " = ";
+        TomlWriteValue(result, value);
+        result += '\n';
+    }
+
+    for (key, value) in fields {
+        let mut nested = path.Copy();
+        nested.PushBack(key.Copy());
+
+        if TomlIsTableArray(value) {
+            for item in value.AsArray().Unwrap() {
+                TomlWriteHeader(result, &nested, true);
+                TomlWriteTable(result, item.AsTable().Unwrap(), &nested);
+            }
+        } else if let Toml::Table(inner) = value {
+            let mut simple = inner.Empty();
+
+            for (_, entry) in inner {
+                if !entry.IsTable() && !TomlIsTableArray(entry) { simple = true; }
+            }
+
+            if simple { TomlWriteHeader(result, &nested, false); }
+            TomlWriteTable(result, inner, &nested);
+        }
+    }
+}
+
+class TomlMeta {
+    pub kind: u8,
+    pub children = Map<String, TomlMeta>(),
+    pub items = Vector<TomlMeta>();
+
+    TomlMeta(&mut this, kind: u8) {
+        this.kind = kind;
+    }
+}
+
+const TOML_VALUE: u8 = 0;
+const TOML_IMPLICIT: u8 = 1;
+const TOML_EXPLICIT: u8 = 2;
+const TOML_DOTTED: u8 = 3;
+const TOML_TABLES: u8 = 4;
+
+fn TomlKeyName(path: &Vector<String>, keys: &Vector<String>, end: usize) -> String {
+    let mut result = String();
+
+    for i in 0..(end + 1) {
+        if i > 0 { result += '.'; }
+        TomlWriteKey(&mut result, if i < path.Length() { &path[i] } else { &keys[i - path.Length()] });
+    }
+
+    result
+}
+
+fn TomlEnter(table: &mut Map<String, Toml>, meta: &mut TomlMeta, path: &Vector<String>, keys: &Vector<String>, index: usize, value: Option<Toml>, header: u8) -> Result<(), String> {
+    let total = path.Length() + keys.Length();
+    let key = if index < path.Length() { path[index].Copy() } else { keys[index - path.Length()].Copy() };
+    let exists = table.Contains(&key);
+
+    if index + 1 == total {
+        if header == 0 {
+            if exists { return Result<(), String>::Err("Key '" + TomlKeyName(path, keys, index) + "' is already defined"); }
+            table.Insert(key.Copy(), value.Unwrap());
+            meta.children.Insert(key, TomlMeta(TOML_VALUE));
+            return Result<(), String>::Ok(());
+        }
+
+        if header == 1 {
+            if !exists {
+                table.Insert(key.Copy(), Toml::Table(Map<String, Toml>()));
+                meta.children.Insert(key, TomlMeta(TOML_EXPLICIT));
+                return Result<(), String>::Ok(());
+            }
+
+            let child = meta.children.Get(&key).Unwrap();
+
+            if child.kind == TOML_IMPLICIT {
+                child.kind = TOML_EXPLICIT;
+                return Result<(), String>::Ok(());
+            }
+
+            let reason = if child.kind == TOML_VALUE { "' is already defined as a value" } else if child.kind == TOML_TABLES { "' is already defined as an array of tables" } else { "' is already defined" };
+            return Result<(), String>::Err("Table '" + TomlKeyName(path, keys, index) + reason);
+        }
+
+        if !exists {
+            let mut items = Vector<Toml>();
+            items.PushBack(Toml::Table(Map<String, Toml>()));
+            table.Insert(key.Copy(), Toml::Array(items));
+            let mut child = TomlMeta(TOML_TABLES);
+            child.items.PushBack(TomlMeta(TOML_EXPLICIT));
+            meta.children.Insert(key, child);
+            return Result<(), String>::Ok(());
+        }
+
+        let child = meta.children.Get(&key).Unwrap();
+
+        if child.kind != TOML_TABLES {
+            return Result<(), String>::Err("Cannot append to '" + TomlKeyName(path, keys, index) + "', it is not an array of tables");
+        }
+
+        table.Get(&key).Unwrap().AsArray().Unwrap().PushBack(Toml::Table(Map<String, Toml>()));
+        child.items.PushBack(TomlMeta(TOML_EXPLICIT));
+        return Result<(), String>::Ok(());
+    }
+
+    let dotted = index >= path.Length();
+
+    if !exists {
+        table.Insert(key.Copy(), Toml::Table(Map<String, Toml>()));
+        meta.children.Insert(key.Copy(), TomlMeta(if dotted { TOML_DOTTED } else { TOML_IMPLICIT }));
+    }
+
+    let child = meta.children.Get(&key).Unwrap();
+
+    if dotted && child.kind != TOML_DOTTED {
+        let reason = if child.kind == TOML_VALUE { "', it is not a table" } else { "', it is defined by a table header" };
+        return Result<(), String>::Err("Cannot add keys to '" + TomlKeyName(path, keys, index) + reason);
+    }
+
+    if child.kind == TOML_VALUE {
+        return Result<(), String>::Err("Key '" + TomlKeyName(path, keys, index) + "' is not a table");
+    }
+
+    let next = table.Get(&key).Unwrap();
+
+    if child.kind == TOML_TABLES {
+        return TomlEnter(next.AsArray().Unwrap().Back().Unwrap().AsTable().Unwrap(), child.items.Back().Unwrap(), path, keys, index + 1, value, header);
+    }
+
+    TomlEnter(next.AsTable().Unwrap(), child, path, keys, index + 1, value, header)
+}
+
+class TomlParser {
+    text: String,
+    index: usize = 0,
+    depth: usize = 0,
+    root = Map<String, Toml>(),
+    meta = TomlMeta(TOML_EXPLICIT),
+    header = Vector<String>();
+
+    TomlParser(&mut this, text: &String) {
+        this.text = text.Copy();
+    }
+
+    fn ErrorAt(&this, message: String, index: usize) -> TomlError {
+        let (mut line, mut column): (usize, usize) = (1, 1);
+
+        for i in 0..index {
+            if this.text[i] == '\n' {
+                (line, column) = (line + 1, 1);
+            } else if (this.text[i] as u8 & 0xC0) != 0x80 {
+                column += 1;
+            }
+        }
+
+        TomlError(message, line, column)
+    }
+
+    fn Error(&this, message: String) -> TomlError {
+        this.ErrorAt(message, this.index)
+    }
+
+    fn AtEnd(&this) -> bool {
+        this.index >= this.text.Length()
+    }
+
+    fn Peek(&this) -> i8 {
+        if this.AtEnd() { '\0' } else { this.text[this.index] }
+    }
+
+    fn PeekAt(&this, offset: usize) -> i8 {
+        if this.index + offset >= this.text.Length() { '\0' } else { this.text[this.index + offset] }
+    }
+
+    fn Unexpected(&this) -> TomlError {
+        if this.AtEnd() { return this.Error("Unexpected end of input".ToString()); }
+        let character = this.Peek();
+        if character == '\n' || character == '\r' { return this.Error("Unexpected end of line".ToString()); }
+        if character >= ' ' && character < 127 { this.Error("Unexpected character '" + character.ToString() + "'") } else { this.Error("Unexpected byte " + (character as u8).ToString()) }
+    }
+
+    fn SkipBlank(&mut this) {
+        while !this.AtEnd() && (this.Peek() == ' ' || this.Peek() == '\t') { this.index += 1; }
+    }
+
+    fn IsNewline(&this) -> bool {
+        !this.AtEnd() && (this.Peek() == '\n' || (this.Peek() == '\r' && this.PeekAt(1) == '\n'))
+    }
+
+    fn SkipNewline(&mut this) {
+        this.index += if this.Peek() == '\r' { 2 } else { 1 };
+    }
+
+    fn SkipComment(&mut this) -> Result<(), TomlError> {
+        if this.AtEnd() || this.Peek() != '#' { return Result<(), TomlError>::Ok(()); }
+
+        while !this.AtEnd() && !this.IsNewline() {
+            let character = this.Peek();
+
+            if (character >= 0 && character < ' ' && character != '\t') || character == 127 {
+                return Result<(), TomlError>::Err(this.Error("Control characters are not allowed in comments".ToString()));
+            }
+
+            this.index += 1;
+        }
+
+        Result<(), TomlError>::Ok(())
+    }
+
+    fn EndLine(&mut this) -> Result<(), TomlError> {
+        this.SkipBlank();
+        this.SkipComment()?;
+
+        if this.AtEnd() { return Result<(), TomlError>::Ok(()); }
+
+        if !this.IsNewline() {
+            return Result<(), TomlError>::Err(if this.Peek() == '\r' { this.Error("A carriage return must be followed by a line feed".ToString()) } else { this.Error("Expected the end of the line".ToString()) });
+        }
+
+        this.SkipNewline();
+        Result<(), TomlError>::Ok(())
+    }
+
+    fn SkipSpace(&mut this) -> Result<(), TomlError> {
+        loop {
+            this.SkipBlank();
+            this.SkipComment()?;
+
+            if this.IsNewline() {
+                this.SkipNewline();
+            } else {
+                break;
+            }
+        }
+
+        Result<(), TomlError>::Ok(())
+    }
+
+    pub fn ParseDocument(&mut this) -> Result<Toml, TomlError> {
+        let valid = this.text.ValidUtf8Length();
+
+        if valid != this.text.Length() {
+            return Result<Toml, TomlError>::Err(this.ErrorAt("Invalid UTF-8".ToString(), valid));
+        }
+
+        if this.text.StartsWith("\xef\xbb\xbf") { this.index = 3; }
+
+        loop {
+            this.SkipBlank();
+            if this.AtEnd() { break; }
+
+            if this.Peek() == '#' {
+                this.EndLine()?;
+            } else if this.IsNewline() {
+                this.SkipNewline();
+            } else if this.Peek() == '[' {
+                this.ParseHeader()?;
+            } else {
+                this.ParseKeyValue()?;
+            }
+        }
+
+        let mut root = Map<String, Toml>();
+        root.Swap(&mut this.root);
+        Result<Toml, TomlError>::Ok(Toml::Table(root))
+    }
+
+    fn ParseHeader(&mut this) -> Result<(), TomlError> {
+        let start = this.index;
+        let array = this.PeekAt(1) == '[';
+        this.index += if array { 2 } else { 1 };
+        this.SkipBlank();
+        let path = this.ParseKey()?;
+        this.SkipBlank();
+
+        if this.Peek() != ']' || (array && this.PeekAt(1) != ']') {
+            return Result<(), TomlError>::Err(if array { this.Error("Expected ']]' to close the array of tables header".ToString()) } else { this.Error("Expected ']' to close the table header".ToString()) });
+        }
+
+        this.index += if array { 2 } else { 1 };
+
+        if let Result<(), String>::Err(message) = TomlEnter(&mut this.root, &mut this.meta, &path, &Vector<String>(), 0, Option<Toml>::None, if array { 2 } else { 1 }) { return Result<(), TomlError>::Err(this.ErrorAt(message, start)); }
+
+        this.header = path;
+        this.EndLine()
+    }
+
+    fn ParseKeyValue(&mut this) -> Result<(), TomlError> {
+        let start = this.index;
+        let keys = this.ParseKey()?;
+        this.SkipBlank();
+
+        if this.AtEnd() || this.Peek() != '=' {
+            return Result<(), TomlError>::Err(this.Error("Expected '=' after the key".ToString()));
+        }
+
+        this.index += 1;
+        this.SkipBlank();
+        this.depth = this.header.Length() + keys.Length();
+        let value = this.ParseValue()?;
+        this.depth = 0;
+
+        if let Result<(), String>::Err(message) = TomlEnter(&mut this.root, &mut this.meta, &this.header, &keys, 0, Option<Toml>::Some(value), 0) { return Result<(), TomlError>::Err(this.ErrorAt(message, start)); }
+
+        this.EndLine()
+    }
+
+    fn IsBareCharacter(character: i8) -> bool {
+        (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || (character >= '0' && character <= '9') || character == '_' || character == '-'
+    }
+
+    fn ParseKey(&mut this) -> Result<Vector<String>, TomlError> {
+        let mut keys = Vector<String>();
+
+        loop {
+            let character = this.Peek();
+
+            if !this.AtEnd() && (character == '"' || character == '\'') {
+                if this.PeekAt(1) == character && this.PeekAt(2) == character {
+                    return Result<Vector<String>, TomlError>::Err(this.Error("Multi-line strings cannot be keys".ToString()));
+                }
+
+                keys.PushBack(if character == '"' { this.ParseBasicText()? } else { this.ParseLiteralText()? });
+            } else {
+                let start = this.index;
+                while !this.AtEnd() && TomlParser::IsBareCharacter(this.Peek()) { this.index += 1; }
+
+                if start == this.index {
+                    return Result<Vector<String>, TomlError>::Err(if this.AtEnd() || this.IsNewline() || this.Peek() == '=' { this.Error("Expected a key".ToString()) } else { this.Unexpected() });
+                }
+
+                keys.PushBack(this.text.SubString(start, this.index - start));
+            }
+
+            this.SkipBlank();
+
+            if this.depth + keys.Length() > 512 {
+                return Result<Vector<String>, TomlError>::Err(this.Error("Nesting is deeper than 512 levels".ToString()));
+            }
+
+            if this.AtEnd() || this.Peek() != '.' { break; }
+            this.index += 1;
+            this.SkipBlank();
+        }
+
+        Result<Vector<String>, TomlError>::Ok(keys)
+    }
+
+    fn ParseValue(&mut this) -> Result<Toml, TomlError> {
+        if this.AtEnd() || this.IsNewline() { return Result<Toml, TomlError>::Err(this.Error("Expected a value".ToString())); }
+        let character = this.Peek();
+
+        if character == '"' {
+            let text = if this.PeekAt(1) == '"' && this.PeekAt(2) == '"' { this.ParseMultilineText('"')? } else { this.ParseBasicText()? };
+            return Result<Toml, TomlError>::Ok(Toml::Text(text));
+        }
+
+        if character == '\'' {
+            let text = if this.PeekAt(1) == '\'' && this.PeekAt(2) == '\'' { this.ParseMultilineText('\'')? } else { this.ParseLiteralText()? };
+            return Result<Toml, TomlError>::Ok(Toml::Text(text));
+        }
+
+        if character == '[' { return this.ParseArray(); }
+        if character == '{' { return this.ParseInlineTable(); }
+        this.ParseScalar()
+    }
+
+    fn Enter(&mut this) -> Result<(), TomlError> {
+        if this.depth >= 512 {
+            return Result<(), TomlError>::Err(this.Error("Nesting is deeper than 512 levels".ToString()));
+        }
+
+        (this.depth, this.index) = (this.depth + 1, this.index + 1);
+        Result<(), TomlError>::Ok(())
+    }
+
+    fn ParseArray(&mut this) -> Result<Toml, TomlError> {
+        let start = this.index;
+        this.Enter()?;
+        let mut items = Vector<Toml>();
+
+        loop {
+            this.SkipSpace()?;
+            if !this.AtEnd() && this.Peek() == ']' { break; }
+            items.PushBack(this.ParseValue()?);
+            this.SkipSpace()?;
+
+            if this.AtEnd() {
+                return Result<Toml, TomlError>::Err(this.ErrorAt("Unterminated array".ToString(), start));
+            } else if this.Peek() == ',' {
+                this.index += 1;
+            } else if this.Peek() != ']' {
+                return Result<Toml, TomlError>::Err(this.Error("Expected ',' or ']' in the array".ToString()));
+            }
+        }
+
+        (this.depth, this.index) = (this.depth - 1, this.index + 1);
+        Result<Toml, TomlError>::Ok(Toml::Array(items))
+    }
+
+    fn ParseInlineTable(&mut this) -> Result<Toml, TomlError> {
+        let open = this.index;
+        this.Enter()?;
+        let (mut fields, mut meta) = (Map<String, Toml>(), TomlMeta(TOML_EXPLICIT));
+        this.SkipBlank();
+
+        if !this.AtEnd() && this.Peek() == '}' {
+            (this.depth, this.index) = (this.depth - 1, this.index + 1);
+            return Result<Toml, TomlError>::Ok(Toml::Table(fields));
+        }
+
+        loop {
+            this.SkipBlank();
+            let start = this.index;
+            let keys = this.ParseKey()?;
+            this.SkipBlank();
+
+            if this.AtEnd() || this.Peek() != '=' {
+                return Result<Toml, TomlError>::Err(this.Error("Expected '=' after the key".ToString()));
+            }
+
+            this.index += 1;
+            this.SkipBlank();
+            this.depth += keys.Length() - 1;
+            let value = this.ParseValue()?;
+            this.depth -= keys.Length() - 1;
+
+            if let Result<(), String>::Err(message) = TomlEnter(&mut fields, &mut meta, &Vector<String>(), &keys, 0, Option<Toml>::Some(value), 0) { return Result<Toml, TomlError>::Err(this.ErrorAt(message, start)); }
+
+            this.SkipBlank();
+
+            if this.AtEnd() {
+                return Result<Toml, TomlError>::Err(this.ErrorAt("Unterminated inline table".ToString(), open));
+            } else if this.Peek() == ',' {
+                this.index += 1;
+                this.SkipBlank();
+
+                if !this.AtEnd() && this.Peek() == '}' {
+                    return Result<Toml, TomlError>::Err(this.Error("Inline tables cannot have a trailing comma".ToString()));
+                }
+            } else if this.Peek() == '}' {
+                break;
+            } else {
+                return Result<Toml, TomlError>::Err(if this.IsNewline() { this.Error("Inline tables must be on a single line".ToString()) } else { this.Error("Expected ',' or '}' in the inline table".ToString()) });
+            }
+        }
+
+        (this.depth, this.index) = (this.depth - 1, this.index + 1);
+        Result<Toml, TomlError>::Ok(Toml::Table(fields))
+    }
+
+    fn CheckCharacter(&this, multiline: bool) -> Result<(), TomlError> {
+        let character = this.Peek();
+
+        if character == '\r' && this.PeekAt(1) != '\n' {
+            return Result<(), TomlError>::Err(this.Error("A carriage return must be followed by a line feed".ToString()));
+        }
+
+        if (character == '\n' || character == '\r') && !multiline {
+            return Result<(), TomlError>::Err(this.Error("Unterminated string".ToString()));
+        }
+
+        if (character >= 0 && character < ' ' && character != '\t' && character != '\n' && character != '\r') || character == 127 {
+            return Result<(), TomlError>::Err(this.Error("Control characters must be escaped in strings".ToString()));
+        }
+
+        Result<(), TomlError>::Ok(())
+    }
+
+    fn ParseHex(&mut this, count: usize, escape: usize) -> Result<u32, TomlError> {
+        let mut value: u32 = 0;
+
+        for _ in 0..count {
+            let character = this.Peek();
+
+            let digit: u32 = if this.AtEnd() {
+                return Result<u32, TomlError>::Err(this.ErrorAt("Expected " + count.ToString() + " hexadecimal digits in the Unicode escape", escape));
+            } else if character >= '0' && character <= '9' {
+                (character - '0') as u32
+            } else if character >= 'a' && character <= 'f' {
+                (character - 'a' + 10) as u32
+            } else if character >= 'A' && character <= 'F' {
+                (character - 'A' + 10) as u32
+            } else {
+                return Result<u32, TomlError>::Err(this.ErrorAt("Expected " + count.ToString() + " hexadecimal digits in the Unicode escape", escape));
+            };
+
+            value = value * 16 + digit;
+            this.index += 1;
+        }
+
+        Result<u32, TomlError>::Ok(value)
+    }
+
+    fn ParseEscape(&mut this, result: &mut String) -> Result<(), TomlError> {
+        let escape = this.index;
+        this.index += 1;
+        let character = this.Peek();
+        this.index += 1;
+
+        match character {
+            'b' => { result += '\b'; },
+            't' => { result += '\t'; },
+            'n' => { result += '\n'; },
+            'f' => { result += '\f'; },
+            'r' => { result += '\r'; },
+            '"' => { result += '"'; },
+            '\\' => { result += '\\'; },
+            'u' | 'U' => {
+                let code = this.ParseHex(if character == 'u' { 4 } else { 8 }, escape)?;
+
+                if !result.PushCodePoint(code) {
+                    return Result<(), TomlError>::Err(this.ErrorAt("Unicode escape is not a valid scalar value".ToString(), escape));
+                }
+            },
+            _ => { return Result<(), TomlError>::Err(this.ErrorAt("Invalid escape sequence".ToString(), escape)); }
+        }
+
+        Result<(), TomlError>::Ok(())
+    }
+
+    fn ParseBasicText(&mut this) -> Result<String, TomlError> {
+        let start = this.index;
+        this.index += 1;
+        let mut result = String();
+
+        loop {
+            if this.AtEnd() { return Result<String, TomlError>::Err(this.ErrorAt("Unterminated string".ToString(), start)); }
+            let character = this.Peek();
+
+            if character == '"' {
+                this.index += 1;
+                break;
+            }
+
+            if character == '\\' {
+                this.ParseEscape(&mut result)?;
+                continue;
+            }
+
+            this.CheckCharacter(false)?;
+            result += character;
+            this.index += 1;
+        }
+
+        Result<String, TomlError>::Ok(result)
+    }
+
+    fn ParseLiteralText(&mut this) -> Result<String, TomlError> {
+        let start = this.index;
+        this.index += 1;
+        let begin = this.index;
+
+        loop {
+            if this.AtEnd() { return Result<String, TomlError>::Err(this.ErrorAt("Unterminated string".ToString(), start)); }
+            if this.Peek() == '\'' { break; }
+            this.CheckCharacter(false)?;
+            this.index += 1;
+        }
+
+        this.index += 1;
+        Result<String, TomlError>::Ok(this.text.SubString(begin, this.index - 1 - begin))
+    }
+
+    fn ParseMultilineText(&mut this, quote: i8) -> Result<String, TomlError> {
+        let start = this.index;
+        this.index += 3;
+        if this.IsNewline() { this.SkipNewline(); }
+        let mut result = String();
+
+        loop {
+            if this.AtEnd() { return Result<String, TomlError>::Err(this.ErrorAt("Unterminated multi-line string".ToString(), start)); }
+            let character = this.Peek();
+
+            if character == quote {
+                let mut count: usize = 0;
+                while this.index + count < this.text.Length() && this.PeekAt(count) == quote { count += 1; }
+
+                if count >= 3 {
+                    if count > 5 { return Result<String, TomlError>::Err(this.Error("Too many quotes at the end of a multi-line string".ToString())); }
+                    for _ in 0..(count - 3) { result += quote; }
+                    this.index += count;
+                    break;
+                }
+
+                for _ in 0..count { result += quote; }
+                this.index += count;
+                continue;
+            }
+
+            if character == '\\' && quote == '"' {
+                let mut ahead: usize = 1;
+                while this.PeekAt(ahead) == ' ' || this.PeekAt(ahead) == '\t' { ahead += 1; }
+
+                if this.PeekAt(ahead) == '\n' || (this.PeekAt(ahead) == '\r' && this.PeekAt(ahead + 1) == '\n') {
+                    this.index += ahead;
+
+                    while !this.AtEnd() && (this.Peek() == ' ' || this.Peek() == '\t' || this.IsNewline()) {
+                        if this.IsNewline() { this.SkipNewline(); } else { this.index += 1; }
+                    }
+
+                    continue;
+                }
+
+                this.ParseEscape(&mut result)?;
+                continue;
+            }
+
+            this.CheckCharacter(true)?;
+
+            if character == '\r' {
+                result += '\n';
+                this.index += 2;
+                continue;
+            }
+
+            result += character;
+            this.index += 1;
+        }
+
+        Result<String, TomlError>::Ok(result)
+    }
+
+    fn IsTokenCharacter(character: i8) -> bool {
+        TomlParser::IsBareCharacter(character) || character == '+' || character == '.' || character == ':'
+    }
+
+    fn ParseScalar(&mut this) -> Result<Toml, TomlError> {
+        let start = this.index;
+        while !this.AtEnd() && TomlParser::IsTokenCharacter(this.Peek()) { this.index += 1; }
+        if start == this.index { return Result<Toml, TomlError>::Err(this.Unexpected()); }
+        let mut token = this.text.SubString(start, this.index - start);
+
+        if token.Length() == 10 && token[4] == '-' && this.Peek() == ' ' && this.PeekAt(1) >= '0' && this.PeekAt(1) <= '9' {
+            let mut ahead = this.index + 1;
+            while ahead < this.text.Length() && TomlParser::IsTokenCharacter(this.text[ahead]) { ahead += 1; }
+            token = this.text.SubString(start, ahead - start);
+            this.index = ahead;
+        }
+
+        if token == "true" { return Result<Toml, TomlError>::Ok(Toml::Bool(true)); }
+        if token == "false" { return Result<Toml, TomlError>::Ok(Toml::Bool(false)); }
+        let temporal = (token.Length() >= 3 && token[2] == ':') || (token.Length() >= 5 && token[4] == '-' && TomlDigits(&token, 0, 4).IsSome());
+
+        match if temporal { TomlParseDateTime(&token) } else { TomlParseNumber(&token) } {
+            Result<Toml, String>::Ok(value) => Result<Toml, TomlError>::Ok(value),
+            Result<Toml, String>::Err(message) => Result<Toml, TomlError>::Err(this.ErrorAt(message, start))
+        }
+    }
+}
+
+fn TomlDigits(text: &String, start: usize, count: usize) -> Option<i32> {
+    if start + count > text.Length() { return Option<i32>::None; }
+    let mut value = 0;
+
+    for i in start..(start + count) {
+        if text[i] < '0' || text[i] > '9' { return Option<i32>::None; }
+        value = value * 10 + (text[i] - '0') as i32;
+    }
+
+    Option<i32>::Some(value)
+}
+
+fn TomlParseTime(text: &String, start: usize, time: &mut (i32, i32, i32, i32)) -> Result<usize, String> {
+    if start + 8 > text.Length() || text[start + 2] != ':' || text[start + 5] != ':' { return Result<usize, String>::Err("Invalid time in '" + text + "'"); }
+    let (Option<i32>::Some(h), Option<i32>::Some(m), Option<i32>::Some(s)) = (TomlDigits(text, start, 2), TomlDigits(text, start + 3, 2), TomlDigits(text, start + 6, 2)) else { return Result<usize, String>::Err("Invalid time in '" + text + "'"); };
+    if h > 23 || m > 59 || s > 60 { return Result<usize, String>::Err("Time is out of range in '" + text + "'"); }
+    let (mut index, mut nanosecond) = (start + 8, 0);
+
+    if index < text.Length() && text[index] == '.' {
+        index += 1;
+        let mut digits = 0;
+
+        while index < text.Length() && text[index] >= '0' && text[index] <= '9' {
+            if digits < 9 { nanosecond = nanosecond * 10 + (text[index] - '0') as i32; }
+            (index, digits) = (index + 1, digits + 1);
+        }
+
+        if digits == 0 { return Result<usize, String>::Err("Expected digits after the decimal point in '" + text + "'"); }
+        for _ in digits..9 { nanosecond *= 10; }
+    }
+
+    time = (h, m, s, nanosecond);
+    Result<usize, String>::Ok(index)
+}
+
+fn TomlParseDateTime(text: &String) -> Result<Toml, String> {
+    let mut time = (0, 0, 0, 0);
+
+    if text.Length() >= 3 && text[2] == ':' {
+        let end = TomlParseTime(text, 0, &mut time)?;
+        if end != text.Length() { return Result<Toml, String>::Err("Invalid time '" + text + "'"); }
+        return Result<Toml, String>::Ok(Toml::DateTime(TomlDateTime((0, 0, 0), time, Option<i32>::None, false, true)));
+    }
+
+    if text.Length() < 10 || text[4] != '-' || text[7] != '-' { return Result<Toml, String>::Err("Invalid date '" + text + "'"); }
+    let (Option<i32>::Some(y), Option<i32>::Some(m), Option<i32>::Some(d)) = (TomlDigits(text, 0, 4), TomlDigits(text, 5, 2), TomlDigits(text, 8, 2)) else { return Result<Toml, String>::Err("Invalid date '" + text + "'"); };
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if m < 1 || m > 12 || d < 1 || d > days[(m - 1) as usize] { return Result<Toml, String>::Err("Date is out of range in '" + text + "'"); }
+
+    if text.Length() == 10 {
+        return Result<Toml, String>::Ok(Toml::DateTime(TomlDateTime((y, m, d), time, Option<i32>::None, true, false)));
+    }
+
+    if text[10] != 'T' && text[10] != 't' && text[10] != ' ' { return Result<Toml, String>::Err("Invalid date-time '" + text + "'"); }
+    let mut index = TomlParseTime(text, 11, &mut time)?;
+    let mut offset = Option<i32>::None;
+
+    if index < text.Length() && (text[index] == 'Z' || text[index] == 'z') {
+        offset = Option<i32>::Some(0);
+        index += 1;
+    } else if index < text.Length() && (text[index] == '+' || text[index] == '-') {
+        let (Option<i32>::Some(hours), Option<i32>::Some(minutes)) = (TomlDigits(text, index + 1, 2), TomlDigits(text, index + 4, 2)) else { return Result<Toml, String>::Err("Invalid time offset in '" + text + "'"); };
+        if text[index + 3] != ':' { return Result<Toml, String>::Err("Invalid time offset in '" + text + "'"); }
+        if hours > 23 || minutes > 59 { return Result<Toml, String>::Err("Time offset is out of range in '" + text + "'"); }
+        let total = hours * 60 + minutes;
+        offset = Option<i32>::Some(if text[index] == '-' { -total } else { total });
+        index += 6;
+    }
+
+    if index != text.Length() { return Result<Toml, String>::Err("Invalid date-time '" + text + "'"); }
+    Result<Toml, String>::Ok(Toml::DateTime(TomlDateTime((y, m, d), time, offset, true, true)))
+}
+
+fn TomlIsDecimal(character: i8) -> bool { character >= '0' && character <= '9' }
+fn TomlIsHex(character: i8) -> bool { (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || (character >= 'A' && character <= 'F') }
+fn TomlIsOctal(character: i8) -> bool { character >= '0' && character <= '7' }
+fn TomlIsBinary(character: i8) -> bool { character == '0' || character == '1' }
+
+fn TomlStripUnderscores(text: &String, start: usize, digit: fn(i8) -> bool) -> Option<String> {
+    let mut result = String();
+
+    for i in start..text.Length() {
+        if text[i] == '_' {
+            if i == start || !digit(text[i - 1]) || i + 1 >= text.Length() || !digit(text[i + 1]) { return Option<String>::None; }
+            continue;
+        }
+
+        result += text[i];
+    }
+
+    Option<String>::Some(result)
+}
+
+fn TomlParseNumber(text: &String) -> Result<Toml, String> {
+    let invalid = "Invalid value '" + text + "'";
+    let negative = text[0] == '-';
+    let signed = negative || text[0] == '+';
+    let body = if signed { text.SubString(1) } else { text.Copy() };
+
+    if body == "inf" { return Result<Toml, String>::Ok(Toml::Float(if negative { -1.0 / 0.0 } else { 1.0 / 0.0 })); }
+    if body == "nan" { return Result<Toml, String>::Ok(Toml::Float(0.0 / 0.0)); }
+    if body.Empty() || !TomlIsDecimal(body[0]) { return Result<Toml, String>::Err(invalid); }
+
+    if body.Length() > 2 && body[0] == '0' && (body[1] == 'x' || body[1] == 'o' || body[1] == 'b') {
+        if signed { return Result<Toml, String>::Err("Hexadecimal, octal and binary integers cannot have a sign in '" + text + "'"); }
+        let (base, digit): (HostUnsigned, fn(i8) -> bool) = if body[1] == 'x' { (16, TomlIsHex) } else if body[1] == 'o' { (8, TomlIsOctal) } else { (2, TomlIsBinary) };
+        let Option<String>::Some(clean) = TomlStripUnderscores(&body, 2, digit) else { return Result<Toml, String>::Err(invalid); };
+
+        for character in clean {
+            if !digit(character) { return Result<Toml, String>::Err(invalid); }
+        }
+
+        let Option<HostUnsigned>::Some(parsed) = clean.ToUnsignedInteger(base) else { return Result<Toml, String>::Err(invalid); };
+        if parsed > 9223372036854775807 { return Result<Toml, String>::Err("Integer '" + text + "' is out of range"); }
+        return Result<Toml, String>::Ok(Toml::Integer(parsed as i64));
+    }
+
+    let Option<String>::Some(clean) = TomlStripUnderscores(&body, 0, TomlIsDecimal) else { return Result<Toml, String>::Err(invalid); };
+    let mut index: usize = 0;
+    while index < clean.Length() && TomlIsDecimal(clean[index]) { index += 1; }
+    if index > 1 && clean[0] == '0' { return Result<Toml, String>::Err("Numbers cannot have leading zeros in '" + text + "'"); }
+
+    if index == clean.Length() {
+        let limit: HostUnsigned = if negative { 9223372036854775808 } else { 9223372036854775807 };
+        let Option<HostUnsigned>::Some(magnitude) = clean.ToUnsignedInteger(10) else { return Result<Toml, String>::Err("Integer '" + text + "' is out of range"); };
+        if magnitude > limit { return Result<Toml, String>::Err("Integer '" + text + "' is out of range"); }
+        return Result<Toml, String>::Ok(Toml::Integer(if negative { (!magnitude + 1) as i64 } else { magnitude as i64 }));
+    }
+
+    if clean[index] == '.' {
+        index += 1;
+        let fraction = index;
+        while index < clean.Length() && TomlIsDecimal(clean[index]) { index += 1; }
+        if index == fraction { return Result<Toml, String>::Err(invalid); }
+    }
+
+    if index < clean.Length() && (clean[index] == 'e' || clean[index] == 'E') {
+        index += 1;
+        if index < clean.Length() && (clean[index] == '+' || clean[index] == '-') { index += 1; }
+        let exponent = index;
+        while index < clean.Length() && TomlIsDecimal(clean[index]) { index += 1; }
+        if index == exponent { return Result<Toml, String>::Err(invalid); }
+    }
+
+    if index != clean.Length() { return Result<Toml, String>::Err(invalid); }
+    let Option<f64>::Some(value) = clean.ToFloat() else { return Result<Toml, String>::Err(invalid); };
+    Result<Toml, String>::Ok(Toml::Float(if negative { -value } else { value }))
+}
+#[endif]

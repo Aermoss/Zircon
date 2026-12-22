@@ -39,7 +39,7 @@ class ScopeManager {
         }
 
         if !this.current->global {
-            this.current->parent->children.Remove(&this.current);
+            this.current->parent->children.RemoveAll(&this.current);
         } this.current = this.current->parent;
     }
 
@@ -67,11 +67,10 @@ class ScopeManager {
                 }
             }
 
-            if segment.name == "This" && scope->global {
-                for symbol in scope->Get(&segment.name, SymbolKind::Type) {
-                    let owner = HIRLowerer::Get()->TypeScope(symbol->_type);
-                    return if owner != null { owner } else { scope };
-                }
+            for symbol in scope->Get(&segment.name, SymbolKind::Type) {
+                let owner = HIRLowerer::Get()->TypeScope(symbol->_type);
+                if owner != null { return owner; }
+                if segment.name == "This" && scope->global { return scope; }
             }
         }
 
@@ -140,7 +139,7 @@ class ScopeManager {
             let mut cursor = this.current;
 
             while cursor != null {
-                let symbols = this.LookupSymbol(cursor, path->segments.Back(), path);
+                let symbols = this.LookupSymbol(cursor, path->segments.Back().Unwrap(), path);
                 if !symbols.Empty() { return symbols; }
                 cursor = cursor->parent;
             }
@@ -148,7 +147,7 @@ class ScopeManager {
             let scope = this.ResolveScope(path);
 
             if scope != null {
-                let symbols = this.LookupSymbol(scope, path->segments.Back(), path);
+                let symbols = this.LookupSymbol(scope, path->segments.Back().Unwrap(), path);
                 if !symbols.Empty() { return symbols; }
             }
         }
@@ -157,7 +156,7 @@ class ScopeManager {
             if path->segments.Length() == 1 && !path->absolute && this.IsCaptured(&path->segments[0].name) {
                 Logger::Log("Lambda cannot capture '" + path->segments[0].name + "'; capturing closures are not supported yet.", path, LogSeverity::Error);
             } else {
-                Logger::Log("Symbol '" + path->segments.Back().name + "' not found.", path, LogSeverity::Error);
+                Logger::Log("Symbol '" + path->segments.Back().Unwrap().name + "' not found.", path, LogSeverity::Error);
             }
         }
 
@@ -199,7 +198,7 @@ class ScopeManager {
             while cursor != null {
                 let mut symbols = Vector<*Symbol>();
 
-                for symbol in this.LookupSymbol(cursor, path->segments.Back(), path) {
+                for symbol in this.LookupSymbol(cursor, path->segments.Back().Unwrap(), path) {
                     if symbol->kind == SymbolKind::Type {
                         symbols.PushBack(symbol);
                     }
@@ -214,7 +213,7 @@ class ScopeManager {
             if scope != null {
                 let mut symbols = Vector<*Symbol>();
 
-                for symbol in this.LookupSymbol(scope, path->segments.Back(), path) {
+                for symbol in this.LookupSymbol(scope, path->segments.Back().Unwrap(), path) {
                     if symbol->kind == SymbolKind::Type {
                         symbols.PushBack(symbol);
                     }
@@ -225,7 +224,7 @@ class ScopeManager {
         }
 
         if !test {
-            Logger::Log("Symbol '" + path->segments.Back().name + "' not found.", path, LogSeverity::Error);
+            Logger::Log("Symbol '" + path->segments.Back().Unwrap().name + "' not found.", path, LogSeverity::Error);
         }
 
         Vector<*Symbol>()
@@ -235,7 +234,7 @@ class ScopeManager {
         let mut symbols = Vector<*Symbol>();
         let mut result = Vector<*HIRFunctionDeclaration>();
         if path == null || path->segments.Empty() { return result; }
-        let segment = path->segments.Back();
+        let segment = path->segments.Back().Unwrap();
 
         if path->segments.Length() == 1 && !path->absolute {
             let mut cursor = this.current;
@@ -253,15 +252,32 @@ class ScopeManager {
             }
         }
 
+        let mut inference_error = String();
+        let mut fallback: *Symbol = null;
+        let mut fallback_types = Vector<*HIRType>();
+        let (mut functions, mut generic_functions) = (false, false);
+
         for symbol in symbols {
             match symbol->kind {
                 SymbolKind::Declaration if symbol->declaration->kind == HIRDeclarationKind::Function => {
-                    result.PushBack(symbol->declaration as *HIRFunctionDeclaration);
+                    functions = true;
+                    if segment.types.Empty() { result.PushBack(symbol->declaration as *HIRFunctionDeclaration); }
                 },
                 SymbolKind::Generic if symbol->generic->declaration->kind == ASTDeclarationKind::Function => {
+                    generic_functions = true;
                     let function = symbol->generic->declaration as *ASTFunctionDeclaration;
-                    if function->pack_name.Empty() && segment.types.Empty() { continue; }
+                    let infer = segment.types.Empty() && !function->types.Empty();
                     let mut types = Vector<*HIRType>();
+
+                    if infer {
+                        let mut error = String();
+                        types = HIRLowerer::Get()->InferTypeArguments(function, values, 0, &mut error);
+
+                        if types.Empty() {
+                            if inference_error.Empty() { inference_error = error; }
+                            continue;
+                        }
+                    }
 
                     for _type in segment.types {
                         let resolved = HIRLowerer::Get()->LowerType(_type);
@@ -278,6 +294,11 @@ class ScopeManager {
                         }
                     }
 
+                    if infer && !HIRLowerer::Get()->InferredBoundsHold(function, &types, symbol->generic->scope) {
+                        if fallback == null { (fallback, fallback_types) = (symbol, types); }
+                        continue;
+                    }
+
                     let instance = symbol->generic->Instantiate(&types, path);
 
                     if instance != null && instance->declaration != null && instance->declaration->kind == HIRDeclarationKind::Function {
@@ -288,11 +309,39 @@ class ScopeManager {
             }
         }
 
+        if result.Empty() && fallback != null {
+            let instance = fallback->generic->Instantiate(&fallback_types, path);
+
+            if instance != null && instance->declaration != null && instance->declaration->kind == HIRDeclarationKind::Function {
+                result.PushBack(instance->declaration as *HIRFunctionDeclaration);
+            } else {
+                HIRLowerer::Get()->inference_failed = true;
+                return result;
+            }
+        }
+
+        if result.Empty() && !inference_error.Empty() {
+            Logger::Log(&inference_error, path, LogSeverity::Error);
+            HIRLowerer::Get()->inference_failed = true;
+            return result;
+        }
+
+        if result.Empty() && (functions || generic_functions) {
+            if functions && !generic_functions {
+                Logger::Log("Function '" + segment.name + "' is not generic, remove the type arguments.", path, LogSeverity::Error);
+            } else {
+                Logger::Log("Invalid arguments for: '" + segment.name + "'.", path, LogSeverity::Error);
+            }
+
+            HIRLowerer::Get()->inference_failed = true;
+            return result;
+        }
+
         if result.Empty() && !test {
             if !symbols.Empty() {
-                Logger::Log("Symbol '" + path->segments.Back().name + "' is not a function.", path, LogSeverity::Error);
+                Logger::Log("Symbol '" + path->segments.Back().Unwrap().name + "' is not a function.", path, LogSeverity::Error);
             } else {
-                Logger::Log("Symbol '" + path->segments.Back().name + "' not found.", path, LogSeverity::Error);
+                Logger::Log("Symbol '" + path->segments.Back().Unwrap().name + "' not found.", path, LogSeverity::Error);
             }
         }
 

@@ -1,0 +1,195 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#[include "std/cmp", "std/iter", "std/opt", "std/mem", "std/str" : *]
+
+class Deque<T>: Equatable, Display {
+    data: *mut T = null,
+    capacity: usize = 0,
+    head: usize = 0,
+    size: usize = 0;
+
+    Deque(&mut this) {}
+
+    ~Deque(&mut this) {
+        this.Release();
+    }
+
+    fn Slot(&this, index: usize) -> usize {
+        let slot = this.head + index;
+        if slot >= this.capacity { slot - this.capacity } else { slot }
+    }
+
+    fn Release(&mut this) {
+        if this.data == null { return; }
+
+        for i in 0..this.size {
+            destruct(this.data + this.Slot(i));
+        }
+
+        unsafe { free(this.data); }
+        (this.data, this.capacity, this.head, this.size) = (null, 0, 0, 0);
+    }
+
+    fn Grow(&mut this) {
+        if this.size < this.capacity { return; }
+        let capacity = if this.capacity < 8 { 8usize } else { this.capacity * 2 };
+        let data = unsafe { malloc(capacity * size_of<T>()) as *mut T };
+
+        for i in 0..this.size {
+            construct(data + i, take(this.data + this.Slot(i)));
+        }
+
+        if this.data != null { unsafe { free(this.data); } }
+        (this.data, this.capacity, this.head) = (data, capacity, 0);
+    }
+
+    pub fn Empty(&this) -> bool { this.size == 0 }
+    pub fn Length(&this) -> usize { this.size }
+
+    pub fn Clear(&mut this) {
+        this.Release();
+    }
+
+    pub fn PushBack(&mut this, value: T) {
+        this.Grow();
+        construct(this.data + this.Slot(this.size), value);
+        this.size += 1;
+    }
+
+    pub fn PushFront(&mut this, value: T) {
+        this.Grow();
+        this.head = if this.head == 0 { this.capacity - 1 } else { this.head - 1 };
+        construct(this.data + this.head, value);
+        this.size += 1;
+    }
+
+    pub fn PopBack(&mut this) -> Option<T> {
+        if this.size == 0 { return Option<T>::None; }
+        this.size -= 1;
+        Option<T>::Some(take(this.data + this.Slot(this.size)))
+    }
+
+    pub fn PopFront(&mut this) -> Option<T> {
+        if this.size == 0 { return Option<T>::None; }
+        let value = take(this.data + this.head);
+        this.head = this.Slot(1);
+        this.size -= 1;
+        Option<T>::Some(value)
+    }
+
+    pub fn Front(&mut this) -> Option<&mut T> {
+        if this.size == 0 { return Option<&mut T>::None; }
+        Option<&mut T>::Some(&mut this.data[this.head])
+    }
+
+    pub fn Back(&mut this) -> Option<&mut T> {
+        if this.size == 0 { return Option<&mut T>::None; }
+        Option<&mut T>::Some(&mut this.data[this.Slot(this.size - 1)])
+    }
+
+    pub fn Front(&this) -> Option<&T> {
+        if this.size == 0 { return Option<&T>::None; }
+        Option<&T>::Some(&this.data[this.head])
+    }
+
+    pub fn Back(&this) -> Option<&T> {
+        if this.size == 0 { return Option<&T>::None; }
+        Option<&T>::Some(&this.data[this.Slot(this.size - 1)])
+    }
+
+    pub fn operator[](&this, index: usize) -> &T {
+        &this.data[this.Slot(index)]
+    }
+
+    pub fn operator[](&mut this, index: usize) -> &mut T {
+        &mut this.data[this.Slot(index)]
+    }
+
+    pub fn Iter(&this) -> DequeIterator<T> {
+        DequeIterator<T>(this)
+    }
+
+    pub fn Iter(&mut this) -> DequeIteratorMut<T> {
+        DequeIteratorMut<T>(this)
+    }
+
+    pub fn Copy(&this) -> Deque<T> where T: Copyable {
+        let mut result = Deque<T>();
+
+        for i in 0..this.size {
+            result.PushBack(this.data[this.Slot(i)].Copy());
+        }
+
+        result
+    }
+
+    pub fn operator==(&this, other: &Deque<T>) -> bool where T: Equatable {
+        if this.size != other.size { return false; }
+
+        for i in 0..this.size {
+            if this.data[this.Slot(i)] != other.data[other.Slot(i)] { return false; }
+        }
+
+        true
+    }
+
+    pub fn ToString(&this) -> String where T: Display {
+        let mut result = "[".ToString();
+
+        for i in 0..this.size {
+            if i > 0 { result += ", "; }
+            result += this.data[this.Slot(i)].ToString();
+        }
+
+        result += "]";
+        result
+    }
+}
+
+class DequeIterator<T>: Iterator {
+    deque: *Deque<T>,
+    index: usize;
+
+    type Item = &T;
+
+    DequeIterator(&mut this, deque: *Deque<T>) {
+        (this.deque, this.index) = (deque, 0);
+    }
+
+    pub fn Next(&mut this) -> Option<&T> {
+        if this.index >= this.deque->Length() { return Option<&T>::None; }
+        this.index += 1;
+        Option<&T>::Some(&(*this.deque)[this.index - 1])
+    }
+}
+
+class DequeIteratorMut<T>: Iterator {
+    deque: *mut Deque<T>,
+    index: usize;
+
+    type Item = &mut T;
+
+    DequeIteratorMut(&mut this, deque: *mut Deque<T>) {
+        (this.deque, this.index) = (deque, 0);
+    }
+
+    pub fn Next(&mut this) -> Option<&mut T> {
+        if this.index >= this.deque->Length() { return Option<&mut T>::None; }
+        this.index += 1;
+        Option<&mut T>::Some(&mut (*this.deque)[this.index - 1])
+    }
+}
