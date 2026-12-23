@@ -120,6 +120,7 @@ class Log {
 class Logger {
     pub logs = Vector<Log>(),
     has_error = false,
+    pub errors: u32 = 0,
     executable: String;
 
     Logger(&mut this, executable: &String) {
@@ -158,21 +159,22 @@ class Logger {
             },
             LogSeverity::Error => {
                 log.message += " \x1b[31mError:\x1b[0m ";
-                Logger::Get()->has_error = true;
+                Logger::Get().has_error = true;
             },
             LogSeverity::Fatal => {
                 log.message += " \x1b[31mFatal Error:\x1b[0m ";
-                Logger::Get()->has_error = true;
+                Logger::Get().has_error = true;
             }
         }
 
         log.message += message;
 
-        for existing in Logger::Get()->logs {
+        for existing in Logger::Get().logs {
             if existing.message == log.message { return; }
         }
 
-        Logger::Get()->logs.PushBack(log.Copy());
+        if severity == LogSeverity::Error { Logger::Get().errors += 1; }
+        Logger::Get().logs.PushBack(log.Copy());
         WriteLine(&log.message);
 
         if severity == LogSeverity::Fatal {
@@ -182,11 +184,11 @@ class Logger {
     }
 
     pub fn Log(message: &String, severity: LogSeverity) {
-        Logger::Log(Logger::Get()->executable.Data(), -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message.Data(), severity);
+        Logger::Log(Logger::Get().executable.Data(), -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message.Data(), severity);
     }
 
     pub fn Log(message: *i8, severity: LogSeverity) {
-        Logger::Log(Logger::Get()->executable.Data(), -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message, severity);
+        Logger::Log(Logger::Get().executable.Data(), -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message, severity);
     }
 
     pub fn Log(file: &String, message: &String, severity: LogSeverity) {
@@ -206,16 +208,15 @@ class Logger {
     }
 
     pub fn Log(message: *i8, span: SourceSpan, severity: LogSeverity) {
-        let file = Sources()->File(span.file);
-
-        if file == null {
+        let Some(file) = Sources().File(span.file) else {
             Logger::Log(message, severity);
             return;
-        }
+        };
 
-        let line = file->Line(span.start);
-        Logger::Log(file->path.Data(), (line + 1) as u32, file->Column(span.start), -1i32 as u32, -1i32 as u32, message, severity);
-        Logger::Snippet(file, line, span, severity);
+        let line = file.Line(span.start);
+        let count = Logger::Get().logs.Length();
+        Logger::Log(file.path.Data(), (line + 1) as u32, file.Column(span.start), -1i32 as u32, -1i32 as u32, message, severity);
+        if Logger::Get().logs.Length() > count { Logger::Snippet(file, line, span, severity); }
     }
 
     pub fn Log(message: &String, span: SourceSpan, severity: LogSeverity) {
@@ -230,27 +231,28 @@ class Logger {
         Logger::Log(message, token.span, severity);
     }
 
-    pub fn Log(message: &String, node: *ASTNode, severity: LogSeverity) {
-        if node == null {
-            Logger::Log(message, severity);
-            return;
-        }
-
-        Logger::Log(message.Data(), node->span, severity);
+    pub fn Log(message: &String, node: &ASTNode, severity: LogSeverity) {
+        Logger::Log(message.Data(), node.span, severity);
     }
 
-    pub fn Log(message: *i8, node: *ASTNode, severity: LogSeverity) {
-        if node == null {
-            Logger::Log(message, severity);
-            return;
-        }
-
-        Logger::Log(message, node->span, severity);
+    pub fn Log(message: *i8, node: &ASTNode, severity: LogSeverity) {
+        Logger::Log(message, node.span, severity);
     }
 
-    fn Snippet(file: *SourceFile, line: usize, span: SourceSpan, severity: LogSeverity) {
-        let text = file->LineText(line);
-        let line_start = file->LineStart(line);
+    pub fn Log(message: &String, node: Option<&ASTNode>, severity: LogSeverity) {
+        Logger::Log(message.Data(), node, severity);
+    }
+
+    pub fn Log(message: *i8, node: Option<&ASTNode>, severity: LogSeverity) {
+        match node {
+            Some(node) => Logger::Log(message, node.span, severity),
+            None => Logger::Log(message, severity)
+        }
+    }
+
+    fn Snippet(file: &SourceFile, line: usize, span: SourceSpan, severity: LogSeverity) {
+        let text = file.LineText(line);
+        let line_start = file.LineStart(line);
         let length = text.Length();
         let mut start = (span.start - line_start) as usize;
         if start > length { start = length; }
@@ -283,16 +285,16 @@ class Logger {
     }
 
     pub fn Clear() {
-        Logger::Get()->logs.Clear();
-        Logger::Get()->has_error = false;
+        Logger::Get().logs.Clear();
+        Logger::Get().has_error = false;
     }
 
     pub fn HasError() -> bool {
-        Logger::Get()->has_error
+        Logger::Get().has_error
     }
 
-    pub fn Get() -> *mut Logger {
-        unsafe { logger }
+    pub fn Get() -> &mut Logger {
+        unsafe { &mut *logger }
     }
 }
 

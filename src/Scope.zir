@@ -14,110 +14,108 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/map", "src/Symbol.zir", "src/HIR.zir" : *]
+#[include "std/str", "std/vec", "std/map", "std/ptr", "src/Symbol.zir", "src/HIR.zir" : *]
 
 class Scope {
-    pub parent: *mut Scope,
-    pub children = Vector<*Scope>(),
-    pub symbols = Map<String, Vector<*Symbol>>(),
-    pub instances = Vector<*HIRExpression>(),
-    pub shadowed = Vector<*Symbol>(),
+    pub parent: Option<&mut Scope>,
+    pub children = Vector<&Scope>(),
+    symbols = Map<String, Vector<Unique<Symbol>>>(),
+    pub instances = Vector<&HIRExpression>(),
+    shadowed = Vector<Unique<Symbol>>(),
     pub name: String, pub global: bool;
 
-    Scope(&mut this, parent: *mut Scope, name: &String, global: bool) {
+    Scope(&mut this, parent: Option<&mut Scope>, name: &String, global: bool) {
         (this.parent, this.name, this.global) = (parent, name.Copy(), global);
     }
 
-    ~Scope(&this) {
-        for pair in this.symbols {
-            for symbol in pair.1 {
-                delete symbol;
+    fn Add(&mut this, name: &String, symbol: Unique<Symbol>) -> &Symbol {
+        let symbols = this.symbols.GetOrInsert(name.Copy(), Vector<Unique<Symbol>>());
+        symbols.PushBack(symbol);
+        &*symbols[symbols.Length() - 1]
+    }
+
+    pub fn Parent(&this) -> Option<&Scope> {
+        if let Some(parent) = this.parent { Some(parent) } else { None }
+    }
+
+    pub fn HoldsType(&this, _type: &HIRType) -> bool {
+        for (_, symbols) in this.symbols {
+            for symbol in symbols {
+                if let Some(held) = symbol._type { if held.IsSame(_type) { return true; } }
             }
         }
 
-        for symbol in this.shadowed {
-            delete symbol;
-        }
+        false
     }
 
-    pub fn Set(&mut this, name: &String, _type: *HIRType, node: *ASTNode) -> *Symbol {
+    pub fn SetType(&mut this, name: &String, _type: Option<&HIRType>, node: Option<&ASTNode>) -> Option<&Symbol> {
+        if let Some(_type) = _type { return this.Set(name, _type, node); }
+
         if this.Has(name) {
             Logger::Log("Symbol '" + name + "' already exists.", node, LogSeverity::Error);
-            return null;
-        } else if !this.symbols.Contains(&name) {
-            this.symbols[&name] = Vector<*Symbol>();
+            return None;
         }
 
-        let symbol: *Symbol = new Symbol(_type);
-        this.symbols[&name].PushBack(symbol);
-        symbol
+        Some(this.Add(name, Unique<Symbol>()))
     }
 
-    pub fn Set(&mut this, name: &String, pattern: *HIRPattern, node: *ASTNode) -> *Symbol {
-        if this.Has(name) && this.CanShadow(name) {
-            for symbol in this.symbols[&name] {
-                this.shadowed.PushBack(symbol);
-            }
+    pub fn Set(&mut this, name: &String, _type: &HIRType, node: Option<&ASTNode>) -> Option<&Symbol> {
+        if this.Has(name) {
+            Logger::Log("Symbol '" + name + "' already exists.", node, LogSeverity::Error);
+            return None;
+        }
 
-            this.symbols[&name].Clear();
+        Some(this.Add(name, Unique<Symbol>(_type)))
+    }
+
+    pub fn Set(&mut this, name: &String, pattern: &HIRPattern, node: Option<&ASTNode>) -> Option<&Symbol> {
+        if this.Has(name) && this.CanShadow(name) {
+            let mut hidden = this.symbols.Remove(name).Unwrap();
+            while let Some(symbol) = hidden.PopBack() { this.shadowed.PushBack(symbol); }
         } else if this.Has(name) {
             Logger::Log("Symbol '" + name + "' already exists.", node, LogSeverity::Error);
-            return null;
-        } else if !this.symbols.Contains(&name) {
-            this.symbols[&name] = Vector<*Symbol>();
+            return None;
         }
 
-        let symbol: *Symbol = new Symbol(pattern);
-        this.symbols[&name].PushBack(symbol);
-        symbol
+        Some(this.Add(name, Unique<Symbol>(pattern)))
     }
 
-    pub fn Set(&mut this, name: &String, expression: *HIRExpression, node: *ASTNode) -> *Symbol {
+    pub fn Set(&mut this, name: &String, expression: &HIRExpression, node: Option<&ASTNode>) -> Option<&Symbol> {
         if this.Has(name) {
             Logger::Log("Symbol '" + name + "' already exists.", node, LogSeverity::Error);
-            return null;
-        } else if !this.symbols.Contains(&name) {
-            this.symbols[&name] = Vector<*Symbol>();
+            return None;
         }
 
-        let symbol: *Symbol = new Symbol(expression);
-        this.symbols[&name].PushBack(symbol);
-        symbol
+        Some(this.Add(name, Unique<Symbol>(expression)))
     }
 
-    pub fn Set(&mut this, name: &String, statement: *HIRStatement, node: *ASTNode) -> *Symbol {
+    pub fn Set(&mut this, name: &String, statement: &HIRStatement, node: Option<&ASTNode>) -> Option<&Symbol> {
         if this.Has(name) {
             Logger::Log("Symbol '" + name + "' already exists.", node, LogSeverity::Error);
-            return null;
-        } else if !this.symbols.Contains(&name) {
-            this.symbols[&name] = Vector<*Symbol>();
+            return None;
         }
 
-        let symbol: *Symbol = new Symbol(statement);
-        this.symbols[&name].PushBack(symbol);
-        symbol
+        Some(this.Add(name, Unique<Symbol>(statement)))
     }
 
-    pub fn Set(&mut this, name: &String, declaration: *HIRDeclaration, overload: bool, node: *ASTNode) -> *Symbol {
+    pub fn Set(&mut this, name: &String, declaration: &HIRDeclaration, overload: bool, node: Option<&ASTNode>) -> Option<&Symbol> {
         if !overload && this.Has(name) {
             Logger::Log("Symbol '" + name + "' already exists.", node, LogSeverity::Error);
-            return null;
-        } else if !this.symbols.Contains(&name) {
-            this.symbols[&name] = Vector<*Symbol>();
-        } else if declaration->kind == HIRDeclarationKind::Function {
-            let parameters = (declaration as *HIRFunctionDeclaration)->_type->Parameters();
+            return None;
+        } else if declaration.kind == HIRDeclarationKind::Function {
+            let parameters = (declaration as &HIRFunctionDeclaration)._type.Parameters();
 
-            for symbol in this.symbols[&name] {
-                if symbol->kind != SymbolKind::Declaration || symbol->declaration->kind != HIRDeclarationKind::Function {
+            for symbol in this.symbols.GetOrInsert(name.Copy(), Vector<Unique<Symbol>>()) {
+                if symbol.kind != SymbolKind::Declaration || symbol.declaration.Unwrap().kind != HIRDeclarationKind::Function {
                     continue;
                 }
 
-                let other = (symbol->declaration as *HIRFunctionDeclaration)->_type->Parameters();
+                let other = (symbol.declaration.Unwrap() as &HIRFunctionDeclaration)._type.Parameters();
                 if other.Length() != parameters.Length() { continue; }
                 let mut same = true;
 
                 for i in 0..parameters.Length() {
-                    if !parameters[i]->IsSame(&*other[i]) {
+                    if !parameters[i].IsSame(other[i]) {
                         same = false;
                         break;
                     }
@@ -125,38 +123,38 @@ class Scope {
 
                 if same {
                     Logger::Log("Function '" + name + "' is already defined with the same parameter types.", node, LogSeverity::Error);
-                    return null;
+                    return None;
                 }
             }
         }
 
-        let symbol: *Symbol = new Symbol(declaration);
-        this.symbols[&name].PushBack(symbol);
-        symbol
+        Some(this.Add(name, Unique<Symbol>(declaration)))
     }
 
-    pub fn Set(&mut this, name: &String, generic: *mut GenericDeclaration, node: *ASTNode) -> *Symbol {
-        if generic->declaration->kind != ASTDeclarationKind::Function && this.Has(name) {
+    pub fn Set(&mut this, name: &String, generic: &mut GenericDeclaration, node: Option<&ASTNode>) -> Option<&Symbol> {
+        if generic.declaration.kind != ASTDeclarationKind::Function && this.Has(name) {
             Logger::Log("Symbol '" + name + "' already exists.", node, LogSeverity::Error);
-            return null;
-        } else if !this.symbols.Contains(&name) {
-            this.symbols[&name] = Vector<*Symbol>();
+            return None;
         }
 
-        let symbol: *Symbol = new Symbol(generic);
-        this.symbols[&name].PushBack(symbol);
-        symbol
+        Some(this.Add(name, Unique<Symbol>(generic)))
     }
 
-    pub fn Get(&this, name: &String) -> Vector<*Symbol> {
-        this.symbols.Get(&name, Vector<*Symbol>())
+    pub fn Get(&this, name: &String) -> Vector<&Symbol> {
+        let mut result = Vector<&Symbol>();
+
+        if let Some(symbols) = this.symbols.Get(name) {
+            for symbol in symbols { result.PushBack(&**symbol); }
+        }
+
+        result
     }
 
-    pub fn Get(&this, name: &String, kind: SymbolKind) -> Vector<*Symbol> {
-        let mut result = Vector<*Symbol>();
+    pub fn Get(&this, name: &String, kind: SymbolKind) -> Vector<&Symbol> {
+        let mut result = Vector<&Symbol>();
 
-        for symbol in this.symbols.Get(&name, Vector<*Symbol>()) {
-            if symbol->kind == kind {
+        for symbol in this.Get(name) {
+            if symbol.kind == kind {
                 result.PushBack(symbol);
             }
         }
@@ -167,9 +165,9 @@ class Scope {
     fn CanShadow(&this, name: &String) -> bool {
         if this.global { return false; }
 
-        for symbol in this.symbols.Get(&name, Vector<*Symbol>()) {
-            if symbol->kind == SymbolKind::Pattern { continue; }
-            if symbol->kind == SymbolKind::Declaration && symbol->declaration->kind == HIRDeclarationKind::Parameter { continue; }
+        for symbol in this.Get(name) {
+            if symbol.kind == SymbolKind::Pattern { continue; }
+            if symbol.kind == SymbolKind::Declaration && symbol.declaration.Unwrap().kind == HIRDeclarationKind::Parameter { continue; }
             return false;
         }
 
@@ -181,8 +179,8 @@ class Scope {
     }
 
     pub fn Has(&this, name: &String, kind: SymbolKind) -> bool {
-        for symbol in this.symbols.Get(&name, Vector<*Symbol>()) {
-            if symbol->kind == kind {
+        for symbol in this.Get(name) {
+            if symbol.kind == kind {
                 return true;
             }
         }

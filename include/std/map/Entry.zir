@@ -20,11 +20,15 @@ class Map<K: Hashable, V>: Equatable, Display {
     vector = Vector<(K, V)>(),
     slots = Vector<u32>();
 
-    fn Slot(&this, key: &K) -> usize {
-        let mask = this.slots.Length() - 1;
+    fn Home(&this, key: &K) -> usize {
         let mut hasher = Hasher();
         key.Hash(&mut hasher);
-        let mut slot = (hasher.Finish() as usize) & mask;
+        (hasher.Finish() as usize) & (this.slots.Length() - 1)
+    }
+
+    fn Slot(&this, key: &K) -> usize {
+        let mask = this.slots.Length() - 1;
+        let mut slot = this.Home(key);
 
         loop {
             let entry = this.slots[slot];
@@ -44,6 +48,37 @@ class Map<K: Hashable, V>: Equatable, Display {
         for i in 0..this.vector.Length() {
             let slot = this.Slot(&this.vector[i].0);
             this.slots[slot] = (i + 1) as u32;
+        }
+    }
+
+    fn Unlink(&mut this, index: usize) {
+        if this.slots.Empty() { return; }
+        let (capacity, mask) = (this.slots.Length(), this.slots.Length() - 1);
+        let mut hole = this.Slot(&this.vector[index].0);
+        let mut next = (hole + 1) & mask;
+
+        while this.slots[next] != 0 {
+            let home = this.Home(&this.vector[(this.slots[next] - 1) as usize].0);
+
+            if ((next + capacity - home) & mask) >= ((next + capacity - hole) & mask) {
+                this.slots[hole] = this.slots[next];
+                hole = next;
+            }
+
+            next = (next + 1) & mask;
+        }
+
+        this.slots[hole] = 0;
+
+        if (this.vector.Length() - index) * 4 > capacity {
+            for i in 0..capacity {
+                if this.slots[i] as usize > index { this.slots[i] -= 1; }
+            }
+        } else {
+            for i in (index + 1)..this.vector.Length() {
+                let slot = this.Slot(&this.vector[i].0);
+                this.slots[slot] = i as u32;
+            }
         }
     }
 
@@ -85,6 +120,12 @@ class Map<K: Hashable, V>: Equatable, Display {
 
     pub fn Values(&this) -> MapValues<K, V> {
         MapValues<K, V>(&this.vector)
+    }
+
+    pub fn Lookup(&this, key: &K) -> Option<V> where V: Copyable {
+        let index = this.Find(key);
+        if index < 0 { return None; }
+        Some(this.vector[index as usize].1.Copy())
     }
 
     pub fn Contains(&this, key: &K) -> bool {
@@ -131,8 +172,8 @@ class Map<K: Hashable, V>: Equatable, Display {
     pub fn Remove(&mut this, key: &K) -> Option<V> {
         let index = this.Find(key);
         if index < 0 { return Option<V>::None; }
+        this.Unlink(index as usize);
         let (_, value) = this.vector.RemoveAt(index as usize);
-        if !this.slots.Empty() { this.Rebuild(this.slots.Length()); }
         Option<V>::Some(value)
     }
 
@@ -142,18 +183,33 @@ class Map<K: Hashable, V>: Equatable, Display {
         Option<usize>::Some(index as usize)
     }
 
-    pub fn operator[](&mut this, key: K) -> &mut V {
-        let found = this.Find(&key);
-        if found >= 0 { return &mut this.vector[found as usize].1; }
-        let index = this.AppendDefault(key);
-        &mut this.vector[index].1
+    @track_caller
+    pub fn operator[](&this, key: K) -> &V {
+        this.Get(&key).Expect("The map does not contain this key.")
     }
 
-    pub fn operator[](&mut this, key: &K) -> &mut V where K: Copyable {
+    @track_caller
+    pub fn operator[](&mut this, key: K) -> &mut V {
+        this.Get(&key).Expect("The map does not contain this key.")
+    }
+
+    @track_caller
+    pub fn operator[](&this, key: &K) -> &V {
+        this.Get(key).Expect("The map does not contain this key.")
+    }
+
+    @track_caller
+    pub fn operator[](&mut this, key: &K) -> &mut V {
+        this.Get(key).Expect("The map does not contain this key.")
+    }
+
+    pub fn operator[]=(&mut this, key: K, value: V) {
+        this.Insert(key, value);
+    }
+
+    pub fn operator[]=(&mut this, key: &K, value: V) where K: Copyable {
         let found = this.Find(key);
-        if found >= 0 { return &mut this.vector[found as usize].1; }
-        let index = this.AppendDefault(key.Copy());
-        &mut this.vector[index].1
+        if found >= 0 { this.vector[found as usize].1 = value; } else { this.Append(key.Copy(), value); }
     }
 
     fn Append(&mut this, key: K, value: V) -> usize {
@@ -163,13 +219,6 @@ class Map<K: Hashable, V>: Equatable, Display {
         this.Indexed(index, slot)
     }
 
-    fn AppendDefault(&mut this, key: K) -> usize {
-        let index = this.vector.Length();
-        let slot = this.NewSlot(&key);
-        this.vector.Resize(index + 1);
-        this.vector[index].0 = key;
-        this.Indexed(index, slot)
-    }
 
     fn NewSlot(&this, key: &K) -> usize {
         let index = this.vector.Length();
@@ -233,9 +282,9 @@ class MapIterator<K, V>: Iterator {
 
     pub fn Next(&mut this) -> Option<(&K, &V)> {
         if this.current == this.end { return Option<(&K, &V)>::None; }
-        let entry = this.current;
+        let entry = unsafe { &*this.current };
         this.current = this.current + 1;
-        Option<(&K, &V)>::Some((&entry->0, &entry->1))
+        Option<(&K, &V)>::Some((&entry.0, &entry.1))
     }
 }
 
@@ -251,34 +300,34 @@ class MapIteratorMut<K, V>: Iterator {
 
     pub fn Next(&mut this) -> Option<(&K, &mut V)> {
         if this.current == this.end { return Option<(&K, &mut V)>::None; }
-        let entry = this.current;
+        let entry = unsafe { &mut *this.current };
         this.current = this.current + 1;
-        Option<(&K, &mut V)>::Some((&entry->0, &mut entry->1))
+        Option<(&K, &mut V)>::Some((&entry.0, &mut entry.1))
     }
 }
 
 class MapKeys<K, V>: Iterator {
-    pairs: *Vector<(K, V)>,
+    pairs: &Vector<(K, V)>,
     index: usize;
 
     type Item = &K;
 
-    MapKeys(&mut this, pairs: *Vector<(K, V)>) {
+    MapKeys(&mut this, pairs: &Vector<(K, V)>) {
         (this.pairs, this.index) = (pairs, 0);
     }
 
     pub fn Next(&mut this) -> Option<&K> {
-        if this.index >= this.pairs->Length() { return Option<&K>::None; }
+        if this.index >= this.pairs.Length() { return Option<&K>::None; }
         this.index += 1;
-        Option<&K>::Some(&(*this.pairs)[this.index - 1].0)
+        Option<&K>::Some(&this.pairs[this.index - 1].0)
     }
 
     pub fn Collect(&mut this) -> Vector<K> where K: Copyable {
         let mut result = Vector<K>();
-        result.Reserve(this.pairs->Length() - this.index);
+        result.Reserve(this.pairs.Length() - this.index);
 
-        while this.index < this.pairs->Length() {
-            result.PushBack((*this.pairs)[this.index].0.Copy());
+        while this.index < this.pairs.Length() {
+            result.PushBack(this.pairs[this.index].0.Copy());
             this.index += 1;
         }
 
@@ -287,27 +336,27 @@ class MapKeys<K, V>: Iterator {
 }
 
 class MapValues<K, V>: Iterator {
-    pairs: *Vector<(K, V)>,
+    pairs: &Vector<(K, V)>,
     index: usize;
 
     type Item = &V;
 
-    MapValues(&mut this, pairs: *Vector<(K, V)>) {
+    MapValues(&mut this, pairs: &Vector<(K, V)>) {
         (this.pairs, this.index) = (pairs, 0);
     }
 
     pub fn Next(&mut this) -> Option<&V> {
-        if this.index >= this.pairs->Length() { return Option<&V>::None; }
+        if this.index >= this.pairs.Length() { return Option<&V>::None; }
         this.index += 1;
-        Option<&V>::Some(&(*this.pairs)[this.index - 1].1)
+        Option<&V>::Some(&this.pairs[this.index - 1].1)
     }
 
     pub fn Collect(&mut this) -> Vector<V> where V: Copyable {
         let mut result = Vector<V>();
-        result.Reserve(this.pairs->Length() - this.index);
+        result.Reserve(this.pairs.Length() - this.index);
 
-        while this.index < this.pairs->Length() {
-            result.PushBack((*this.pairs)[this.index].1.Copy());
+        while this.index < this.pairs.Length() {
+            result.PushBack(this.pairs[this.index].1.Copy());
             this.index += 1;
         }
 

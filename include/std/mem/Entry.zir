@@ -68,34 +68,42 @@ extern "C" {
     }
 
     fn TriglavNewHeap() -> *mut TriglavHeap {
-        let heap = unsafe { malloc(size_of<TriglavHeap>()) as *mut TriglavHeap };
+        let heap = unsafe { &mut *(malloc(size_of<TriglavHeap>()) as *mut TriglavHeap) };
 
         for i in 0usize..36 {
-            heap->bins[i] = null;
+            heap.bins[i] = null;
         }
 
-        heap->chunk_ptr = null;
-        heap->chunk_end = null;
+        heap.chunk_ptr = null;
+        heap.chunk_end = null;
         heap
     }
 
     fn TriglavAdoptHeap(retired: *mut TriglavHeap) {
-        let heap = TriglavCurrentHeap();
+        let heap = unsafe { &mut *TriglavCurrentHeap() };
 
         for i in 0usize..36 {
-            let first = retired->bins[i];
+            let first = unsafe { (*retired).bins[i] };
             if first == null { continue; }
             let mut last = first;
 
-            while unsafe { *(last as **mut u8) != null } {
-                unsafe { last = *(last as **mut u8); }
+            unsafe {
+                while *(last as **mut u8) != null { last = *(last as **mut u8); }
+                *(last as *mut *mut u8) = heap.bins[i];
             }
 
-            unsafe { *(last as *mut *mut u8) = heap->bins[i]; }
-            heap->bins[i] = first;
+            heap.bins[i] = first;
         }
 
         unsafe { free(retired as *mut void); }
+    }
+
+    fn TriglavBlock(header: *mut u8, capacity: usize, bin: usize) -> *mut void {
+        unsafe {
+            let words = header as *mut usize;
+            (words[0], words[1]) = (capacity, bin);
+            (header + 8) as *mut void
+        }
     }
 
     fn TriglavOutOfMemory() -> ! {
@@ -143,35 +151,31 @@ extern "C" {
                 (35usize, 4096usize)
             };
 
-            let heap = TriglavCurrentHeap();
-            let cached = heap->bins[bin];
+            let heap = unsafe { &mut *TriglavCurrentHeap() };
+            let cached = heap.bins[bin];
 
             if cached != null {
-                unsafe { heap->bins[bin] = *(cached as **mut u8); }
+                unsafe { heap.bins[bin] = *(cached as **mut u8); }
                 return cached as *mut void;
             }
 
             let total = capacity + 8;
 
-            if heap->chunk_ptr == null || (heap->chunk_end as usize) - (heap->chunk_ptr as usize) < total {
+            if heap.chunk_ptr == null || (heap.chunk_end as usize) - (heap.chunk_ptr as usize) < total {
                 let chunk = unsafe { TriglavAllocate(32768) as *mut u8 };
                 if chunk == null { TriglavOutOfMemory(); }
-                heap->chunk_ptr = chunk;
-                heap->chunk_end = chunk + 32768;
+                heap.chunk_ptr = chunk;
+                heap.chunk_end = chunk + 32768;
             }
 
-            let header = unsafe { heap->chunk_ptr as *mut usize };
-            heap->chunk_ptr = heap->chunk_ptr + total;
-            header[0] = capacity;
-            header[1] = bin;
-            return unsafe { (header as *mut u8 + 8) as *mut void };
+            let header = heap.chunk_ptr;
+            heap.chunk_ptr = header + total;
+            return TriglavBlock(header, capacity, bin);
         }
 
-        let header = unsafe { TriglavAllocate(aligned + 8) as *mut usize };
+        let header = unsafe { TriglavAllocate(aligned + 8) as *mut u8 };
         if header == null { TriglavOutOfMemory(); }
-        header[0] = aligned;
-        header[1] = 0xFFFFFFFF;
-        return unsafe { (header as *mut u8 + 8) as *mut void };
+        return TriglavBlock(header, aligned, 0xFFFFFFFF);
 #[else]
         return HeapAlloc(GetProcessHeap(), 0, size);
 #[endif]
@@ -181,13 +185,13 @@ extern "C" {
         if ptr == null { return; }
 #[if TRIGLAV]
         let header = unsafe { ((ptr as *mut u8) - 8) as *mut usize };
-        let bin = header[1];
+        let bin = unsafe { header[1] };
 
         if bin < 36 {
-            let heap = TriglavCurrentHeap();
             unsafe {
-                *(ptr as *mut *mut u8) = heap->bins[bin];
-                heap->bins[bin] = ptr as *mut u8;
+                let heap = &mut *TriglavCurrentHeap();
+                *(ptr as *mut *mut u8) = heap.bins[bin];
+                heap.bins[bin] = ptr as *mut u8;
             }
             return;
         }
@@ -207,7 +211,7 @@ extern "C" {
 
         if size >= 16 && (((target as usize) ^ (source as usize)) & 3) == 0 {
             while ((target as usize) & 3) != 0 {
-                *target = *source;
+                unsafe { *target = *source; }
                 target = target + 1;
                 source = source + 1;
             }
@@ -217,6 +221,7 @@ extern "C" {
                 let b = unsafe { *((source + 4) as *u32) };
                 let c = unsafe { *((source + 8) as *u32) };
                 let d = unsafe { *((source + 12) as *u32) };
+
                 unsafe {
                     *(target as *mut u32) = a;
                     *((target + 4) as *mut u32) = b;
@@ -235,7 +240,7 @@ extern "C" {
         }
 
         while target != end {
-            *target = *source;
+            unsafe { *target = *source; }
             target = target + 1;
             source = source + 1;
         }
@@ -273,7 +278,7 @@ extern "C" {
 
         if num >= 16 {
             while ((target as usize) & 3) != 0 {
-                *target = byte;
+                unsafe { *target = byte; }
                 target = target + 1;
             }
 
@@ -296,7 +301,7 @@ extern "C" {
         }
 
         while target != end {
-            *target = byte;
+            unsafe { *target = byte; }
             target = target + 1;
         }
 #[else]
@@ -321,7 +326,7 @@ extern "C" {
         if size == 0 { unsafe { free(ptr); } return null; }
 #[if TRIGLAV]
         let header = unsafe { ((ptr as *mut u8) - 8) as *usize };
-        let old_size = header[0];
+        let old_size = unsafe { header[0] };
 #[else]
         let old_size = HeapSize(GetProcessHeap(), 0, ptr);
 #[endif]

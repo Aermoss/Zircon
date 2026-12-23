@@ -14,32 +14,30 @@
  * limitations under the License.
  */
 
-#[include "std/std", "std/cmp", "std/hash", "std/mem", "std/vec", "std/opt" : *]
+#[include "std/std", "std/cmp", "std/hash", "std/mem", "std/panic", "std/vec", "std/opt" : *]
 
 extern "C" {
     fn strlen(str: *i8) -> usize #[if LIBC] ; #[else] {
-        let mut pointer = str;
+        unsafe {
+            let mut pointer = str;
 
-        while ((pointer as usize) & 3) != 0 {
-            if *pointer == '\0' { return (pointer as usize) - (str as usize); }
-            pointer = pointer + 1;
+            while ((pointer as usize) & 3) != 0 {
+                if *pointer == '\0' { return (pointer as usize) - (str as usize); }
+                pointer = pointer + 1;
+            }
+
+            let mut words = pointer as *u32;
+
+            loop {
+                let word = *words;
+                if ((word - 0x01010101) & !word & 0x80808080) != 0 { break; }
+                words = words + 1;
+            }
+
+            pointer = words as *i8;
+            while *pointer != '\0' { pointer = pointer + 1; }
+            (pointer as usize) - (str as usize)
         }
-
-        let mut words = unsafe { pointer as *u32 };
-
-        loop {
-            let word = *words;
-            if ((word - 0x01010101) & !word & 0x80808080) != 0 { break; }
-            words = words + 1;
-        }
-
-        unsafe { pointer = words as *i8; }
-
-        while *pointer != '\0' {
-            pointer = pointer + 1;
-        }
-
-        (pointer as usize) - (str as usize)
     } #[endif]
 }
 
@@ -411,7 +409,7 @@ class String: Comparable, Hashable, Display {
 
     String(&mut this, character: i8) {
         this.Allocate(1);
-        this.data[0] = character;
+        unsafe { this.data[0] = character; }
     }
 
     String(&mut this, string: *i8) {
@@ -433,7 +431,7 @@ class String: Comparable, Hashable, Display {
 
         let mut available: usize = 0;
 
-        while available < length && string[available] != '\0' {
+        while available < length && unsafe { string[available] } != '\0' {
             available += 1;
         }
 
@@ -459,7 +457,7 @@ class String: Comparable, Hashable, Display {
         let mut other_length: usize = 0;
 
         if string != null {
-            while other_length < start + length && string[other_length] != '\0' {
+            while other_length < start + length && unsafe { string[other_length] } != '\0' {
                 other_length += 1;
             }
         }
@@ -483,7 +481,7 @@ class String: Comparable, Hashable, Display {
             return;
         }
 
-        if start + length > other.length {
+        if length > other.length - start {
             length = other.length - start;
         }
 
@@ -498,17 +496,20 @@ class String: Comparable, Hashable, Display {
     pub fn Data(&this) -> *i8 { this.data }
     pub fn Data(&mut this) -> *mut i8 { this.data }
 
+    pub fn AsSlice(&this) -> &[i8] { unsafe { slice(this.data, this.length) } }
+    pub fn AsSlice(&mut this) -> &mut [i8] { unsafe { slice(this.data, this.length) } }
+
     pub fn Empty(&this) -> bool { this.length == 0 }
     pub fn Size(&this) -> usize { this.length + 1 }
     pub fn Length(&this) -> usize { this.length }
 
     fn Allocate(&mut this, length: usize) {
         (this.data, this.length, this.capacity) = (new i8[length + 1], length, length);
-        this.data[length] = '\0';
+        unsafe { this.data[length] = '\0'; }
     }
 
     fn Release(&mut this) {
-        if this.data != null { delete[] this.data; }
+        if this.data != null { unsafe { delete[] this.data; } }
         (this.data, this.length, this.capacity) = (null, 0, 0);
     }
 
@@ -522,12 +523,12 @@ class String: Comparable, Hashable, Display {
             let data = new i8[capacity + 1];
             if this.data != null { unsafe { memcpy(data, this.data, this.length); } }
             unsafe { memcpy((data + this.length), string, count); }
-            if this.data != null { delete[] this.data; }
+            if this.data != null { unsafe { delete[] this.data; } }
             (this.data, this.capacity) = (data, capacity);
         }
 
         this.length = length;
-        this.data[length] = '\0';
+        unsafe { this.data[length] = '\0'; }
     }
 
     pub fn Clear(&mut this) {
@@ -542,7 +543,7 @@ class String: Comparable, Hashable, Display {
             let mut result = String();
 
             while value > 0 {
-                result += "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[(value % base) as usize];
+                result += unsafe { "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[(value % base) as usize] };
                 value /= base;
             }
 
@@ -652,7 +653,7 @@ class String: Comparable, Hashable, Display {
         let mut result: HostUnsigned = 0;
 
         for i in start..this.length {
-            let c = this.data[i];
+            let c = this[i];
 
             let value: HostUnsigned = if c >= '0' && c <= '9' {
                 (c - '0') as HostUnsigned
@@ -713,18 +714,18 @@ class String: Comparable, Hashable, Display {
             i = 1;
         }
 
-        while i < this.length && this.data[i] >= '0' && this.data[i] <= '9' {
-            if significant > 0 || this.data[i] != '0' { significant += 1; }
-            BigMultiplyAdd(&mut mantissa, 10, (this.data[i] - '0') as u32);
+        while i < this.length && this[i] >= '0' && this[i] <= '9' {
+            if significant > 0 || this[i] != '0' { significant += 1; }
+            BigMultiplyAdd(&mut mantissa, 10, (this[i] - '0') as u32);
             (i, digits) = (i + 1, digits + 1);
         }
 
-        if i < this.length && this.data[i] == '.' {
+        if i < this.length && this[i] == '.' {
             i += 1;
 
-            while i < this.length && this.data[i] >= '0' && this.data[i] <= '9' {
-                if significant > 0 || this.data[i] != '0' { significant += 1; }
-                BigMultiplyAdd(&mut mantissa, 10, (this.data[i] - '0') as u32);
+            while i < this.length && this[i] >= '0' && this[i] <= '9' {
+                if significant > 0 || this[i] != '0' { significant += 1; }
+                BigMultiplyAdd(&mut mantissa, 10, (this[i] - '0') as u32);
                 (i, digits, fraction_digits) = (i + 1, digits + 1, fraction_digits + 1);
             }
         }
@@ -733,24 +734,24 @@ class String: Comparable, Hashable, Display {
             return Option<f64>::None;
         }
 
-        if i < this.length && (this.data[i] == 'e' || this.data[i] == 'E') {
+        if i < this.length && (this[i] == 'e' || this[i] == 'E') {
             i += 1;
             let mut negative_exponent = false;
 
             if i < this.length {
-                if this.data[i] == '-' {
+                if this[i] == '-' {
                     negative_exponent = true;
                     i += 1;
-                } else if this.data[i] == '+' {
+                } else if this[i] == '+' {
                     i += 1;
                 }
             }
 
             let mut exponent_digits = 0;
 
-            while i < this.length && this.data[i] >= '0' && this.data[i] <= '9' {
+            while i < this.length && this[i] >= '0' && this[i] <= '9' {
                 if exponent < 100000 {
-                    exponent = exponent * 10 + (this.data[i] - '0') as HostSigned;
+                    exponent = exponent * 10 + (this[i] - '0') as HostSigned;
                 }
 
                 (i, exponent_digits) = (i + 1, exponent_digits + 1);
@@ -776,9 +777,9 @@ class String: Comparable, Hashable, Display {
         result.Allocate(this.length);
 
         for i in 0..this.length {
-            let mut c = this.data[i];
+            let mut c = this[i];
             if c >= 'A' && c <= 'Z' { c += 32; }
-            result.data[i] = c;
+            result[i] = c;
         }
 
         result
@@ -789,9 +790,9 @@ class String: Comparable, Hashable, Display {
         result.Allocate(this.length);
 
         for i in 0..this.length {
-            let mut c = this.data[i];
+            let mut c = this[i];
             if c >= 'a' && c <= 'z' { c -= 32; }
-            result.data[i] = c;
+            result[i] = c;
         }
 
         result
@@ -802,7 +803,7 @@ class String: Comparable, Hashable, Display {
         result.Allocate(this.length);
 
         for i in 0..this.length {
-            result.data[i] = this.data[this.length - 1 - i];
+            result[i] = this[this.length - 1 - i];
         }
 
         result
@@ -846,7 +847,7 @@ class String: Comparable, Hashable, Display {
         let mut i: usize = 0;
 
         while i < this.length {
-            let lead = this.data[i] as u8 as u32;
+            let lead = this[i] as u8 as u32;
 
             let (count, minimum): (usize, u32) = if lead < 0x80 {
                 i += 1;
@@ -865,7 +866,7 @@ class String: Comparable, Hashable, Display {
             let mut code = lead & ((0x3F as u32) >> (count as u32));
 
             for j in 1..(count + 1) {
-                let next = this.data[i + j] as u8 as u32;
+                let next = this[i + j] as u8 as u32;
                 if (next & 0xC0) != 0x80 { return i; }
                 code = (code << 6) | (next & 0x3F);
             }
@@ -885,33 +886,33 @@ class String: Comparable, Hashable, Display {
         let mut result = String();
 
         for i in 0..this.length {
-            if this.data[i] == '\a' {
+            if this[i] == '\a' {
                 result += "\\a";
-            } else if this.data[i] == '\b' {
+            } else if this[i] == '\b' {
                 result += "\\b";
-            } else if this.data[i] == '\f' {
+            } else if this[i] == '\f' {
                 result += "\\f";
-            } else if this.data[i] == '\n' {
+            } else if this[i] == '\n' {
                 result += "\\n";
-            } else if this.data[i] == '\r' {
+            } else if this[i] == '\r' {
                 result += "\\r";
-            } else if this.data[i] == '\t' {
+            } else if this[i] == '\t' {
                 result += "\\t";
-            } else if this.data[i] == '\v' {
+            } else if this[i] == '\v' {
                 result += "\\v";
-            } else if this.data[i] == '\\' {
+            } else if this[i] == '\\' {
                 result += "\\\\";
-            } else if this.data[i] == '"' {
+            } else if this[i] == '"' {
                 result += "\\\"";
-            } else if this.data[i] == '\'' {
+            } else if this[i] == '\'' {
                 result += "\\'";
-            } else if (this.data[i] >= 0 && this.data[i] < ' ') || this.data[i] == 127 {
+            } else if (this[i] >= 0 && this[i] < ' ') || this[i] == 127 {
                 let digits = "0123456789abcdef";
                 result += "\\x";
-                result += digits[(this.data[i] >> 4) as usize];
-                result += digits[(this.data[i] & 15) as usize];
+                result += unsafe { digits[(this[i] >> 4) as usize] };
+                result += unsafe { digits[(this[i] & 15) as usize] };
             } else {
-                result += this.data[i];
+                result += this[i];
             }
         }
 
@@ -947,7 +948,7 @@ class String: Comparable, Hashable, Display {
             let mut _match = true;
 
             for j in 0..from_length {
-                if i + j >= this.length || this.data[i + j] != from[j] {
+                if i + j >= this.length || this[i + j] != unsafe { from[j] } {
                     _match = false;
                     break;
                 }
@@ -957,7 +958,7 @@ class String: Comparable, Hashable, Display {
                 result.Append(to, to_length);
                 i += from_length;
             } else {
-                result += this.data[i];
+                result += this[i];
                 i += 1;
             }
         }
@@ -967,25 +968,15 @@ class String: Comparable, Hashable, Display {
 
     pub fn SubString(&this, start: usize) -> String {
         if start < this.length {
-            String(this.data + start)
+            this.SubString(start, this.length - start)
         } else {
             String()
         }
     }
 
-    pub fn SubString(&this, start: usize, mut length: usize) -> String {
+    pub fn SubString(&this, start: usize, length: usize) -> String {
         if start < this.length {
-            let mut result = String();
-
-            if start + length > this.length {
-                length = this.length - start;
-            }
-
-            for i in 0..length {
-                result += this.data[start + i];
-            }
-
-            result
+            String(this, start, length)
         } else {
             String()
         }
@@ -1021,7 +1012,7 @@ class String: Comparable, Hashable, Display {
         if length > this.length { return false; }
 
         for i in 0..length {
-            if this.data[i] != prefix[i] {
+            if this[i] != unsafe { prefix[i] } {
                 return false;
             }
         }
@@ -1031,7 +1022,7 @@ class String: Comparable, Hashable, Display {
 
     pub fn StartsWith(&this, character: i8) -> bool {
         if this.length == 0 { return false; }
-        this.data[0] == character
+        this[0] == character
     }
 
     pub fn EndsWith(&this, suffix: &String) -> bool {
@@ -1049,7 +1040,7 @@ class String: Comparable, Hashable, Display {
         let start = this.length - length;
 
         for i in 0..length {
-            if this.data[start + i] != suffix[i] {
+            if this[start + i] != unsafe { suffix[i] } {
                 return false;
             }
         }
@@ -1059,7 +1050,7 @@ class String: Comparable, Hashable, Display {
 
     pub fn EndsWith(&this, character: i8) -> bool {
         if this.length == 0 { return false; }
-        this.data[this.length - 1] == character
+        this[this.length - 1] == character
     }
 
     pub fn Split(&this, delimiter: &String) -> Vector<String> {
@@ -1079,7 +1070,7 @@ class String: Comparable, Hashable, Display {
         }
 
         if length == 1 {
-            return this.Split(delimiter[0]);
+            return this.Split(unsafe { delimiter[0] });
         }
 
         let mut current = String();
@@ -1090,7 +1081,7 @@ class String: Comparable, Hashable, Display {
 
             if i + length <= this.length {
                 for j in 0..length {
-                    if this.data[i + j] != delimiter[j] {
+                    if this[i + j] != unsafe { delimiter[j] } {
                         found = false;
                         break;
                     }
@@ -1104,7 +1095,7 @@ class String: Comparable, Hashable, Display {
                 current = String();
                 i += length;
             } else {
-                current += this.data[i];
+                current += this[i];
                 i += 1;
             }
         }
@@ -1121,8 +1112,8 @@ class String: Comparable, Hashable, Display {
         let mut current = String();
 
         for i in 0..this.length {
-            if this.data[i] != delimiter {
-                current += this.data[i];
+            if this[i] != delimiter {
+                current += this[i];
             } else {
                 result.PushBack(current);
                 current = "";
@@ -1155,7 +1146,7 @@ class String: Comparable, Hashable, Display {
             let mut found = true;
 
             for j in 0..length {
-                if this.data[i + j] != substring[j] {
+                if this[i + j] != unsafe { substring[j] } {
                     found = false;
                     break;
                 }
@@ -1176,7 +1167,7 @@ class String: Comparable, Hashable, Display {
         let mut count: usize = 0;
 
         for i in 0..this.length {
-            if this.data[i] == character {
+            if this[i] == character {
                 count += 1;
             }
         }
@@ -1200,7 +1191,7 @@ class String: Comparable, Hashable, Display {
             let mut found = true;
 
             for j in 0..length {
-                if this.data[i + j] != substring[j] {
+                if this[i + j] != unsafe { substring[j] } {
                     found = false;
                     break;
                 }
@@ -1216,7 +1207,7 @@ class String: Comparable, Hashable, Display {
 
     pub fn Find(&this, character: i8) -> Option<usize> {
         for i in 0..this.length {
-            if this.data[i] == character {
+            if this[i] == character {
                 return Option<usize>::Some(i);
             }
         }
@@ -1227,13 +1218,13 @@ class String: Comparable, Hashable, Display {
     pub fn Strip(&this) -> String {
         let mut start: usize = 0;
 
-        while start < this.length && (this.data[start] == ' ' || this.data[start] == '\t') {
+        while start < this.length && (this[start] == ' ' || this[start] == '\t') {
             start += 1;
         }
 
         let mut end = this.length;
 
-        while end > start && (this.data[end - 1] == ' ' || this.data[end - 1] == '\t' || this.data[end - 1] == '\n' || this.data[end - 1] == '\r') {
+        while end > start && (this[end - 1] == ' ' || this[end - 1] == '\t' || this[end - 1] == '\n' || this[end - 1] == '\r') {
             end -= 1;
         }
 
@@ -1248,7 +1239,7 @@ class String: Comparable, Hashable, Display {
 #[endif]
 
         for i in 0..this.length {
-            let character = this.data[i];
+            let character = this[i];
             hash = hash ^ (character as HostUnsigned & 0xFF);
 #[if SVAROG]
             hash = hash * 0x01000193;
@@ -1288,7 +1279,7 @@ class String: Comparable, Hashable, Display {
     pub fn operator=(&mut this, character: i8) -> &mut String {
         this.Release();
         this.Allocate(1);
-        this.data[0] = character;
+        unsafe { this.data[0] = character; }
         this
     }
 
@@ -1355,7 +1346,7 @@ class String: Comparable, Hashable, Display {
         if this.length != other.length { return false; }
 
         for i in 0..this.length {
-            if this.data[i] != other.data[i] { return false; }
+            if this[i] != other[i] { return false; }
         }
 
         true
@@ -1365,23 +1356,24 @@ class String: Comparable, Hashable, Display {
         if this.data == null || string == null { return false; }
 
         for i in 0..this.length {
-            if string[i] == '\0' || this.data[i] != string[i] { return false; }
+            let character = unsafe { string[i] };
+            if character == '\0' || this[i] != character { return false; }
         }
 
-        string[this.length] == '\0'
+        unsafe { string[this.length] == '\0' }
     }
 
     pub fn operator==(&this, character: i8) -> bool {
         if this.data == null { return false; }
         if this.length != 1 { return false; }
-        this.data[0] == character
+        this[0] == character
     }
 
     pub fn operator<(&this, other: &String) -> bool {
         let count = if this.length < other.length { this.length } else { other.length };
 
         for i in 0..count {
-            let (left, right) = (this.data[i] as u8, other.data[i] as u8);
+            let (left, right) = (this[i] as u8, other[i] as u8);
             if left != right { return left < right; }
         }
 
@@ -1396,12 +1388,16 @@ class String: Comparable, Hashable, Display {
         !(this == character)
     }
 
+    @track_caller
     pub fn operator[](&this, index: usize) -> &i8 {
-        &this.data[index]
+        if index >= this.length { PanicIndex(index, this.length); }
+        unsafe { &this.data[index] }
     }
 
+    @track_caller
     pub fn operator[](&mut this, index: usize) -> &mut i8 {
-        &mut this.data[index]
+        if index >= this.length { PanicIndex(index, this.length); }
+        unsafe { &mut this.data[index] }
     }
 
     pub fn Iter(&this) -> SliceIterator<i8> {

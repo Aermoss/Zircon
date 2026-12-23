@@ -21,14 +21,19 @@ const MIR_NO_PLACE: usize = 0xFFFFFFFF;
 class MIRInitializationPlace {
     pub name: String,
     pub field: bool,
-    pub flag: *MIRValue,
+    pub flag: Option<&MIRValue>,
     pub probe: bool,
     pub immutable: bool,
     pub moved = false,
-    pub moves = Vector<*ASTNode>();
+    pub moves = Vector<&ASTNode>();
 
-    MIRInitializationPlace(&mut this, name: String, field: bool, flag: *MIRValue, probe: bool, immutable: bool) {
+    MIRInitializationPlace(&mut this, name: String, field: bool, flag: Option<&MIRValue>, probe: bool, immutable: bool) {
         (this.name, this.field, this.flag, this.probe, this.immutable) = (name, field, flag, probe, immutable);
+    }
+
+    pub fn AddMove(&mut this, node: &ASTNode) {
+        for moved in this.moves { if SameObject(moved, node) { return; } }
+        this.moves.PushBack(node);
     }
 }
 
@@ -37,12 +42,12 @@ enum MIRInitializationEvent: u8 {
 }
 
 class MIRInitializationMarker {
-    pub block: *MIRBlock,
+    pub block: &MIRBlock,
     pub event: MIRInitializationEvent,
     pub place: usize,
-    pub node: *ASTNode;
+    pub node: Option<&ASTNode>;
 
-    MIRInitializationMarker(&mut this, block: *MIRBlock, event: MIRInitializationEvent, place: usize, node: *ASTNode) {
+    MIRInitializationMarker(&mut this, block: &MIRBlock, event: MIRInitializationEvent, place: usize, node: Option<&ASTNode>) {
         (this.block, this.event, this.place, this.node) = (block, event, place, node);
     }
 }
@@ -53,20 +58,20 @@ class MIRInitializationAnalysis {
     blocks: usize = 0,
     reachable = Vector<bool>(),
     predecessors = Vector<Vector<usize>>(),
-    events = Vector<Vector<*MIRInitializationMarker>>(),
+    events = Vector<Vector<&MIRInitializationMarker>>(),
     maybe_in = Vector<bool>(),
     maybe_out = Vector<bool>(),
     definite_in = Vector<bool>(),
     definite_out = Vector<bool>();
 
-    pub fn Run(&mut this, function: *MIRFunctionDeclaration, places: &Vector<*MIRInitializationPlace>, markers: &Vector<*MIRInitializationMarker>, constructor: bool, type_name: &String, node: *ASTNode) {
-        (this.count, this.blocks) = (places.Length(), function->blocks.Length());
+    pub fn Run(&mut this, function: &MIRFunctionDeclaration, places: &Vector<&MIRInitializationPlace>, markers: &Vector<&MIRInitializationMarker>, constructor: bool, type_name: &String, node: &ASTNode) {
+        (this.count, this.blocks) = (places.Length(), function.blocks.Length());
         if this.count == 0 || this.blocks == 0 { return; }
 
         let mut indices = Map<*MIRBlock, usize>();
 
         for i in 0..this.blocks {
-            indices[function->blocks[i] as *MIRBlock] = i;
+            indices[function.blocks[i] as &MIRBlock] = i;
         }
 
         this.events.Resize(this.blocks);
@@ -74,7 +79,7 @@ class MIRInitializationAnalysis {
         this.reachable.Resize(this.blocks);
 
         for marker in markers {
-            let index = indices.Get(&marker->block, MIR_NO_BLOCK);
+            let index = indices.Get(&marker.block, MIR_NO_BLOCK);
             if index != MIR_NO_BLOCK { this.events[index].PushBack(marker); }
         }
 
@@ -85,7 +90,7 @@ class MIRInitializationAnalysis {
         while !stack.Empty() {
             let block = stack.PopBack().Unwrap();
 
-            for successor in MIRSuccessors(function->blocks[block]) {
+            for successor in MIRSuccessors(function.blocks[block]) {
                 let target = indices.Get(successor, MIR_NO_BLOCK);
                 if target == MIR_NO_BLOCK { continue; }
                 this.predecessors[target].PushBack(block);
@@ -169,7 +174,7 @@ class MIRInitializationAnalysis {
         }
 
         for marker in this.events[block] {
-            this.Apply(marker->event, &mut maybe[marker->place], &mut definite[marker->place]);
+            this.Apply(marker.event, &mut maybe[marker.place], &mut definite[marker.place]);
         }
 
         let mut changed = false;
@@ -184,7 +189,7 @@ class MIRInitializationAnalysis {
         changed
     }
 
-    fn Report(&mut this, function: *MIRFunctionDeclaration, places: &Vector<*MIRInitializationPlace>, constructor: bool, type_name: &String, node: *ASTNode) {
+    fn Report(&mut this, function: &MIRFunctionDeclaration, places: &Vector<&MIRInitializationPlace>, constructor: bool, type_name: &String, node: &ASTNode) {
         let (mut some_missing, mut all_missing, mut reported) = (Vector<bool>(), Vector<bool>(), Vector<bool>());
         let mut reassigned = Vector<bool>();
         let mut returned = false;
@@ -208,41 +213,41 @@ class MIRInitializationAnalysis {
             }
 
             for marker in this.events[block] {
-                if marker->event == MIRInitializationEvent::Initialize && places[marker->place]->immutable && !definite[marker->place] && !reassigned[marker->place] {
-                    let place = places[marker->place];
-                    let state = if maybe[marker->place] { " may already be initialized" } else { " is already initialized" };
-                    Logger::Log("Cannot assign twice to immutable variable '" + place->name + "', it" + state + ".", if marker->node != null { marker->node } else { node }, LogSeverity::Error);
-                    reassigned[marker->place] = true;
+                if marker.event == MIRInitializationEvent::Initialize && places[marker.place].immutable && !definite[marker.place] && !reassigned[marker.place] {
+                    let place = places[marker.place];
+                    let state = if maybe[marker.place] { " may already be initialized" } else { " is already initialized" };
+                    Logger::Log("Cannot assign twice to immutable variable '" + place.name + "', it" + state + ".", marker.node.UnwrapOr(node), LogSeverity::Error);
+                    reassigned[marker.place] = true;
                 }
 
-                if marker->event == MIRInitializationEvent::Use && maybe[marker->place] && !reported[marker->place] {
-                    if places[marker->place]->probe {
-                        reported[marker->place] = true;
-                        this.Apply(marker->event, &mut maybe[marker->place], &mut definite[marker->place]);
+                if marker.event == MIRInitializationEvent::Use && maybe[marker.place] && !reported[marker.place] {
+                    if places[marker.place].probe {
+                        reported[marker.place] = true;
+                        this.Apply(marker.event, &mut maybe[marker.place], &mut definite[marker.place]);
                         continue;
                     }
 
-                    let place = places[marker->place];
-                    let subject = (if place->field { "Field '" } else { "Variable '" }) + place->name + "'";
-                    let usage = if place->moved {
-                        if definite[marker->place] { " is used after being moved." } else { " may be used after being moved." }
+                    let place = places[marker.place];
+                    let subject = (if place.field { "Field '" } else { "Variable '" }) + place.name + "'";
+                    let usage = if place.moved {
+                        if definite[marker.place] { " is used after being moved." } else { " may be used after being moved." }
                     } else {
-                        if definite[marker->place] { " is used before being initialized." } else { " may be used before being initialized." }
+                        if definite[marker.place] { " is used before being initialized." } else { " may be used before being initialized." }
                     };
-                    Logger::Log(subject + usage, if marker->node != null { marker->node } else { node }, LogSeverity::Error);
-                    reported[marker->place] = true;
+                    Logger::Log(subject + usage, marker.node.UnwrapOr(node), LogSeverity::Error);
+                    reported[marker.place] = true;
 
-                    for moved in place->moves {
-                        Logger::Log("'" + place->name + "' is moved here.", moved, LogSeverity::Info);
+                    for moved in place.moves {
+                        Logger::Log("'" + place.name + "' is moved here.", moved, LogSeverity::Info);
                     }
                 }
 
-                this.Apply(marker->event, &mut maybe[marker->place], &mut definite[marker->place]);
+                this.Apply(marker.event, &mut maybe[marker.place], &mut definite[marker.place]);
             }
 
-            let terminator = function->blocks[block]->terminator;
+            let terminator = function.blocks[block].terminator;
 
-            if constructor && terminator != null && terminator->kind == MIRTerminatorKind::Return {
+            if constructor && terminator.IsSome() && terminator.Unwrap().kind == MIRTerminatorKind::Return {
                 returned = true;
 
                 for place in 0..this.count {
@@ -253,18 +258,18 @@ class MIRInitializationAnalysis {
         }
 
         for place in 0..this.count {
-            this.redundant.PushBack(places[place]->probe && constructor && returned && !reported[place] && !some_missing[place]);
+            this.redundant.PushBack(places[place].probe && constructor && returned && !reported[place] && !some_missing[place]);
         }
 
         if !constructor || !returned { return; }
 
         for place in 0..this.count {
-            if !places[place]->field || places[place]->probe || !some_missing[place] || reported[place] { continue; }
+            if !places[place].field || places[place].probe || !some_missing[place] || reported[place] { continue; }
 
             if all_missing[place] {
-                Logger::Log("Field '" + places[place]->name + "' is not initialized in the constructor of '" + type_name + "'.", node, LogSeverity::Error);
+                Logger::Log("Field '" + places[place].name + "' is not initialized in the constructor of '" + type_name + "'.", node, LogSeverity::Error);
             } else {
-                Logger::Log("Field '" + places[place]->name + "' is not initialized on every path of the constructor of '" + type_name + "'.", node, LogSeverity::Error);
+                Logger::Log("Field '" + places[place].name + "' is not initialized on every path of the constructor of '" + type_name + "'.", node, LogSeverity::Error);
             }
         }
     }

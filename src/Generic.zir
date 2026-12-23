@@ -18,57 +18,57 @@
     "src/Scope.zir", "src/Symbol.zir", "src/HIR.zir" : *]
 
 class GenericInstance {
-    pub generic: *mut GenericDeclaration = null,
+    pub generic: &mut GenericDeclaration,
     pub demanded = false,
-    pub symbol: *Symbol = null,
-    pub scope: *mut Scope = null,
-    pub declaration: *mut HIRTypedDeclaration = null,
+    pub symbol: Option<&Symbol> = None,
+    pub scope: Option<&mut Scope> = None,
+    pub declaration: Option<&mut HIRTypedDeclaration> = None,
     pub completed = ::HIRLoweringPass::None,
     pub active = ::HIRLoweringPass::None,
-    pub types: Vector<*HIRType>,
-    pub node: *ASTNode,
+    pub types: Vector<&HIRType>,
+    pub node: Option<&ASTNode>,
     pub rejected: bool,
     pub probe: bool;
 
-    GenericInstance(&mut this, types: &Vector<*HIRType>, node: *ASTNode, rejected: bool, probe: bool) {
-        (this.types, this.node, this.rejected, this.probe) = (types.Copy(), node, rejected, probe);
+    GenericInstance(&mut this, generic: &mut GenericDeclaration, types: &Vector<&HIRType>, node: Option<&ASTNode>, rejected: bool, probe: bool) {
+        (this.generic, this.types, this.node, this.rejected, this.probe) = (generic, types.Copy(), node, rejected, probe);
     }
 }
 
 class GenericDeclaration {
     arena = Arena(),
-    instances = Vector<*mut GenericInstance>(),
+    instances = Vector<&mut GenericInstance>(),
 
-    pub declaration: *ASTDeclaration,
-    pub scope: *mut Scope,
-    pub _type: *HIRType,
+    pub declaration: &ASTDeclaration,
+    pub scope: &mut Scope,
+    pub _type: Option<&HIRType>,
 
     pub name: String,
     pub types: Vector<String>;
 
-    GenericDeclaration(&mut this, declaration: *ASTDeclaration) {
-        (this.declaration, this.scope, this._type) = (declaration, HIRLowerer::Get()->scope_manager.current, HIRLowerer::Get()->current_type);
+    GenericDeclaration(&mut this, declaration: &ASTDeclaration) {
+        (this.declaration, this.scope, this._type) = (declaration, HIRLowerer::Get().scope_manager.current, HIRLowerer::Get().current_type);
 
-        match declaration->kind {
+        match declaration.kind {
             ASTDeclarationKind::Type => {
-                let alias = declaration as *ASTTypeDeclaration;
-                (this.name, this.types) = (alias->name.Copy(), alias->types.Copy());
+                let alias = declaration as &ASTTypeDeclaration;
+                (this.name, this.types) = (alias.name.Copy(), alias.types.Copy());
             },
             ASTDeclarationKind::Class => {
-                let _class = declaration as *ASTClassDeclaration;
-                (this.name, this.types) = (_class->name.Copy(), _class->types.Copy());
+                let _class = declaration as &ASTClassDeclaration;
+                (this.name, this.types) = (_class.name.Copy(), _class.types.Copy());
             },
             ASTDeclarationKind::Structure => {
-                let structure = declaration as *ASTStructureDeclaration;
-                (this.name, this.types) = (structure->name.Copy(), structure->types.Copy());
+                let structure = declaration as &ASTStructureDeclaration;
+                (this.name, this.types) = (structure.name.Copy(), structure.types.Copy());
             },
             ASTDeclarationKind::Variant => {
-                let variant = declaration as *ASTVariantDeclaration;
-                (this.name, this.types) = (variant->name.Copy(), variant->types.Copy());
+                let variant = declaration as &ASTVariantDeclaration;
+                (this.name, this.types) = (variant.name.Copy(), variant.types.Copy());
             },
             _ => {
-                let function = declaration as *ASTFunctionDeclaration;
-                (this.name, this.types) = (function->name.Copy(), function->types.Copy());
+                let function = declaration as &ASTFunctionDeclaration;
+                (this.name, this.types) = (function.name.Copy(), function.types.Copy());
             }
         }
     }
@@ -79,161 +79,158 @@ class GenericDeclaration {
         }
     }
 
-    pub fn LowerInstance(&mut this, instance: *mut GenericInstance) {
-        let mut frame = HIRLoweringFrame(this.scope, this, this._type);
-        HIRLowerer::Get()->SwapFrame(&mut frame);
-        HIRLowerer::Get()->scope_manager.PushScope("<generic>".ToString(), true);
-        let probing = HIRLowerer::Get()->module->probing;
-        HIRLowerer::Get()->module->probing = instance->probe;
+    pub fn LowerInstance(&mut this, instance: &mut GenericInstance) {
+        let mut frame = HIRLoweringFrame(this.scope, Some(this), this._type);
+        HIRLowerer::Get().SwapFrame(&mut frame);
+        HIRLowerer::Get().scope_manager.PushScope("<generic>".ToString(), true);
+        let probing = HIRLowerer::Get().module.probing;
+        HIRLowerer::Get().module.probing = instance.probe;
 
         for i in 0..this.types.Length() {
-            HIRLowerer::Get()->scope_manager.current->Set(&this.types[i], instance->types[i], this.declaration);
+            HIRLowerer::Get().scope_manager.current.Set(&this.types[i], instance.types[i], Some(this.declaration));
         }
 
-        match this.declaration->kind {
+        match this.declaration.kind {
             ASTDeclarationKind::Type => {
-                if instance->completed == HIRLoweringPass::None {
-                    instance->active = HIRLoweringPass::Fourth;
-                    let _type = HIRLowerer::Get()->LowerType((this.declaration as *ASTTypeDeclaration)->_type);
-                    (instance->completed, instance->active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
+                if instance.completed == HIRLoweringPass::None {
+                    instance.active = HIRLoweringPass::Fourth;
+                    let _type = HIRLowerer::Get().LowerType((this.declaration as &ASTTypeDeclaration)._type.Unwrap());
+                    (instance.completed, instance.active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
 
-                    if _type != null {
-                        instance->symbol = this.arena.New<Symbol>(_type);
-                    }
+                    if let Some(_type) = _type { instance.symbol = Some(this.arena.New<Symbol>(_type)); }
                 }
             },
             ASTDeclarationKind::Class => {
-                let _class = this.declaration as *ASTClassDeclaration;
+                let _class = this.declaration as &ASTClassDeclaration;
 
-                if instance->completed < HIRLoweringPass::First && HIRLowerer::Get()->current_pass >= HIRLoweringPass::First {
-                    instance->active = HIRLoweringPass::First;
-                    let declaration = HIRLowerer::Get()->LowerClassDeclarationFirstPass(_class, instance).0;
-                    (instance->completed, instance->active) = (HIRLoweringPass::First, HIRLoweringPass::None);
-                    (instance->declaration, instance->scope) = (declaration, HIRLowerer::Get()->scope_manager.current);
-                    (instance->declaration as *mut HIRClassDeclaration)->instance = instance;
-                    instance->symbol = this.arena.New<Symbol>(instance->declaration->_type);
+                if instance.completed < HIRLoweringPass::First && HIRLowerer::Get().current_pass >= HIRLoweringPass::First {
+                    instance.active = HIRLoweringPass::First;
+                    let (declaration, scope) = HIRLowerer::Get().LowerClassDeclarationFirstPass(_class, true);
+                    (instance.completed, instance.active) = (HIRLoweringPass::First, HIRLoweringPass::None);
+                    (instance.declaration, instance.scope, declaration.instance) = (Some(declaration), Some(scope), Some(instance));
+                    instance.symbol = Some(this.arena.New<Symbol>(declaration._type));
                 }
 
-                if instance->completed < HIRLoweringPass::Second && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Second {
-                    instance->active = HIRLoweringPass::Second;
-                    HIRLowerer::Get()->LowerClassDeclarationSecondPass(instance->declaration as *mut HIRClassDeclaration, _class, instance->scope);
-                    (instance->completed, instance->active) = (HIRLoweringPass::Second, HIRLoweringPass::None);
+                if instance.completed < HIRLoweringPass::Second && HIRLowerer::Get().current_pass >= HIRLoweringPass::Second {
+                    instance.active = HIRLoweringPass::Second;
+                    HIRLowerer::Get().LowerClassDeclarationSecondPass(instance.declaration.Unwrap() as &mut HIRClassDeclaration, _class, instance.scope.Unwrap());
+                    (instance.completed, instance.active) = (HIRLoweringPass::Second, HIRLoweringPass::None);
                 }
 
-                if instance->demanded && instance->completed < HIRLoweringPass::Third && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Third {
-                    instance->active = HIRLoweringPass::Third;
-                    HIRLowerer::Get()->LowerClassDeclarationThirdPass(instance->declaration as *mut HIRClassDeclaration, _class, instance->scope);
-                    (instance->completed, instance->active) = (HIRLoweringPass::Third, HIRLoweringPass::None);
+                if instance.demanded && instance.completed < HIRLoweringPass::Third && HIRLowerer::Get().current_pass >= HIRLoweringPass::Third {
+                    instance.active = HIRLoweringPass::Third;
+                    HIRLowerer::Get().LowerClassDeclarationThirdPass(instance.declaration.Unwrap() as &mut HIRClassDeclaration, _class, instance.scope.Unwrap());
+                    (instance.completed, instance.active) = (HIRLoweringPass::Third, HIRLoweringPass::None);
                 }
 
-                if instance->demanded && instance->completed < HIRLoweringPass::Fourth && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Fourth {
-                    instance->active = HIRLoweringPass::Fourth;
-                    HIRLowerer::Get()->LowerClassDeclarationFourthPass(instance->declaration as *mut HIRClassDeclaration, _class, instance->scope);
-                    (instance->completed, instance->active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
+                if instance.demanded && instance.completed < HIRLoweringPass::Fourth && HIRLowerer::Get().current_pass >= HIRLoweringPass::Fourth {
+                    instance.active = HIRLoweringPass::Fourth;
+                    HIRLowerer::Get().LowerClassDeclarationFourthPass(instance.declaration.Unwrap() as &mut HIRClassDeclaration, _class, instance.scope.Unwrap());
+                    (instance.completed, instance.active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
                 }
             },
             ASTDeclarationKind::Structure => {
-                let structure = this.declaration as *ASTStructureDeclaration;
+                let structure = this.declaration as &ASTStructureDeclaration;
 
-                if instance->completed < HIRLoweringPass::First && HIRLowerer::Get()->current_pass >= HIRLoweringPass::First {
-                    instance->active = HIRLoweringPass::First;
-                    let declaration = HIRLowerer::Get()->LowerStructureDeclarationFirstPass(structure, instance).0;
-                    (instance->completed, instance->active) = (HIRLoweringPass::First, HIRLoweringPass::None);
-                    (instance->declaration, instance->scope) = (declaration, HIRLowerer::Get()->scope_manager.current);
-                    (instance->declaration as *mut HIRStructureDeclaration)->instance = instance;
-                    instance->symbol = this.arena.New<Symbol>(instance->declaration->_type);
+                if instance.completed < HIRLoweringPass::First && HIRLowerer::Get().current_pass >= HIRLoweringPass::First {
+                    instance.active = HIRLoweringPass::First;
+                    let (declaration, scope) = HIRLowerer::Get().LowerStructureDeclarationFirstPass(structure, true);
+                    (instance.completed, instance.active) = (HIRLoweringPass::First, HIRLoweringPass::None);
+                    (instance.declaration, instance.scope, declaration.instance) = (Some(declaration), Some(scope), Some(instance));
+                    instance.symbol = Some(this.arena.New<Symbol>(declaration._type));
                 }
 
-                if instance->completed < HIRLoweringPass::Second && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Second {
-                    instance->active = HIRLoweringPass::Second;
-                    HIRLowerer::Get()->LowerStructureDeclarationSecondPass(instance->declaration as *mut HIRStructureDeclaration, structure, instance->scope);
-                    (instance->completed, instance->active) = (HIRLoweringPass::Second, HIRLoweringPass::None);
+                if instance.completed < HIRLoweringPass::Second && HIRLowerer::Get().current_pass >= HIRLoweringPass::Second {
+                    instance.active = HIRLoweringPass::Second;
+                    HIRLowerer::Get().LowerStructureDeclarationSecondPass(instance.declaration.Unwrap() as &mut HIRStructureDeclaration, structure, instance.scope.Unwrap());
+                    (instance.completed, instance.active) = (HIRLoweringPass::Second, HIRLoweringPass::None);
                 }
 
-                if instance->demanded && instance->completed < HIRLoweringPass::Third && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Third {
-                    instance->active = HIRLoweringPass::Third;
-                    HIRLowerer::Get()->LowerStructureDeclarationThirdPass(instance->declaration as *mut HIRStructureDeclaration, structure, instance->scope);
-                    (instance->completed, instance->active) = (HIRLoweringPass::Third, HIRLoweringPass::None);
+                if instance.demanded && instance.completed < HIRLoweringPass::Third && HIRLowerer::Get().current_pass >= HIRLoweringPass::Third {
+                    instance.active = HIRLoweringPass::Third;
+                    HIRLowerer::Get().LowerStructureDeclarationThirdPass(instance.declaration.Unwrap() as &mut HIRStructureDeclaration, structure, instance.scope.Unwrap());
+                    (instance.completed, instance.active) = (HIRLoweringPass::Third, HIRLoweringPass::None);
                 }
 
-                if instance->demanded && instance->completed < HIRLoweringPass::Fourth && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Fourth {
-                    instance->active = HIRLoweringPass::Fourth;
-                    HIRLowerer::Get()->LowerStructureDeclarationFourthPass(instance->declaration as *mut HIRStructureDeclaration, structure, instance->scope);
-                    (instance->completed, instance->active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
+                if instance.demanded && instance.completed < HIRLoweringPass::Fourth && HIRLowerer::Get().current_pass >= HIRLoweringPass::Fourth {
+                    instance.active = HIRLoweringPass::Fourth;
+                    HIRLowerer::Get().LowerStructureDeclarationFourthPass(instance.declaration.Unwrap() as &mut HIRStructureDeclaration, structure, instance.scope.Unwrap());
+                    (instance.completed, instance.active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
                 }
             },
             ASTDeclarationKind::Variant => {
-                let variant = this.declaration as *ASTVariantDeclaration;
+                let variant = this.declaration as &ASTVariantDeclaration;
 
-                if instance->completed < HIRLoweringPass::First && HIRLowerer::Get()->current_pass >= HIRLoweringPass::First {
-                    instance->active = HIRLoweringPass::First;
-                    let declaration = HIRLowerer::Get()->LowerVariantDeclarationFirstPass(variant, instance).0;
-                    (instance->completed, instance->active) = (HIRLoweringPass::First, HIRLoweringPass::None);
-                    (instance->declaration, instance->scope) = (declaration, HIRLowerer::Get()->scope_manager.current);
-                    (instance->declaration as *mut HIRVariantDeclaration)->instance = instance;
-                    instance->symbol = this.arena.New<Symbol>(instance->declaration->_type);
+                if instance.completed < HIRLoweringPass::First && HIRLowerer::Get().current_pass >= HIRLoweringPass::First {
+                    instance.active = HIRLoweringPass::First;
+                    let (declaration, scope) = HIRLowerer::Get().LowerVariantDeclarationFirstPass(variant, true);
+                    (instance.completed, instance.active) = (HIRLoweringPass::First, HIRLoweringPass::None);
+                    (instance.declaration, instance.scope, declaration.instance) = (Some(declaration), Some(scope), Some(instance));
+                    instance.symbol = Some(this.arena.New<Symbol>(declaration._type));
                 }
 
-                if instance->completed < HIRLoweringPass::Second && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Second {
-                    instance->active = HIRLoweringPass::Second;
-                    HIRLowerer::Get()->LowerVariantDeclarationSecondPass(instance->declaration as *mut HIRVariantDeclaration, variant, instance->scope);
-                    (instance->completed, instance->active) = (HIRLoweringPass::Second, HIRLoweringPass::None);
+                if instance.completed < HIRLoweringPass::Second && HIRLowerer::Get().current_pass >= HIRLoweringPass::Second {
+                    instance.active = HIRLoweringPass::Second;
+                    HIRLowerer::Get().LowerVariantDeclarationSecondPass(instance.declaration.Unwrap() as &mut HIRVariantDeclaration, variant, instance.scope.Unwrap());
+                    (instance.completed, instance.active) = (HIRLoweringPass::Second, HIRLoweringPass::None);
                 }
 
-                if instance->demanded && instance->completed < HIRLoweringPass::Third && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Third {
-                    instance->active = HIRLoweringPass::Third;
-                    HIRLowerer::Get()->LowerVariantDeclarationThirdPass(instance->declaration as *mut HIRVariantDeclaration, variant, instance->scope);
-                    (instance->completed, instance->active) = (HIRLoweringPass::Third, HIRLoweringPass::None);
+                if instance.demanded && instance.completed < HIRLoweringPass::Third && HIRLowerer::Get().current_pass >= HIRLoweringPass::Third {
+                    instance.active = HIRLoweringPass::Third;
+                    HIRLowerer::Get().LowerVariantDeclarationThirdPass(instance.declaration.Unwrap() as &mut HIRVariantDeclaration, variant, instance.scope.Unwrap());
+                    (instance.completed, instance.active) = (HIRLoweringPass::Third, HIRLoweringPass::None);
                 }
 
-                if instance->demanded && instance->completed < HIRLoweringPass::Fourth && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Fourth {
-                    instance->active = HIRLoweringPass::Fourth;
-                    HIRLowerer::Get()->LowerVariantDeclarationFourthPass(instance->declaration as *mut HIRVariantDeclaration, variant, instance->scope);
-                    (instance->completed, instance->active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
+                if instance.demanded && instance.completed < HIRLoweringPass::Fourth && HIRLowerer::Get().current_pass >= HIRLoweringPass::Fourth {
+                    instance.active = HIRLoweringPass::Fourth;
+                    HIRLowerer::Get().LowerVariantDeclarationFourthPass(instance.declaration.Unwrap() as &mut HIRVariantDeclaration, variant, instance.scope.Unwrap());
+                    (instance.completed, instance.active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
                 }
             },
             _ => {
-                let function = this.declaration as *ASTFunctionDeclaration;
+                let function = this.declaration as &ASTFunctionDeclaration;
 
-                if instance->completed < HIRLoweringPass::Third && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Third {
-                    instance->active = HIRLoweringPass::Third;
-                    let declaration = HIRLowerer::Get()->LowerFunctionDeclarationFirstPass(function, instance);
-                    (instance->completed, instance->active) = (HIRLoweringPass::Third, HIRLoweringPass::None);
+                if instance.completed < HIRLoweringPass::Third && HIRLowerer::Get().current_pass >= HIRLoweringPass::Third {
+                    instance.active = HIRLoweringPass::Third;
+                    let declaration = HIRLowerer::Get().LowerFunctionDeclarationFirstPass(function, Some(instance));
+                    (instance.completed, instance.active) = (HIRLoweringPass::Third, HIRLoweringPass::None);
 
-                    if declaration != null {
-                        HIRLowerer::Get()->module->Add(declaration);
-                        (instance->declaration, declaration->instance) = (declaration, instance);
-                        instance->symbol = this.arena.New<Symbol>(declaration);
+                    if let Some(declaration) = declaration {
+                        HIRLowerer::Get().module.Add(declaration);
+                        (instance.declaration, declaration.instance) = (Some(declaration), Some(instance));
+                        instance.symbol = Some(this.arena.New<Symbol>(declaration));
                     }
                 }
 
-                if instance->declaration != null && !instance->rejected && instance->completed < HIRLoweringPass::Fourth && HIRLowerer::Get()->current_pass >= HIRLoweringPass::Fourth {
-                    instance->active = HIRLoweringPass::Fourth;
-                    HIRLowerer::Get()->LowerFunctionDeclarationSecondPass(instance->declaration as *mut HIRFunctionDeclaration, function);
-                    (instance->completed, instance->active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
+                if instance.declaration.IsSome() && !instance.rejected && instance.completed < HIRLoweringPass::Fourth && HIRLowerer::Get().current_pass >= HIRLoweringPass::Fourth {
+                    instance.active = HIRLoweringPass::Fourth;
+                    let errors = Logger::Get().errors;
+                    HIRLowerer::Get().LowerFunctionDeclarationSecondPass(instance.declaration.Unwrap() as &mut HIRFunctionDeclaration, function);
+                    (instance.completed, instance.active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
+                    if instance.node.IsSome() && Logger::Get().errors > errors { Logger::Log("'" + function.name + "' does not compile with the types used here.", instance.node, LogSeverity::Info); }
                 }
             }
         }
 
-        HIRLowerer::Get()->module->probing = probing;
-        HIRLowerer::Get()->scope_manager.PopScope();
-        HIRLowerer::Get()->SwapFrame(&mut frame);
+        HIRLowerer::Get().module.probing = probing;
+        HIRLowerer::Get().scope_manager.PopScope();
+        HIRLowerer::Get().SwapFrame(&mut frame);
     }
 
-    pub fn Complete(&mut this, instance: *mut GenericInstance) {
-        instance->demanded = true;
+    pub fn Complete(&mut this, instance: &mut GenericInstance) {
+        instance.demanded = true;
 
-        if instance->active == HIRLoweringPass::None {
+        if instance.active == HIRLoweringPass::None {
             this.LowerInstance(instance);
         }
     }
 
-    pub fn Instantiate(&mut this, types: &Vector<*HIRType>, node: *ASTNode) -> *GenericInstance {
-        let mut pack = false;
+    pub fn HasPack(&this) -> bool {
+        this.declaration.kind == ASTDeclarationKind::Function && !(this.declaration as &ASTFunctionDeclaration).pack_name.Empty()
+    }
 
-        if this.declaration->kind == ASTDeclarationKind::Function {
-            pack = !(this.declaration as *ASTFunctionDeclaration)->pack_name.Empty();
-        }
+    pub fn Instantiate(&mut this, types: &Vector<&HIRType>, node: Option<&ASTNode>) -> Option<&GenericInstance> {
+        let pack = this.HasPack();
 
         let mismatch = if pack {
             types.Length() < this.types.Length()
@@ -245,44 +242,46 @@ class GenericDeclaration {
             let mut expected = String::FromInteger(this.types.Length() as HostUnsigned);
             if pack { expected = "at least " + expected; }
             Logger::Log("Generic '" + this.name + "' expects " + expected + " type argument(s), but " + String::FromInteger(types.Length() as HostUnsigned) + " were provided.", node, LogSeverity::Error);
-            return null;
+            return None;
         }
 
-        let mut instance: *mut GenericInstance = null;
+        let mut existing: Option<&mut GenericInstance> = None;
 
         for current in this.instances {
-            if current->types.Length() != types.Length() {
+            if current.types.Length() != types.Length() {
                 continue;
             }
 
             let mut _match = true;
 
             for i in 0..types.Length() {
-                if !current->types[i]->IsSame(&*types[i]) {
+                if !current.types[i].IsSame(types[i]) {
                     _match = false;
                     break;
                 }
             }
 
             if _match {
-                instance = current;
+                existing = Some(current);
                 break;
             }
         }
 
-        if instance == null {
-            let rejected = !HIRLowerer::Get()->CheckBounds(this.declaration, &this.name, types, if node != null { node } else { this.declaration as *ASTNode }, this.scope);
-            instance = this.arena.New<GenericInstance>(types, node, rejected, HIRLowerer::Get()->IsProbe(types, this._type));
-            instance->generic = this;
-            this.instances.PushBack(instance);
-        }
+        let instance = if let Some(instance) = existing { instance } else { this.AddInstance(types, node) };
 
-        if instance->active == HIRLoweringPass::None {
+        if instance.active == HIRLoweringPass::None {
             this.LowerInstance(instance);
-        } else if this.declaration->kind == ASTDeclarationKind::Type && instance->symbol == null {
+        } else if this.declaration.kind == ASTDeclarationKind::Type && instance.symbol.IsNone() {
             Logger::Log("Type alias '" + this.name + "' refers to itself.", node, LogSeverity::Error);
         }
 
+        Some(instance)
+    }
+
+    fn AddInstance(&mut this, types: &Vector<&HIRType>, node: Option<&ASTNode>) -> &mut GenericInstance {
+        let rejected = !HIRLowerer::Get().CheckBounds(this.declaration, &this.name, types, node.UnwrapOr(this.declaration), this.scope);
+        let instance = this.arena.New<GenericInstance>(this, types, node, rejected, HIRLowerer::Get().IsProbe(types, this._type));
+        this.instances.PushBack(instance);
         instance
     }
 }

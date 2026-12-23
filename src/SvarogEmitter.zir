@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/set", "std/file", "src/LIR.zir", "src/Logger.zir" : *]
+#[include "std/opt", "std/str", "std/vec", "std/set", "std/file", "src/LIR.zir", "src/Logger.zir" : *]
 
 const SVAROG_OBJECT_MAGIC: u32 = 0x4A424F53;
 const SVAROG_TEXT: u32 = 0;
@@ -72,10 +72,10 @@ class SvarogRelocation {
 class SvarogFixup {
     pub offset: u32,
     pub kind: u32,
-    pub block: *LIRBlock,
+    pub block: Option<&LIRBlock>,
     pub symbol: String;
 
-    SvarogFixup(&mut this, offset: u32, kind: u32, block: *LIRBlock, symbol: &String) {
+    SvarogFixup(&mut this, offset: u32, kind: u32, block: Option<&LIRBlock>, symbol: &String) {
         (this.offset, this.kind, this.block, this.symbol) = (offset, kind, block, symbol.Copy());
     }
 }
@@ -91,7 +91,7 @@ class SvarogEmitter {
     block_fixups = Vector<SvarogFixup>(),
     block_offsets = Vector<u32>(),
     function_offsets = Map<String, u32>(),
-    function: *LIRFunction = null,
+    function: Option<&LIRFunction> = None,
     function_index: u32 = 0,
     table_index: u32 = 0,
     has_frame = false,
@@ -99,47 +99,47 @@ class SvarogEmitter {
     return_emitted = false,
     writes_stack = false;
 
-    fn At(&this, instruction: *LIRInstruction, index: usize) -> *LIROperand {
-        let count = instruction->defines.Length();
-        if index < count { instruction->defines[index] } else { instruction->uses[index - count] }
+    fn At(&this, instruction: &LIRInstruction, index: usize) -> &LIROperand {
+        let count = instruction.defines.Length();
+        if index < count { instruction.defines[index] } else { instruction.uses[index - count] }
     }
 
-    fn AddExterns(&this, instruction: *LIRInstruction, defined: &Set<String>, seen: &mut Set<String>, externs: &mut Vector<String>) {
-        for operand in instruction->uses {
-            if operand->kind != LIROperandKind::Symbol { continue; }
-            let &name = (operand as *LIRSymbolOperand)->name;
+    fn AddExterns(&this, instruction: &LIRInstruction, defined: &Set<String>, seen: &mut Set<String>, externs: &mut Vector<String>) {
+        for operand in instruction.uses {
+            if operand.kind != LIROperandKind::Symbol { continue; }
+            let &name = (operand as &LIRSymbolOperand).name;
             if defined.Contains(&name) || !seen.Insert(name.Copy()) { continue; }
             externs.PushBack(name.Copy());
         }
     }
 
-    fn Externs(&mut this, module: *LIRModule) -> Vector<String> {
+    fn Externs(&mut this, module: &LIRModule) -> Vector<String> {
         let mut defined = Set<String>();
         let mut seen = Set<String>();
         let mut externs = Vector<String>();
 
-        for function in module->functions {
-            if !function->blocks.Empty() { defined.Insert(function->name.Copy()); }
+        for function in module.functions {
+            if !function.blocks.Empty() { defined.Insert(function.name.Copy()); }
         }
 
-        for global in module->globals {
-            defined.Insert(global->name.Copy());
+        for global in module.globals {
+            defined.Insert(global.name.Copy());
         }
 
-        for function in module->functions {
-            for block in function->blocks {
-                for instruction in block->instructions {
+        for function in module.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
                     this.AddExterns(instruction, &defined, &mut seen, &mut externs);
 
-                    for inner in instruction->body {
+                    for inner in instruction.body {
                         this.AddExterns(inner, &defined, &mut seen, &mut externs);
                     }
                 }
             }
         }
 
-        for global in module->globals {
-            for relocation in global->relocations {
+        for global in module.globals {
+            for relocation in global.relocations {
                 if defined.Contains(&relocation.symbol) || !seen.Insert(relocation.symbol.Copy()) { continue; }
                 externs.PushBack(relocation.symbol.Copy());
             }
@@ -148,7 +148,7 @@ class SvarogEmitter {
         externs
     }
 
-    pub fn Emit(&mut this, module: *LIRModule) -> String {
+    pub fn Emit(&mut this, module: &LIRModule) -> String {
         this.output = String();
         this.binary = false;
         let externs = this.Externs(module);
@@ -158,20 +158,20 @@ class SvarogEmitter {
             this.output += "\t.extern\t" + this.Symbol(name) + '\n';
         }
 
-        for text in module->assembly {
+        for text in module.assembly {
             this.output += text + '\n';
         }
 
-        for function in module->functions {
-            if !function->blocks.Empty() {
+        for function in module.functions {
+            if !function.blocks.Empty() {
                 this.EmitFunction(function);
             }
         }
 
-        if !module->globals.Empty() {
+        if !module.globals.Empty() {
             this.output += "\n\t.data\n";
 
-            for global in module->globals {
+            for global in module.globals {
                 this.EmitGlobal(global);
             }
         }
@@ -179,22 +179,22 @@ class SvarogEmitter {
         this.output.Copy()
     }
 
-    pub fn EmitObject(&mut this, module: *LIRModule) {
+    pub fn EmitObject(&mut this, module: &LIRModule) {
         this.binary = true;
         this.sections.Clear();
         this.sections.Resize(2);
         this.section = SVAROG_TEXT;
 
-        for function in module->functions {
-            if !function->blocks.Empty() {
+        for function in module.functions {
+            if !function.blocks.Empty() {
                 this.EmitFunction(function);
             }
         }
 
-        if !module->globals.Empty() {
+        if !module.globals.Empty() {
             this.section = SVAROG_DATA;
 
-            for global in module->globals {
+            for global in module.globals {
                 this.EmitGlobal(global);
             }
         }
@@ -253,15 +253,15 @@ class SvarogEmitter {
         }
     }
 
-    fn Control(&mut this, kind: u32, word: u32, target: *LIROperand) {
+    fn Control(&mut this, kind: u32, word: u32, target: &LIROperand) {
         let offset = this.Start();
         let name = this.Target(target);
         this.Relocate(offset, kind, &name);
 
-        if target->kind == LIROperandKind::Block {
-            this.block_fixups.PushBack(SvarogFixup(offset, kind, (target as *LIRBlockOperand)->block, String()));
+        if target.kind == LIROperandKind::Block {
+            this.block_fixups.PushBack(SvarogFixup(offset, kind, Some((target as &LIRBlockOperand).block), String()));
         } else {
-            this.fixups.PushBack(SvarogFixup(offset, kind, null, &name));
+            this.fixups.PushBack(SvarogFixup(offset, kind, None, &name));
         }
 
         this.Word(word);
@@ -369,55 +369,55 @@ class SvarogEmitter {
         result
     }
 
-    fn Label(&this, block: *LIRBlock) -> String {
-        "__LBB" + String::FromInteger(this.function_index as HostUnsigned) + '_' + String::FromInteger(block->index as HostUnsigned)
+    fn Label(&this, block: &LIRBlock) -> String {
+        "__LBB" + String::FromInteger(this.function_index as HostUnsigned) + '_' + String::FromInteger(block.index as HostUnsigned)
     }
 
-    fn Operand(&mut this, operand: *LIROperand) -> String {
-        match operand->kind {
+    fn Operand(&mut this, operand: &LIROperand) -> String {
+        match operand.kind {
             LIROperandKind::Register => {
-                let register = operand as *LIRRegisterOperand;
+                let register = operand as &LIRRegisterOperand;
 
-                if register->kind == LIRRegisterKind::Virtual {
-                    Logger::Log("Unallocated virtual register in '" + this.function->name + "'.", LogSeverity::Error);
+                if register.kind == LIRRegisterKind::Virtual {
+                    Logger::Log("Unallocated virtual register in '" + this.function.Unwrap().name + "'.", LogSeverity::Error);
                 }
 
-                LIRRegisterName((register as *LIRPhysicalRegister)->index)
+                LIRRegisterName((register as &LIRPhysicalRegister).index)
             },
-            LIROperandKind::Immediate => String::FromInteger((operand as *LIRImmediateOperand)->value),
+            LIROperandKind::Immediate => String::FromInteger((operand as &LIRImmediateOperand).value),
             LIROperandKind::Memory => {
-                let memory = operand as *LIRMemoryOperand;
-                String::FromInteger(memory->offset as HostSigned) + '(' + this.Operand(memory->base) + ')'
+                let memory = operand as &LIRMemoryOperand;
+                String::FromInteger(memory.offset as HostSigned) + '(' + this.Operand(memory.base) + ')'
             },
-            LIROperandKind::Block => this.Label((operand as *LIRBlockOperand)->block),
-            LIROperandKind::Symbol => this.Symbol(&(operand as *LIRSymbolOperand)->name)
+            LIROperandKind::Block => this.Label((operand as &LIRBlockOperand).block),
+            LIROperandKind::Symbol => this.Symbol(&(operand as &LIRSymbolOperand).name)
         }
     }
 
-    fn Index(&mut this, operand: *LIROperand) -> u32 {
-        if operand->kind != LIROperandKind::Register {
-            Logger::Log("Expected a register operand in '" + this.function->name + "'.", LogSeverity::Error);
+    fn Index(&mut this, operand: &LIROperand) -> u32 {
+        if operand.kind != LIROperandKind::Register {
+            Logger::Log("Expected a register operand in '" + this.function.Unwrap().name + "'.", LogSeverity::Error);
             return 0;
         }
 
-        let register = operand as *LIRRegisterOperand;
+        let register = operand as &LIRRegisterOperand;
 
-        if register->kind == LIRRegisterKind::Virtual {
-            Logger::Log("Unallocated virtual register in '" + this.function->name + "'.", LogSeverity::Error);
+        if register.kind == LIRRegisterKind::Virtual {
+            Logger::Log("Unallocated virtual register in '" + this.function.Unwrap().name + "'.", LogSeverity::Error);
             return 0;
         }
 
-        (register as *LIRPhysicalRegister)->index as u32
+        (register as &LIRPhysicalRegister).index as u32
     }
 
-    fn Value(&this, operand: *LIROperand) -> u32 {
-        (operand as *LIRImmediateOperand)->value as u32
+    fn Value(&this, operand: &LIROperand) -> u32 {
+        (operand as &LIRImmediateOperand).value as u32
     }
 
-    fn Target(&mut this, operand: *LIROperand) -> String {
-        if operand->kind == LIROperandKind::Block { return this.Label((operand as *LIRBlockOperand)->block); }
-        if operand->kind == LIROperandKind::Symbol { return this.Symbol(&(operand as *LIRSymbolOperand)->name); }
-        Logger::Log("Expected a label operand in '" + this.function->name + "'.", LogSeverity::Error);
+    fn Target(&mut this, operand: &LIROperand) -> String {
+        if operand.kind == LIROperandKind::Block { return this.Label((operand as &LIRBlockOperand).block); }
+        if operand.kind == LIROperandKind::Symbol { return this.Symbol(&(operand as &LIRSymbolOperand).name); }
+        Logger::Log("Expected a label operand in '" + this.function.Unwrap().name + "'.", LogSeverity::Error);
         String()
     }
 
@@ -473,22 +473,22 @@ class SvarogEmitter {
         ((value + alignment - 1) / alignment) * alignment
     }
 
-    fn IsFramePointer(&this, operand: *LIROperand) -> bool {
-        if operand->kind == LIROperandKind::Memory {
-            return this.IsFramePointer((operand as *LIRMemoryOperand)->base);
+    fn IsFramePointer(&this, operand: &LIROperand) -> bool {
+        if operand.kind == LIROperandKind::Memory {
+            return this.IsFramePointer((operand as &LIRMemoryOperand).base);
         }
 
-        operand->kind == LIROperandKind::Register && (operand as *LIRRegisterOperand)->kind == LIRRegisterKind::Physical && (operand as *LIRPhysicalRegister)->index == LIR_FP
+        operand.kind == LIROperandKind::Register && (operand as &LIRRegisterOperand).kind == LIRRegisterKind::Physical && (operand as &LIRPhysicalRegister).index == LIR_FP
     }
 
-    fn UsesFramePointer(&this, function: *LIRFunction) -> bool {
-        for block in function->blocks {
-            for instruction in block->instructions {
-                for operand in instruction->uses {
+    fn UsesFramePointer(&this, function: &LIRFunction) -> bool {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                for operand in instruction.uses {
                     if this.IsFramePointer(operand) { return true; }
                 }
 
-                for operand in instruction->defines {
+                for operand in instruction.defines {
                     if this.IsFramePointer(operand) { return true; }
                 }
             }
@@ -497,23 +497,23 @@ class SvarogEmitter {
         false
     }
 
-    fn IsStackPointer(&this, operand: *LIROperand) -> bool {
-        operand->kind == LIROperandKind::Register && (operand as *LIRRegisterOperand)->kind == LIRRegisterKind::Physical && (operand as *LIRPhysicalRegister)->index == LIR_SP
+    fn IsStackPointer(&this, operand: &LIROperand) -> bool {
+        operand.kind == LIROperandKind::Register && (operand as &LIRRegisterOperand).kind == LIRRegisterKind::Physical && (operand as &LIRPhysicalRegister).index == LIR_SP
     }
 
-    fn WritesStackPointer(&this, function: *LIRFunction) -> bool {
-        for block in function->blocks {
-            for instruction in block->instructions {
-                for operand in instruction->defines {
+    fn WritesStackPointer(&this, function: &LIRFunction) -> bool {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                for operand in instruction.defines {
                     if this.IsStackPointer(operand) { return true; }
                 }
 
-                for operand in instruction->implicit_defines {
+                for operand in instruction.implicit_defines {
                     if this.IsStackPointer(operand) { return true; }
                 }
 
-                for inner in instruction->body {
-                    for operand in inner->defines {
+                for inner in instruction.body {
+                    for operand in inner.defines {
                         if this.IsStackPointer(operand) { return true; }
                     }
                 }
@@ -524,29 +524,29 @@ class SvarogEmitter {
     }
 
     fn FrameSize(&this) -> u32 {
-        let function = this.function;
-        this.AlignUp(function->frame_size + function->saved_registers.Length() as u32 * 4 + function->outgoing_size, 4)
+        let function = this.function.Unwrap();
+        this.AlignUp(function.frame_size + function.saved_registers.Length() as u32 * 4 + function.outgoing_size, 4)
     }
 
     fn EmitPrologue(&mut this) {
-        let function = this.function;
+        let function = this.function.Unwrap();
         let size = this.FrameSize();
 
         if size <= 32767 {
             this.ImmediateLine("addi", SVAROG_ADDI, LIR_SP, LIR_SP, -(size as i32));
-            if function->has_calls { this.MemoryLine("sw", SVAROG_SW, LIR_RA, LIR_SP, (size - 4) as i32); }
+            if function.has_calls { this.MemoryLine("sw", SVAROG_SW, LIR_RA, LIR_SP, (size - 4) as i32); }
             this.MemoryLine("sw", SVAROG_SW, LIR_FP, LIR_SP, (size - 8) as i32);
         } else {
             this.ImmediateLine("addi", SVAROG_ADDI, LIR_SP, LIR_SP, -8);
-            if function->has_calls { this.MemoryLine("sw", SVAROG_SW, LIR_RA, LIR_SP, 4); }
+            if function.has_calls { this.MemoryLine("sw", SVAROG_SW, LIR_RA, LIR_SP, 4); }
             this.MemoryLine("sw", SVAROG_SW, LIR_FP, LIR_SP, 0);
             this.ImmediateLine("addi", SVAROG_ADDI, LIR_FP, LIR_SP, 8);
             this.LoadImmediateLine(LIR_T6, size - 8);
             this.RegisterLine("sub", SVAROG_SUB, LIR_SP, LIR_SP, LIR_T6);
         }
 
-        for i in 0..function->saved_registers.Length() {
-            this.MemoryLine("sw", SVAROG_SW, function->saved_registers[i], LIR_SP, (function->outgoing_size as usize + i * 4) as i32);
+        for i in 0..function.saved_registers.Length() {
+            this.MemoryLine("sw", SVAROG_SW, function.saved_registers[i], LIR_SP, (function.outgoing_size as usize + i * 4) as i32);
         }
 
         if size <= 32767 {
@@ -554,21 +554,21 @@ class SvarogEmitter {
         }
     }
 
-    fn CountReturns(&this, function: *LIRFunction) -> u32 {
+    fn CountReturns(&this, function: &LIRFunction) -> u32 {
         let mut count: u32 = 0;
 
-        for block in function->blocks {
-            for instruction in block->instructions {
-                if instruction->opcode == LIROpcode::Ret { count += 1; }
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if instruction.opcode == LIROpcode::Ret { count += 1; }
             }
         }
 
         count
     }
 
-    fn EpilogueSize(&this, function: *LIRFunction) -> u32 {
-        let mut size = 3 + function->saved_registers.Length() as u32;
-        if function->has_calls { size += 1; }
+    fn EpilogueSize(&this, function: &LIRFunction) -> u32 {
+        let mut size = 3 + function.saved_registers.Length() as u32;
+        if function.has_calls { size += 1; }
         if this.writes_stack { size += 1; }
         size
     }
@@ -589,7 +589,7 @@ class SvarogEmitter {
             if this.binary {
                 let offset = this.Start();
                 this.Relocate(offset, SVAROG_RELOCATION_BRANCH26, &label);
-                this.fixups.PushBack(SvarogFixup(offset, SVAROG_RELOCATION_BRANCH26, null, &label));
+                this.fixups.PushBack(SvarogFixup(offset, SVAROG_RELOCATION_BRANCH26, None, &label));
                 this.Word(11u32 << SVAROG_OPCODE_SHIFT);
             } else {
                 this.Line("b " + label);
@@ -615,54 +615,61 @@ class SvarogEmitter {
         this.ReturnLine(LIR_RA);
     }
 
-    fn IsMove(&this, instruction: *LIRInstruction) -> bool {
-        instruction->opcode == LIROpcode::Addi && instruction->uses[1]->kind == LIROperandKind::Immediate && (instruction->uses[1] as *LIRImmediateOperand)->value == 0
-            && instruction->defines[0]->kind == LIROperandKind::Register && instruction->uses[0]->kind == LIROperandKind::Register
-            && (instruction->defines[0] as *LIRPhysicalRegister)->index == (instruction->uses[0] as *LIRPhysicalRegister)->index
+    fn IsMove(&this, instruction: &LIRInstruction) -> bool {
+        instruction.opcode == LIROpcode::Addi && instruction.uses[1].kind == LIROperandKind::Immediate && (instruction.uses[1] as &LIRImmediateOperand).value == 0
+            && instruction.defines[0].kind == LIROperandKind::Register && instruction.uses[0].kind == LIROperandKind::Register
+            && (instruction.defines[0] as &LIRPhysicalRegister).index == (instruction.uses[0] as &LIRPhysicalRegister).index
     }
 
-    fn IsTailCall(&this, block: *LIRBlock, index: usize) -> bool {
-        let instruction = block->instructions[index];
-        if instruction->opcode != LIROpcode::Bl || instruction->uses[0]->kind != LIROperandKind::Symbol { return false; }
-        if this.function->frame_size > 8 || this.function->outgoing_size > 0 { return false; }
+    fn IsTailCall(&this, block: &LIRBlock, index: usize) -> bool {
+        let instruction = block.instructions[index];
+        if instruction.opcode != LIROpcode::Bl || instruction.uses[0].kind != LIROperandKind::Symbol { return false; }
+        if this.function.Unwrap().frame_size > 8 || this.function.Unwrap().outgoing_size > 0 { return false; }
 
-        for k in (index + 1)..block->instructions.Length() {
-            let other = block->instructions[k];
-            if other->opcode == LIROpcode::Ret { return true; }
+        for k in (index + 1)..block.instructions.Length() {
+            let other = block.instructions[k];
+            if other.opcode == LIROpcode::Ret { return true; }
             if !this.IsMove(other) { return false; }
         }
 
         false
     }
 
-    fn FinalTarget(&this, block: *LIRBlock) -> *LIRBlock {
+    fn FinalTarget(&this, block: &LIRBlock) -> &LIRBlock {
         let mut target = block;
 
         for _ in 0..8 {
-            if target->instructions.Length() != 1 || target->instructions[0]->opcode != LIROpcode::B { break; }
-            target = (target->instructions[0]->uses[0] as *LIRBlockOperand)->block;
+            if target.instructions.Length() != 1 || target.instructions[0].opcode != LIROpcode::B { break; }
+            target = (target.instructions[0].uses[0] as &LIRBlockOperand).block;
         }
 
         target
     }
 
-    fn ThreadBranches(&mut this, function: *LIRFunction) {
-        for i in 0..function->blocks.Length() {
-            let next = if i + 1 < function->blocks.Length() { function->blocks[i + 1] as *LIRBlock } else { null };
+    fn IsNext(&this, block: &LIRBlock, next: Option<&LIRBlock>) -> bool {
+        match next {
+            Some(following) => SameObject(block, following),
+            None => false
+        }
+    }
 
-            for instruction in function->blocks[i]->instructions {
-                for operand in instruction->uses {
-                    if operand->kind != LIROperandKind::Block { continue; }
-                    let target = operand as *mut LIRBlockOperand;
-                    if target->block == next { continue; }
-                    target->block = this.FinalTarget(target->block);
+    fn ThreadBranches(&mut this, function: &LIRFunction) {
+        for i in 0..function.blocks.Length() {
+            let next: Option<&LIRBlock> = if i + 1 < function.blocks.Length() { Some(function.blocks[i + 1]) } else { None };
+
+            for instruction in function.blocks[i].instructions {
+                for operand in instruction.uses {
+                    if operand.kind != LIROperandKind::Block { continue; }
+                    let target = operand as &mut LIRBlockOperand;
+                    if this.IsNext(target.block, next) { continue; }
+                    target.block = this.FinalTarget(target.block);
                 }
             }
         }
     }
 
     fn RestoreFrame(&mut this) {
-        let function = this.function;
+        let function = this.function.Unwrap();
 
         if this.has_frame {
             let size = this.FrameSize();
@@ -674,57 +681,57 @@ class SvarogEmitter {
                 this.RegisterLine("sub", SVAROG_SUB, LIR_SP, LIR_FP, LIR_T6);
             }
 
-            for i in 0..function->saved_registers.Length() {
-                this.MemoryLine("lw", SVAROG_LW, function->saved_registers[i], LIR_SP, (function->outgoing_size as usize + i * 4) as i32);
+            for i in 0..function.saved_registers.Length() {
+                this.MemoryLine("lw", SVAROG_LW, function.saved_registers[i], LIR_SP, (function.outgoing_size as usize + i * 4) as i32);
             }
 
             if size <= 32767 {
                 this.MemoryLine("lw", SVAROG_LW, LIR_FP, LIR_SP, (size - 8) as i32);
-                if function->has_calls { this.MemoryLine("lw", SVAROG_LW, LIR_RA, LIR_SP, (size - 4) as i32); }
+                if function.has_calls { this.MemoryLine("lw", SVAROG_LW, LIR_RA, LIR_SP, (size - 4) as i32); }
                 this.ImmediateLine("addi", SVAROG_ADDI, LIR_SP, LIR_SP, size as i32);
             } else {
                 this.LoadImmediateLine(LIR_T6, size - 8);
                 this.RegisterLine("add", SVAROG_ADD, LIR_SP, LIR_SP, LIR_T6);
                 this.MemoryLine("lw", SVAROG_LW, LIR_FP, LIR_SP, 0);
-                if function->has_calls { this.MemoryLine("lw", SVAROG_LW, LIR_RA, LIR_SP, 4); }
+                if function.has_calls { this.MemoryLine("lw", SVAROG_LW, LIR_RA, LIR_SP, 4); }
                 this.ImmediateLine("addi", SVAROG_ADDI, LIR_SP, LIR_SP, 8);
             }
         }
     }
 
-    fn EmitFunction(&mut this, function: *LIRFunction) {
-        this.function = function;
+    fn EmitFunction(&mut this, function: &LIRFunction) {
+        this.function = Some(function);
 
-        for i in 0..function->blocks.Length() {
-            function->blocks[i]->index = i as u32;
+        for i in 0..function.blocks.Length() {
+            function.blocks[i].index = i as u32;
         }
 
-        this.has_frame = function->has_calls || function->frame_size > 8 || !function->saved_registers.Empty()
-            || function->outgoing_size > 0 || this.UsesFramePointer(function);
+        this.has_frame = function.has_calls || function.frame_size > 8 || !function.saved_registers.Empty()
+            || function.outgoing_size > 0 || this.UsesFramePointer(function);
 
         this.writes_stack = this.WritesStackPointer(function);
         this.ThreadBranches(function);
-        let name = this.Symbol(&function->name);
+        let name = this.Symbol(&function.name);
         this.table_index = 0;
         this.shared_return = this.has_frame && this.CountReturns(function) > 1 && this.EpilogueSize(function) >= 5;
         this.return_emitted = false;
 
         if this.binary {
             this.function_offsets[&name] = this.Size();
-            this.Define(&name, function->global);
+            this.Define(&name, function.global);
             this.block_offsets.Clear();
             this.block_fixups.Clear();
         } else {
             this.output += '\n';
-            if function->global { this.output += "\t.global\t" + name + '\n'; }
+            if function.global { this.output += "\t.global\t" + name + '\n'; }
             this.output += name + ":\n";
         }
 
         if this.has_frame { this.EmitPrologue(); }
 
-        for i in 0..function->blocks.Length() {
-            let block = function->blocks[i];
-            let next = if i + 1 < function->blocks.Length() { function->blocks[i + 1] } else { null };
+        for i in 0..function.blocks.Length() {
+            let block = function.blocks[i];
+            let next: Option<&LIRBlock> = if i + 1 < function.blocks.Length() { Some(function.blocks[i + 1]) } else { None };
 
             if this.binary {
                 this.block_offsets.PushBack(this.Size());
@@ -738,39 +745,39 @@ class SvarogEmitter {
 
         if this.binary {
             for fixup in this.block_fixups {
-                this.Patch(fixup.offset, fixup.kind, this.block_offsets[fixup.block->index as usize]);
+                this.Patch(fixup.offset, fixup.kind, this.block_offsets[fixup.block.Unwrap().index as usize]);
             }
         }
 
         this.function_index += 1;
     }
 
-    fn CanDuplicate(&this, target: *LIRBlock, block: *LIRBlock) -> bool {
-        let size = target->instructions.Length();
-        if target == block || target->index > block->index || size == 0 || size > 5 { return false; }
-        if target->instructions[size - 1]->opcode != LIROpcode::B { return false; }
+    fn CanDuplicate(&this, target: &LIRBlock, block: &LIRBlock) -> bool {
+        let size = target.instructions.Length();
+        if SameObject(target, block) || target.index > block.index || size == 0 || size > 5 { return false; }
+        if target.instructions[size - 1].opcode != LIROpcode::B { return false; }
 
-        for instruction in target->instructions {
-            if instruction->opcode == LIROpcode::Jt { return false; }
+        for instruction in target.instructions {
+            if instruction.opcode == LIROpcode::Jt { return false; }
         }
 
         true
     }
 
-    fn EmitBlock(&mut this, block: *LIRBlock, next: *LIRBlock, duplicate: bool) {
-        let size = block->instructions.Length();
+    fn EmitBlock(&mut this, block: &LIRBlock, next: Option<&LIRBlock>, duplicate: bool) {
+        let size = block.instructions.Length();
 
         for k in 0..size {
-            let instruction = block->instructions[k];
+            let instruction = block.instructions[k];
 
-            if k + 2 == size && instruction->opcode >= LIROpcode::Beq && instruction->opcode <= LIROpcode::Bgeu && (instruction->uses[2] as *LIRBlockOperand)->block == next && block->instructions[k + 1]->opcode == LIROpcode::B {
-                let other = block->instructions[k + 1]->uses[0];
-                let inverted = this.InvertBranch(instruction->opcode);
+            if k + 2 == size && instruction.opcode >= LIROpcode::Beq && instruction.opcode <= LIROpcode::Bgeu && this.IsNext((instruction.uses[2] as &LIRBlockOperand).block, next) && block.instructions[k + 1].opcode == LIROpcode::B {
+                let other = block.instructions[k + 1].uses[0];
+                let inverted = this.InvertBranch(instruction.opcode);
 
                 if this.binary {
-                    this.Control(SVAROG_RELOCATION_BRANCH16, (this.Opcode(inverted) << SVAROG_OPCODE_SHIFT) | (this.Index(instruction->uses[0]) << SVAROG_REG0_SHIFT) | (this.Index(instruction->uses[1]) << SVAROG_REG1_SHIFT), other);
+                    this.Control(SVAROG_RELOCATION_BRANCH16, (this.Opcode(inverted) << SVAROG_OPCODE_SHIFT) | (this.Index(instruction.uses[0]) << SVAROG_REG0_SHIFT) | (this.Index(instruction.uses[1]) << SVAROG_REG1_SHIFT), other);
                 } else {
-                    this.Line(inverted.ToString() + ' ' + this.Operand(instruction->uses[0]) + ", " + this.Operand(instruction->uses[1]) + ", " + this.Operand(other));
+                    this.Line(inverted.ToString() + ' ' + this.Operand(instruction.uses[0]) + ", " + this.Operand(instruction.uses[1]) + ", " + this.Operand(other));
                 }
 
                 break;
@@ -780,18 +787,18 @@ class SvarogEmitter {
                 this.RestoreFrame();
 
                 if this.binary {
-                    this.Control(SVAROG_RELOCATION_BRANCH26, 11u32 << SVAROG_OPCODE_SHIFT, instruction->uses[0]);
+                    this.Control(SVAROG_RELOCATION_BRANCH26, 11u32 << SVAROG_OPCODE_SHIFT, instruction.uses[0]);
                 } else {
-                    this.Line("b " + this.Operand(instruction->uses[0]));
+                    this.Line("b " + this.Operand(instruction.uses[0]));
                 }
 
                 break;
             }
 
-            if !duplicate && k + 1 == size && instruction->opcode == LIROpcode::B {
-                let target = (instruction->uses[0] as *LIRBlockOperand)->block;
+            if !duplicate && k + 1 == size && instruction.opcode == LIROpcode::B {
+                let target = (instruction.uses[0] as &LIRBlockOperand).block;
 
-                if target != next && this.CanDuplicate(target, block) {
+                if !this.IsNext(target, next) && this.CanDuplicate(target, block) {
                     this.EmitBlock(target, next, true);
                     break;
                 }
@@ -899,8 +906,8 @@ class SvarogEmitter {
         opcode >= LIROpcode::Csrrw && opcode <= LIROpcode::FenceI
     }
 
-    fn EmitSystem(&mut this, instruction: *LIRInstruction) {
-        let opcode = instruction->opcode;
+    fn EmitSystem(&mut this, instruction: &LIRInstruction) {
+        let opcode = instruction.opcode;
         let code = this.Opcode(opcode);
 
         if opcode >= LIROpcode::Csrrw && opcode <= LIROpcode::Csrrci {
@@ -918,15 +925,15 @@ class SvarogEmitter {
         }
 
         if opcode >= LIROpcode::LrW && opcode <= LIROpcode::AmomaxuW {
-            let memory = this.At(instruction, instruction->defines.Length() + instruction->uses.Length() - 1) as *LIRMemoryOperand;
+            let memory = this.At(instruction, instruction.defines.Length() + instruction.uses.Length() - 1) as &LIRMemoryOperand;
 
             if this.binary {
                 let source = if opcode == LIROpcode::LrW { 0 } else { this.Index(this.At(instruction, 1)) };
-                this.Raw((code << SVAROG_OPCODE_SHIFT) | (this.Index(this.At(instruction, 0)) << SVAROG_REG0_SHIFT) | (this.Index(memory->base) << SVAROG_REG1_SHIFT)
+                this.Raw((code << SVAROG_OPCODE_SHIFT) | (this.Index(this.At(instruction, 0)) << SVAROG_REG0_SHIFT) | (this.Index(memory.base) << SVAROG_REG1_SHIFT)
                     | (source << SVAROG_REG2_SHIFT) | (this.AtomicOperation(opcode) << 3) | 3);
             } else {
                 let source = if opcode == LIROpcode::LrW { String() } else { this.Operand(this.At(instruction, 1)) + ", " };
-                this.Line(opcode.ToString() + ' ' + this.Operand(this.At(instruction, 0)) + ", " + source + '(' + this.Operand(memory->base) + ')');
+                this.Line(opcode.ToString() + ' ' + this.Operand(this.At(instruction, 0)) + ", " + source + '(' + this.Operand(memory.base) + ')');
             }
 
             return;
@@ -939,13 +946,13 @@ class SvarogEmitter {
         }
     }
 
-    fn EncodeInstruction(&mut this, instruction: *LIRInstruction) {
-        let opcode = instruction->opcode;
+    fn EncodeInstruction(&mut this, instruction: &LIRInstruction) {
+        let opcode = instruction.opcode;
 
         if opcode == LIROpcode::Li {
             let source = this.At(instruction, 1);
 
-            if source->kind == LIROperandKind::Immediate {
+            if source.kind == LIROperandKind::Immediate {
                 this.LoadImmediate(this.Index(this.At(instruction, 0)), this.Value(source));
             } else {
                 this.LoadSymbol(this.Index(this.At(instruction, 0)), this.Target(source));
@@ -966,8 +973,8 @@ class SvarogEmitter {
             if code == 6 || code == 7 {
                 this.Raw(word | (this.Index(this.At(instruction, 0)) << SVAROG_REG0_SHIFT) | (this.Value(this.At(instruction, 1)) & SVAROG_IMM21_MASK));
             } else {
-                let memory = this.At(instruction, 1) as *LIRMemoryOperand;
-                this.Raw(word | (this.Index(this.At(instruction, 0)) << SVAROG_REG0_SHIFT) | (this.Index(memory->base) << SVAROG_REG1_SHIFT) | ((memory->offset as u32) & SVAROG_IMM16_MASK));
+                let memory = this.At(instruction, 1) as &LIRMemoryOperand;
+                this.Raw(word | (this.Index(this.At(instruction, 0)) << SVAROG_REG0_SHIFT) | (this.Index(memory.base) << SVAROG_REG1_SHIFT) | ((memory.offset as u32) & SVAROG_IMM16_MASK));
             }
         } else if code == 11 {
             this.Control(SVAROG_RELOCATION_BRANCH26, word, this.At(instruction, 0));
@@ -987,12 +994,12 @@ class SvarogEmitter {
         } else if code == 63 || code == 0 {
             this.Raw(word);
         } else {
-            Logger::Log("Cannot encode '" + instruction->ToString() + "' in '" + this.function->name + "'.", LogSeverity::Error);
+            Logger::Log("Cannot encode '" + instruction.ToString() + "' in '" + this.function.Unwrap().name + "'.", LogSeverity::Error);
         }
     }
 
-    fn EmitInstruction(&mut this, instruction: *LIRInstruction, next: *LIRBlock) {
-        let opcode = instruction->opcode;
+    fn EmitInstruction(&mut this, instruction: &LIRInstruction, next: Option<&LIRBlock>) {
+        let opcode = instruction.opcode;
 
         if this.IsSystem(opcode) {
             this.EmitSystem(instruction);
@@ -1005,22 +1012,22 @@ class SvarogEmitter {
                 return;
             },
             LIROpcode::Asm => {
-                for inner in instruction->body {
-                    this.EmitInstruction(inner, null);
+                for inner in instruction.body {
+                    this.EmitInstruction(inner, None);
                 } return;
             },
             LIROpcode::B => {
-                let target = (instruction->uses[0] as *LIRBlockOperand)->block;
-                if target == next { return; }
+                let target = (instruction.uses[0] as &LIRBlockOperand).block;
+                if this.IsNext(target, next) { return; }
             },
             LIROpcode::Bl | LIROpcode::Blr => {
                 if this.binary {
-                    if opcode == LIROpcode::Bl { this.Control(SVAROG_RELOCATION_BRANCH21, (13u32 << SVAROG_OPCODE_SHIFT) | ((LIR_RA as u32) << SVAROG_REG0_SHIFT), instruction->uses[0]); }
-                    else { this.Raw((SVAROG_BLR << SVAROG_OPCODE_SHIFT) | ((LIR_RA as u32) << SVAROG_REG0_SHIFT) | (this.Index(instruction->uses[0]) << SVAROG_REG1_SHIFT)); }
+                    if opcode == LIROpcode::Bl { this.Control(SVAROG_RELOCATION_BRANCH21, (13u32 << SVAROG_OPCODE_SHIFT) | ((LIR_RA as u32) << SVAROG_REG0_SHIFT), instruction.uses[0]); }
+                    else { this.Raw((SVAROG_BLR << SVAROG_OPCODE_SHIFT) | ((LIR_RA as u32) << SVAROG_REG0_SHIFT) | (this.Index(instruction.uses[0]) << SVAROG_REG1_SHIFT)); }
                     return;
                 }
 
-                this.Line(opcode.ToString() + " ra, " + this.Operand(instruction->uses[0]));
+                this.Line(opcode.ToString() + " ra, " + this.Operand(instruction.uses[0]));
                 return;
             },
             LIROpcode::Jt => {
@@ -1028,32 +1035,32 @@ class SvarogEmitter {
                 this.table_index += 1;
 
                 if this.binary {
-                    this.Raw((SVAROG_SLLI << SVAROG_OPCODE_SHIFT) | ((LIR_T6 as u32) << SVAROG_REG0_SHIFT) | (this.Index(instruction->uses[0]) << SVAROG_REG1_SHIFT) | 2);
+                    this.Raw((SVAROG_SLLI << SVAROG_OPCODE_SHIFT) | ((LIR_T6 as u32) << SVAROG_REG0_SHIFT) | (this.Index(instruction.uses[0]) << SVAROG_REG1_SHIFT) | 2);
                     this.LoadAddress(LIR_T6 as u32 - 1, &table);
                     this.Raw((SVAROG_ADD << SVAROG_OPCODE_SHIFT) | ((LIR_T6 as u32 - 1) << SVAROG_REG0_SHIFT) | ((LIR_T6 as u32 - 1) << SVAROG_REG1_SHIFT) | ((LIR_T6 as u32) << SVAROG_REG2_SHIFT));
                     this.Raw((SVAROG_LW << SVAROG_OPCODE_SHIFT) | ((LIR_T6 as u32 - 1) << SVAROG_REG0_SHIFT) | ((LIR_T6 as u32 - 1) << SVAROG_REG1_SHIFT));
                     this.Raw((SVAROG_BR << SVAROG_OPCODE_SHIFT) | ((LIR_T6 as u32 - 1) << SVAROG_REG0_SHIFT));
                     this.Define(&table, false);
 
-                    for i in 1..instruction->uses.Length() {
-                        this.WordSymbol(this.Target(instruction->uses[i]));
+                    for i in 1..instruction.uses.Length() {
+                        this.WordSymbol(this.Target(instruction.uses[i]));
                     }
 
                     return;
                 }
 
-                this.Line("slli t6, " + this.Operand(instruction->uses[0]) + ", 2");
+                this.Line("slli t6, " + this.Operand(instruction.uses[0]) + ", 2");
                 this.Line("la t5, " + table);
                 this.Line("add t5, t5, t6");
                 this.Line("lw t5, 0(t5)");
                 this.Line("br t5");
                 this.output += table + ":\n";
 
-                for i in 1..instruction->uses.Length() {
-                    this.output += "\t.word\t" + this.Operand(instruction->uses[i]) + '\n';
+                for i in 1..instruction.uses.Length() {
+                    this.output += "\t.word\t" + this.Operand(instruction.uses[i]) + '\n';
                 } return;
             },
-            LIROpcode::Addi if instruction->uses[1]->kind == LIROperandKind::Immediate && (instruction->uses[1] as *LIRImmediateOperand)->value == 0 && instruction->defines[0]->kind == LIROperandKind::Register && instruction->uses[0]->kind == LIROperandKind::Register && (instruction->defines[0] as *LIRPhysicalRegister)->index == (instruction->uses[0] as *LIRPhysicalRegister)->index => {
+            LIROpcode::Addi if instruction.uses[1].kind == LIROperandKind::Immediate && (instruction.uses[1] as &LIRImmediateOperand).value == 0 && instruction.defines[0].kind == LIROperandKind::Register && instruction.uses[0].kind == LIROperandKind::Register && (instruction.defines[0] as &LIRPhysicalRegister).index == (instruction.uses[0] as &LIRPhysicalRegister).index => {
                 return;
             },
             _ => {}
@@ -1063,11 +1070,11 @@ class SvarogEmitter {
             || opcode == LIROpcode::And || opcode == LIROpcode::Or || opcode == LIROpcode::Xor || opcode == LIROpcode::Sll
             || opcode == LIROpcode::Srl || opcode == LIROpcode::Sra || opcode == LIROpcode::Slt || opcode == LIROpcode::Sltu;
 
-        for i in 0..instruction->uses.Length() {
-            let last = i + 1 == instruction->uses.Length();
+        for i in 0..instruction.uses.Length() {
+            let last = i + 1 == instruction.uses.Length();
 
-            if instruction->uses[i]->kind == LIROperandKind::Immediate && opcode != LIROpcode::Li && (register_form || !last) {
-                Logger::Log("Invalid immediate operand in '" + instruction->ToString() + "' (in '" + this.function->name + "').", LogSeverity::Error);
+            if instruction.uses[i].kind == LIROperandKind::Immediate && opcode != LIROpcode::Li && (register_form || !last) {
+                Logger::Log("Invalid immediate operand in '" + instruction.ToString() + "' (in '" + this.function.Unwrap().name + "').", LogSeverity::Error);
             }
         }
 
@@ -1079,12 +1086,12 @@ class SvarogEmitter {
         let mut text = opcode.ToString();
         let mut first = true;
 
-        for operand in instruction->defines {
+        for operand in instruction.defines {
             text += (if first { " " } else { ", " }) + this.Operand(operand);
             first = false;
         }
 
-        for operand in instruction->uses {
+        for operand in instruction.uses {
             text += (if first { " " } else { ", " }) + this.Operand(operand);
             first = false;
         }
@@ -1092,61 +1099,61 @@ class SvarogEmitter {
         this.Line(&text);
     }
 
-    fn EmitGlobal(&mut this, global: *LIRGlobal) {
-        let name = this.Symbol(&global->name);
+    fn EmitGlobal(&mut this, global: &LIRGlobal) {
+        let name = this.Symbol(&global.name);
 
         if this.binary {
-            if global->alignment > 1 {
-                let remainder = this.Size() % global->alignment;
+            if global.alignment > 1 {
+                let remainder = this.Size() % global.alignment;
 
                 if remainder != 0 {
-                    for _ in 0..(global->alignment - remainder) { this.Byte(0); }
+                    for _ in 0..(global.alignment - remainder) { this.Byte(0); }
                 }
             }
 
-            this.Define(&name, global->global);
+            this.Define(&name, global.global);
             let mut offset: usize = 0;
 
-            while offset < global->data.Length() {
+            while offset < global.data.Length() {
                 let mut relocation: HostSigned = -1;
 
-                for i in 0..global->relocations.Length() {
-                    if global->relocations[i].offset as usize == offset {
+                for i in 0..global.relocations.Length() {
+                    if global.relocations[i].offset as usize == offset {
                         relocation = i as HostSigned;
                         break;
                     }
                 }
 
                 if relocation >= 0 {
-                    this.WordSymbol(this.Symbol(&global->relocations[relocation as usize].symbol));
+                    this.WordSymbol(this.Symbol(&global.relocations[relocation as usize].symbol));
                     offset += 4;
                     continue;
                 }
 
-                this.Byte(global->data[offset] as u32);
+                this.Byte(global.data[offset] as u32);
                 offset += 1;
             }
 
             return;
         }
 
-        if global->alignment > 1 { this.output += "\t.align\t" + String::FromInteger(global->alignment as HostUnsigned) + '\n'; }
-        if global->global { this.output += "\t.global\t" + name + '\n'; }
+        if global.alignment > 1 { this.output += "\t.align\t" + String::FromInteger(global.alignment as HostUnsigned) + '\n'; }
+        if global.global { this.output += "\t.global\t" + name + '\n'; }
         this.output += name + ":\n";
         let mut offset: usize = 0;
 
-        while offset < global->data.Length() {
+        while offset < global.data.Length() {
             let mut relocation: HostSigned = -1;
 
-            for i in 0..global->relocations.Length() {
-                if global->relocations[i].offset as usize == offset {
+            for i in 0..global.relocations.Length() {
+                if global.relocations[i].offset as usize == offset {
                     relocation = i as HostSigned;
                     break;
                 }
             }
 
             if relocation >= 0 {
-                this.output += "\t.word\t" + this.Symbol(&global->relocations[relocation as usize].symbol) + '\n';
+                this.output += "\t.word\t" + this.Symbol(&global.relocations[relocation as usize].symbol) + '\n';
                 offset += 4;
                 continue;
             }
@@ -1154,16 +1161,16 @@ class SvarogEmitter {
             let mut text = "\t.byte\t".ToString();
             let mut count: usize = 0;
 
-            while offset < global->data.Length() && count < 16 {
+            while offset < global.data.Length() && count < 16 {
                 let mut relocated = false;
 
-                for other in global->relocations {
+                for other in global.relocations {
                     if other.offset as usize == offset { relocated = true; }
                 }
 
                 if relocated { break; }
                 if count > 0 { text += ", "; }
-                text += String::FromInteger(global->data[offset] as HostUnsigned);
+                text += String::FromInteger(global.data[offset] as HostUnsigned);
                 (offset, count) = (offset + 1, count + 1);
             }
 

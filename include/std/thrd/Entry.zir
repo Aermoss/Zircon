@@ -128,7 +128,7 @@ extern "C" {
         result
     }
 
-    fn TriglavLock(lock: *mut u32) {
+    fn TriglavLock(lock: &mut u32) {
         if AtomicExchange32(lock, 1) == 0 { return; }
 
         while AtomicExchange32(lock, 2) != 0 {
@@ -136,30 +136,32 @@ extern "C" {
         }
     }
 
-    fn TriglavTryLock(lock: *mut u32) -> bool {
+    fn TriglavTryLock(lock: &mut u32) -> bool {
         AtomicCompareExchangeBool32(lock, 0, 1)
     }
 
-    fn TriglavUnlock(lock: *mut u32) {
+    fn TriglavUnlock(lock: &mut u32) {
         if AtomicExchange32(lock, 0) == 2 {
             TriglavWake(lock, 1);
         }
     }
 
     fn TriglavRetireControl(control: *mut TriglavThreadControl) {
-        TriglavAdoptHeap(control->heap);
-        delete control;
+        unsafe {
+            TriglavAdoptHeap((*control).heap);
+            delete control;
+        }
     }
 
     fn ThreadEntry(start: *mut void) {
-        let control = unsafe { start as *mut TriglavThreadControl };
-        TriglavSetHeap(control->heap);
-        (control->function)(control->argument);
+        let control = unsafe { &mut *(start as *mut TriglavThreadControl) };
+        TriglavSetHeap(control.heap);
+        (control.function)(control.argument);
 
-        if AtomicExchange32(&mut control->state, TRIGLAV_THREAD_FINISHED) == TRIGLAV_THREAD_DETACHED {
-            delete control;
+        if AtomicExchange32(&mut control.state, TRIGLAV_THREAD_FINISHED) == TRIGLAV_THREAD_DETACHED {
+            unsafe { delete start as *mut TriglavThreadControl; }
         } else {
-            TriglavWake(&mut control->state, 0xFFFFFFFF);
+            TriglavWake(&mut control.state, 0xFFFFFFFF);
         }
 
         TriglavThreadExit();
@@ -199,8 +201,8 @@ extern "C" {
 
     fn ThreadEntry(start: *mut void) -> u32 {
         let data = unsafe { start as *mut ThreadStart };
-        let (function, argument) = (data->function, data->argument);
-        delete data;
+        let (function, argument) = unsafe { ((*data).function, (*data).argument) };
+        unsafe { delete data; }
         function(argument);
         0
     }
@@ -246,8 +248,8 @@ extern "C" {
 
     fn ThreadEntry(start: *mut void) -> *mut void {
         let data = unsafe { start as *mut ThreadStart };
-        let (function, argument) = (data->function, data->argument);
-        delete data;
+        let (function, argument) = unsafe { ((*data).function, (*data).argument) };
+        unsafe { delete data; }
         function(argument);
         null
     }
@@ -284,8 +286,11 @@ class Thread {
         this.id = TriglavThreadCreate(ThreadEntry as *mut void, this.control as *mut void, committed_stack);
 
         if this.id == TRIGLAV_NO_THREAD {
-            unsafe { free(this.control->heap as *mut void); }
-            delete this.control;
+            unsafe {
+                free((*this.control).heap as *mut void);
+                delete this.control;
+            }
+
             this.control = null;
             this.joined = true;
         }
@@ -299,7 +304,7 @@ class Thread {
 #[endif]
 
         if !created {
-            delete start;
+            unsafe { delete start; }
             this.joined = true;
         }
 #[endif]
@@ -316,8 +321,10 @@ class Thread {
     pub fn Join(&mut this) {
         if this.joined { return; }
 #[if TRIGLAV]
-        while volatile_read(&this.control->state as *u32) != TRIGLAV_THREAD_FINISHED {
-            TriglavWait(&mut this.control->state, TRIGLAV_THREAD_RUNNING, TRIGLAV_WAIT_FOREVER);
+        let state = unsafe { &mut (*this.control).state };
+
+        while AtomicLoad32(state) != TRIGLAV_THREAD_FINISHED {
+            TriglavWait(state, TRIGLAV_THREAD_RUNNING, TRIGLAV_WAIT_FOREVER);
         }
 
         TriglavRetireControl(this.control);
@@ -333,7 +340,7 @@ class Thread {
     pub fn Detach(&mut this) {
         if this.joined { return; }
 #[if TRIGLAV]
-        if AtomicExchange32(&mut this.control->state, TRIGLAV_THREAD_DETACHED) == TRIGLAV_THREAD_FINISHED {
+        if AtomicExchange32(unsafe { &mut (*this.control).state }, TRIGLAV_THREAD_DETACHED) == TRIGLAV_THREAD_FINISHED {
             TriglavRetireControl(this.control);
         }
 #[elif WINDOWS]
@@ -447,15 +454,15 @@ class Mutex {
 }
 
 class ScopedLock {
-    mutex: *mut Mutex;
+    mutex: &mut Mutex;
 
-    ScopedLock(&mut this, mutex: *mut Mutex) {
+    ScopedLock(&mut this, mutex: &mut Mutex) {
         this.mutex = mutex;
-        this.mutex->Lock();
+        this.mutex.Lock();
     }
 
     ~ScopedLock(&mut this) {
-        this.mutex->Unlock();
+        this.mutex.Unlock();
     }
 }
 
@@ -500,35 +507,35 @@ class ConditionVariable {
 #[endif]
     }
 
-    pub fn Wait(&mut this, mtx: *mut Mutex, timeout: u32) -> bool {
+    pub fn Wait(&mut this, mutex: &mut Mutex, timeout: u32) -> bool {
 #[if TRIGLAV]
-        let sequence = volatile_read(&this.condition as *u32);
-        mtx->Unlock();
+        let sequence = AtomicLoad32(&this.condition);
+        mutex.Unlock();
         let result = TriglavWait(&mut this.condition, sequence, timeout);
-        mtx->Lock();
+        mutex.Lock();
         result != TRIGLAV_WAIT_TIMED_OUT
 #[elif WINDOWS]
-        SleepConditionVariableSRW(&mut this.condition, mtx->Handle(), timeout, 0) != 0
+        SleepConditionVariableSRW(&mut this.condition, mutex.Handle(), timeout, 0) != 0
 #[else]
         let mut deadline: timespec = undefined;
         if clock_gettime(CLOCK_REALTIME, &mut deadline) != 0 { return false; }
         let nanoseconds = deadline.tv_nsec + timeout as i64 * 1000000;
         deadline.tv_sec += nanoseconds / 1000000000;
         deadline.tv_nsec = nanoseconds % 1000000000;
-        pthread_cond_timedwait(&mut this.condition, mtx->Handle(), &deadline) == 0
+        pthread_cond_timedwait(&mut this.condition, mutex.Handle(), &deadline) == 0
 #[endif]
     }
 
-    pub fn Wait(&mut this, mtx: *mut Mutex) {
+    pub fn Wait(&mut this, mutex: &mut Mutex) {
 #[if TRIGLAV]
-        let sequence = volatile_read(&this.condition as *u32);
-        mtx->Unlock();
+        let sequence = AtomicLoad32(&this.condition);
+        mutex.Unlock();
         TriglavWait(&mut this.condition, sequence, TRIGLAV_WAIT_FOREVER);
-        mtx->Lock();
+        mutex.Lock();
 #[elif WINDOWS]
-        SleepConditionVariableSRW(&mut this.condition, mtx->Handle(), INFINITE, 0);
+        SleepConditionVariableSRW(&mut this.condition, mutex.Handle(), INFINITE, 0);
 #[else]
-        pthread_cond_wait(&mut this.condition, mtx->Handle());
+        pthread_cond_wait(&mut this.condition, mutex.Handle());
 #[endif]
     }
 }

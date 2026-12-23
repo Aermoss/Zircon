@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 Yusuf Rençber
+ * Copyright 2025-2026 Yusuf Rençber
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#[include "std/mem" : *]
+#[include "std/mem", "std/opt", "std/panic" : *]
 
 const ARENA_DEFAULT_ALIGNMENT: usize = 16;
 #[if SVAROG]
@@ -24,7 +24,7 @@ const ARENA_DEFAULT_CHUNK_SIZE: usize = 1048576;
 #[endif]
 
 class ArenaChunk {
-    pub next: *mut ArenaChunk = null,
+    pub next: Option<&mut ArenaChunk> = None,
     pub data: *mut i8, pub capacity: usize,
     pub used: usize = 0;
 
@@ -41,30 +41,22 @@ class ArenaChunk {
 }
 
 class ArenaDestructor {
-    pub next: *mut ArenaDestructor = null,
+    pub next: Option<&ArenaDestructor>,
     pub destructor: fn(*mut void),
     pub instance: *mut void;
 
-    ArenaDestructor(&mut this, instance: *mut void, destructor: fn(*mut void)) {
-        (this.instance, this.destructor) = (instance, destructor);
+    ArenaDestructor(&mut this, next: Option<&ArenaDestructor>, instance: *mut void, destructor: fn(*mut void)) {
+        (this.next, this.instance, this.destructor) = (next, instance, destructor);
     }
 }
 
 class Arena {
-    head: *mut ArenaChunk = null,
-    tail: *mut ArenaChunk = null,
-    destructor: *mut ArenaDestructor = null;
+    head: Option<&mut ArenaChunk> = None,
+    tail: Option<&mut ArenaChunk> = None,
+    destructor: Option<&ArenaDestructor> = None;
 
     Arena(&mut this) {
-        let chunk = new ArenaChunk(ARENA_DEFAULT_CHUNK_SIZE);
-
-        if chunk != null {
-            if chunk->data != null {
-                (this.head, this.tail) = (chunk, chunk);
-            } else {
-                delete chunk;
-            }
-        }
+        this.GrowChain(0);
     }
 
     ~Arena(&mut this) {
@@ -81,42 +73,40 @@ class Arena {
         }
 
         loop {
-            if this.tail == null {
-                if !this.GrowChain(size + align) {
-                    return null;
+            if let Some(tail) = this.tail {
+                let base = tail.data as usize;
+                let aligned = (base + tail.used + align - 1) & !(align - 1);
+                let end = aligned - base + size;
+
+                if end <= tail.capacity {
+                    tail.used = end;
+                    return unsafe { aligned as *mut void };
+                }
+
+                if tail.next.IsSome() {
+                    this.tail = tail.next;
+                    continue;
                 }
             }
 
-            let pointer = this.tail->data as usize + this.tail->used;
-            let aligned = (pointer + align - 1) & !(align - 1);
-            let offset = aligned - (this.tail->data as usize);
-
-            if (offset + size) <= this.tail->capacity {
-                this.tail->used = offset + size;
-                return unsafe { aligned as *mut void };
-            }
-
-            if this.tail->next != null {
-                this.tail = this.tail->next;
-            } else {
-                if !this.GrowChain(size + align) {
-                    return null;
-                }
-            }
+            if !this.GrowChain(size + align) { return null; }
         }
     }
 
-    pub fn New<T>(&mut this, args...) -> *mut T {
+    pub fn New<T>(&mut this, args...) -> &mut T {
         let size = (size_of<T>() + ARENA_DEFAULT_ALIGNMENT - 1) & !(ARENA_DEFAULT_ALIGNMENT - 1);
         let destructor_size = (size_of<ArenaDestructor>() + ARENA_DEFAULT_ALIGNMENT - 1) & !(ARENA_DEFAULT_ALIGNMENT - 1);
         let pointer = unsafe { this.Allocate(size + destructor_size) as *mut i8 };
-        if pointer == null { return null; }
-        let destructor = unsafe { (pointer + size) as *mut ArenaDestructor };
-        unsafe { construct(pointer as *mut T, args...); }
-        construct(destructor, pointer, InvokeDestructor<T>);
-        destructor->next = this.destructor;
-        this.destructor = destructor;
-        unsafe { pointer as *mut T }
+        if pointer == null { Panic("The arena is out of memory."); }
+
+        unsafe {
+            let instance = pointer as *mut T;
+            construct(instance, args...);
+            let destructor = (pointer + size) as *mut ArenaDestructor;
+            construct(destructor, this.destructor, pointer, InvokeDestructor<T>);
+            this.destructor = Some(&*destructor);
+            &mut *instance
+        }
     }
 
     pub fn Reset(&mut this) {
@@ -133,9 +123,9 @@ class Arena {
         let mut total: usize = 0;
         let mut current = this.head;
 
-        while current != null {
-            total += current->used;
-            current = current->next;
+        while let Some(chunk) = current {
+            total += chunk.used;
+            current = chunk.next;
         }
 
         total
@@ -145,9 +135,9 @@ class Arena {
         let mut total: usize = 0;
         let mut current = this.head;
 
-        while current != null {
-            total += current->capacity;
-            current = current->next;
+        while let Some(chunk) = current {
+            total += chunk.capacity;
+            current = chunk.next;
         }
 
         total
@@ -157,64 +147,55 @@ class Arena {
         let mut count: usize = 0;
         let mut current = this.head;
 
-        while current != null {
-            current = current->next;
+        while let Some(chunk) = current {
             count += 1;
+            current = chunk.next;
         }
 
         count
     }
 
     fn GrowChain(&mut this, min_bytes: usize) -> bool {
-        let chunk = new ArenaChunk(if min_bytes > ARENA_DEFAULT_CHUNK_SIZE { min_bytes } else { ARENA_DEFAULT_CHUNK_SIZE });
+        let pointer = new ArenaChunk(if min_bytes > ARENA_DEFAULT_CHUNK_SIZE { min_bytes } else { ARENA_DEFAULT_CHUNK_SIZE });
+        if pointer == null { return false; }
+        let chunk = unsafe { &mut *pointer };
 
-        if chunk == null {
+        if chunk.data == null {
+            unsafe { delete pointer; }
             return false;
         }
 
-        if chunk->data == null {
-            delete chunk;
-            return false;
-        }
-
-        if this.head == null {
-            (this.head, this.tail) = (chunk, chunk);
-        } else {
-            this.tail->next = chunk;
-            this.tail = chunk;
-        }
-
+        if let Some(tail) = this.tail { tail.next = Some(chunk); } else { this.head = Some(chunk); }
+        this.tail = Some(chunk);
         true
     }
 
     fn InvokeDestructors(&mut this) {
         let mut current = this.destructor;
-        this.destructor = null;
+        this.destructor = None;
 
-        while current != null {
-            current->destructor(current->instance);
-            current = current->next;
+        while let Some(entry) = current {
+            (entry.destructor)(entry.instance);
+            current = entry.next;
         }
     }
 
     fn FreeChunks(&mut this) {
         let mut current = this.head;
+        (this.head, this.tail) = (None, None);
 
-        while current != null {
-            let next = current->next;
-            delete current;
-            current = next;
+        while let Some(chunk) = current {
+            current = chunk.next;
+            unsafe { delete chunk as *mut ArenaChunk; }
         }
-
-        (this.head, this.tail) = (null, null);
     }
 
     fn RewindCursors(&mut this) {
         let mut current = this.head;
 
-        while current != null {
-            current->used = 0;
-            current = current->next;
+        while let Some(chunk) = current {
+            chunk.used = 0;
+            current = chunk.next;
         }
 
         this.tail = this.head;

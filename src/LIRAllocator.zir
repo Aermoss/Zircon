@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/set", "src/LIR.zir", "src/Logger.zir" : *]
+#[include "std/opt", "std/str", "std/vec", "std/set", "src/LIR.zir", "src/Logger.zir" : *]
 
 const LIR_NO_POSITION: u32 = 0xFFFFFFFF;
 
@@ -40,9 +40,9 @@ class LIRFixedRange {
 }
 
 class LIRAllocator {
-    context: *mut LIRContext,
-    function: *mut LIRFunction = null,
-    physical = Vector<*LIROperand>(),
+    context: &mut LIRContext,
+    function: Option<&mut LIRFunction> = None,
+    physical = Vector<&LIROperand>(),
     order = Vector<u8>(),
     intervals = Vector<LIRInterval>(),
     hints = Vector<isize>(),
@@ -50,14 +50,14 @@ class LIRAllocator {
     ranges = Vector<LIRFixedRange>(),
     range_offsets = Vector<u32>(),
     scratch = Vector<i32>(),
-    before = Vector<*mut LIRInstruction>(),
-    after = Vector<*mut LIRInstruction>();
+    before = Vector<&mut LIRInstruction>(),
+    after = Vector<&mut LIRInstruction>();
 
-    LIRAllocator(&mut this, context: *mut LIRContext) {
+    LIRAllocator(&mut this, context: &mut LIRContext) {
         this.context = context;
 
         for i in 0u8..32 {
-            this.physical.PushBack(this.context->arena.New<LIRPhysicalRegister>(i, LIRRegisterName(i)));
+            this.physical.PushBack(this.context.New<LIRPhysicalRegister>(i, LIRRegisterName(i)));
         }
 
         for i in LIR_T0..LIR_T5 { this.order.PushBack(i); }
@@ -65,9 +65,9 @@ class LIRAllocator {
         for i in LIR_S1..(LIR_S11 + 1) { this.order.PushBack(i); }
     }
 
-    pub fn Allocate(&mut this, module: *LIRModule) {
-        for function in module->functions {
-            if !function->blocks.Empty() {
+    pub fn Allocate(&mut this, module: &LIRModule) {
+        for function in module.functions {
+            if !function.blocks.Empty() {
                 this.AllocateFunction(function);
             }
         }
@@ -77,32 +77,32 @@ class LIRAllocator {
         (register >= LIR_S1 && register <= LIR_S11) || (register >= LIR_T0 && register < LIR_T5) || (register >= LIR_A0 && register <= LIR_A7)
     }
 
-    fn VirtualIndex(&this, operand: *LIROperand) -> isize {
-        if operand != null && operand->kind == LIROperandKind::Register && (operand as *LIRRegisterOperand)->kind == LIRRegisterKind::Virtual {
-            return (operand as *LIRVirtualRegister)->index as isize;
+    fn VirtualIndex(&this, operand: &LIROperand) -> isize {
+        if operand.kind == LIROperandKind::Register && (operand as &LIRRegisterOperand).kind == LIRRegisterKind::Virtual {
+            return (operand as &LIRVirtualRegister).index as isize;
         }
 
         -1
     }
 
-    fn PhysicalIndex(&this, operand: *LIROperand) -> isize {
-        if operand != null && operand->kind == LIROperandKind::Register && (operand as *LIRRegisterOperand)->kind == LIRRegisterKind::Physical {
-            return (operand as *LIRPhysicalRegister)->index as isize;
+    fn PhysicalIndex(&this, operand: &LIROperand) -> isize {
+        if operand.kind == LIROperandKind::Register && (operand as &LIRRegisterOperand).kind == LIRRegisterKind::Physical {
+            return (operand as &LIRPhysicalRegister).index as isize;
         }
 
         -1
     }
 
-    fn UsedRegister(&this, operand: *LIROperand) -> *LIROperand {
-        if operand != null && operand->kind == LIROperandKind::Memory {
-            return (operand as *LIRMemoryOperand)->base;
+    fn UsedRegister(&this, operand: &LIROperand) -> &LIROperand {
+        if operand.kind == LIROperandKind::Memory {
+            return (operand as &LIRMemoryOperand).base;
         }
 
         operand
     }
 
-    fn IsTerminator(&this, instruction: *LIRInstruction) -> bool {
-        instruction->opcode == LIROpcode::B || instruction->opcode == LIROpcode::Ret || instruction->opcode == LIROpcode::Hlt || instruction->opcode == LIROpcode::Jt
+    fn IsTerminator(&this, instruction: &LIRInstruction) -> bool {
+        instruction.opcode == LIROpcode::B || instruction.opcode == LIROpcode::Ret || instruction.opcode == LIROpcode::Hlt || instruction.opcode == LIROpcode::Jt
     }
 
     fn SetBit(&this, bits: &mut Vector<u32>, base: usize, index: u32) {
@@ -133,20 +133,20 @@ class LIRAllocator {
         if position > this.intervals[register as usize].end { this.intervals[register as usize].end = position; }
     }
 
-    fn AllocateFunction(&mut this, function: *mut LIRFunction) {
-        this.function = function;
-        let block_count = function->blocks.Length();
-        let register_count = function->register_index;
+    fn AllocateFunction(&mut this, function: &mut LIRFunction) {
+        this.function = Some(function);
+        let block_count = function.blocks.Length();
+        let register_count = function.register_index;
         let words = (register_count / 32) as usize + 1;
         let mut block_starts = Vector<u32>();
         let mut block_ends = Vector<u32>();
         let mut position: u32 = 0;
 
         for i in 0..block_count {
-            let block = function->blocks[i];
-            block->index = i as u32;
+            let block = function.blocks[i];
+            block.index = i as u32;
             block_starts.PushBack(position);
-            position += 2 + 2 * block->instructions.Length() as u32;
+            position += 2 + 2 * block.instructions.Length() as u32;
             block_ends.PushBack(position - 1);
         }
 
@@ -154,14 +154,14 @@ class LIRAllocator {
         let mut successor_offsets = Vector<usize>();
 
         for i in 0..block_count {
-            let block = function->blocks[i];
+            let block = function.blocks[i];
             let start = successors.Length();
             successor_offsets.PushBack(start);
 
-            for instruction in block->instructions {
-                for operand in instruction->uses {
-                    if operand->kind != LIROperandKind::Block { continue; }
-                    let target = (operand as *LIRBlockOperand)->block->index;
+            for instruction in block.instructions {
+                for operand in instruction.uses {
+                    if operand.kind != LIROperandKind::Block { continue; }
+                    let target = (operand as &LIRBlockOperand).block.index;
                     let mut known = false;
 
                     for k in start..successors.Length() {
@@ -172,7 +172,7 @@ class LIRAllocator {
                 }
             }
 
-            if successors.Length() == start && (block->instructions.Empty() || !this.IsTerminator(block->instructions.Back().Unwrap())) && i + 1 < block_count {
+            if successors.Length() == start && (block.instructions.Empty() || !this.IsTerminator(block.instructions.Back().Unwrap())) && i + 1 < block_count {
                 successors.PushBack((i + 1) as u32);
             }
         }
@@ -194,8 +194,8 @@ class LIRAllocator {
         for i in 0..block_count {
             let base = i * words;
 
-            for instruction in function->blocks[i]->instructions {
-                for operand in instruction->uses {
+            for instruction in function.blocks[i].instructions {
+                for operand in instruction.uses {
                     let index = this.VirtualIndex(this.UsedRegister(operand));
 
                     if index >= 0 && !this.TestBit(&kill, base, index as u32) {
@@ -203,7 +203,7 @@ class LIRAllocator {
                     }
                 }
 
-                for operand in instruction->defines {
+                for operand in instruction.defines {
                     let index = this.VirtualIndex(operand);
                     if index >= 0 { this.SetBit(&mut kill, base, index as u32); }
                 }
@@ -268,13 +268,13 @@ class LIRAllocator {
             let depth = if depths[i] > 3 { 3 } else { depths[i] };
             let weight = 1u32 << (3 * depth);
 
-            for instruction in function->blocks[i]->instructions {
-                for operand in instruction->uses {
+            for instruction in function.blocks[i].instructions {
+                for operand in instruction.uses {
                     let index = this.VirtualIndex(this.UsedRegister(operand));
                     if index >= 0 { this.AddWeight(index as usize, weight); }
                 }
 
-                for operand in instruction->defines {
+                for operand in instruction.defines {
                     let index = this.VirtualIndex(operand);
                     if index >= 0 { this.AddWeight(index as usize, weight); }
                 }
@@ -298,13 +298,13 @@ class LIRAllocator {
 
             let mut use_position = block_starts[i] + 2;
 
-            for instruction in function->blocks[i]->instructions {
-                for operand in instruction->uses {
+            for instruction in function.blocks[i].instructions {
+                for operand in instruction.uses {
                     let index = this.VirtualIndex(this.UsedRegister(operand));
                     if index >= 0 { this.Extend(index as u32, use_position); }
                 }
 
-                for operand in instruction->defines {
+                for operand in instruction.defines {
                     let index = this.VirtualIndex(operand);
                     if index >= 0 { this.Extend(index as u32, use_position + 1); }
                 }
@@ -329,15 +329,15 @@ class LIRAllocator {
 
         for register in LIR_S1..(LIR_S11 + 1) {
             if saved.Contains(&register) {
-                function->saved_registers.PushBack(register);
+                function.saved_registers.PushBack(register);
             }
         }
     }
 
-    fn RecordMove(&mut this, instruction: *LIRInstruction) {
-        if instruction->opcode != LIROpcode::Addi || instruction->uses[1]->kind != LIROperandKind::Immediate { return; }
-        if (instruction->uses[1] as *LIRImmediateOperand)->value != 0 { return; }
-        let (destination, source) = (instruction->defines[0], instruction->uses[0]);
+    fn RecordMove(&mut this, instruction: &LIRInstruction) {
+        if instruction.opcode != LIROpcode::Addi || instruction.uses[1].kind != LIROperandKind::Immediate { return; }
+        if (instruction.uses[1] as &LIRImmediateOperand).value != 0 { return; }
+        let (destination, source) = (instruction.defines[0], instruction.uses[0]);
         let (virtual_destination, virtual_source) = (this.VirtualIndex(destination), this.VirtualIndex(source));
         let (physical_destination, physical_source) = (this.PhysicalIndex(destination), this.PhysicalIndex(source));
 
@@ -358,24 +358,24 @@ class LIRAllocator {
             open.PushBack(LIR_NO_POSITION);
         }
 
-        for i in 0..this.function->blocks.Length() {
+        for i in 0..this.function.Unwrap().blocks.Length() {
             for r in 0usize..32 {
                 open[r] = LIR_NO_POSITION;
             }
 
             let mut use_position = block_starts[i] + 2;
 
-            for instruction in this.function->blocks[i]->instructions {
-                for k in 0..(instruction->uses.Length() + instruction->implicit_uses.Length()) {
-                    let operand = if k < instruction->uses.Length() { instruction->uses[k] } else { instruction->implicit_uses[k - instruction->uses.Length()] };
+            for instruction in this.function.Unwrap().blocks[i].instructions {
+                for k in 0..(instruction.uses.Length() + instruction.implicit_uses.Length()) {
+                    let operand = if k < instruction.uses.Length() { instruction.uses[k] } else { instruction.implicit_uses[k - instruction.uses.Length()] };
                     let index = this.PhysicalIndex(this.UsedRegister(operand));
                     if index < 0 || !this.IsAllocatable(index as u8) { continue; }
                     let start = if open[index as usize] != LIR_NO_POSITION { open[index as usize] } else { block_starts[i] };
                     ranges.PushBack(LIRFixedRange(index as u8, start, use_position));
                 }
 
-                for k in 0..(instruction->defines.Length() + instruction->implicit_defines.Length()) {
-                    let operand = if k < instruction->defines.Length() { instruction->defines[k] } else { instruction->implicit_defines[k - instruction->defines.Length()] };
+                for k in 0..(instruction.defines.Length() + instruction.implicit_defines.Length()) {
+                    let operand = if k < instruction.defines.Length() { instruction.defines[k] } else { instruction.implicit_defines[k - instruction.defines.Length()] };
                     let index = this.PhysicalIndex(operand);
                     if index < 0 || !this.IsAllocatable(index as u8) { continue; }
                     open[index as usize] = use_position + 1;
@@ -431,16 +431,16 @@ class LIRAllocator {
     }
 
     fn Spill(&mut this, register: u32) {
-        let function = this.function;
-        function->frame_size = ((function->frame_size + 4 + 3) / 4) * 4;
+        let function = this.function.Unwrap();
+        function.frame_size = ((function.frame_size + 4 + 3) / 4) * 4;
 
-        if function->frame_size > 32768 {
-            Logger::Log("Stack frame of '" + function->name + "' is too large for the Svarog backend.", LogSeverity::Error);
+        if function.frame_size > 32768 {
+            Logger::Log("Stack frame of '" + function.name + "' is too large for the Svarog backend.", LogSeverity::Error);
         }
 
         this.intervals[register as usize].spilled = true;
         this.intervals[register as usize].register = -1;
-        this.intervals[register as usize].slot = -(function->frame_size as i32);
+        this.intervals[register as usize].slot = -(function.frame_size as i32);
     }
 
     fn LinearScan(&mut this, position_count: u32) {
@@ -544,7 +544,7 @@ class LIRAllocator {
         }
     }
 
-    fn ScratchFor(&mut this, register: u32, load: bool) -> *LIROperand {
+    fn ScratchFor(&mut this, register: u32, load: bool) -> &LIROperand {
         let interval = this.intervals[register as usize];
 
         for i in 0usize..2 {
@@ -552,11 +552,11 @@ class LIRAllocator {
                 let scratch = this.physical[(LIR_T5 + (i as u8)) as usize];
 
                 if !load {
-                    let defines = Vector<*LIROperand>();
-                    let mut uses = Vector<*LIROperand>();
+                    let defines = Vector<&LIROperand>();
+                    let mut uses = Vector<&LIROperand>();
                     uses.PushBack(scratch);
-                    uses.PushBack(this.context->arena.New<LIRMemoryOperand>(this.physical[LIR_FP as usize], interval.slot));
-                    this.after.PushBack(this.context->arena.New<LIRInstruction>(LIROpcode::Sw, defines, uses));
+                    uses.PushBack(this.context.New<LIRMemoryOperand>(this.physical[LIR_FP as usize], interval.slot));
+                    this.after.PushBack(this.context.New<LIRInstruction>(LIROpcode::Sw, defines, uses));
                 }
 
                 return scratch;
@@ -572,38 +572,36 @@ class LIRAllocator {
         } else if this.scratch[1] < 0 {
             index = 1;
         } else {
-            Logger::Log("Too many spilled operands in a single instruction in '" + this.function->name + "'.", LogSeverity::Error);
+            Logger::Log("Too many spilled operands in a single instruction in '" + this.function.Unwrap().name + "'.", LogSeverity::Error);
         }
 
         let scratch = this.physical[(LIR_T5 + (index as u8)) as usize];
-        let slot = this.context->arena.New<LIRMemoryOperand>(this.physical[LIR_FP as usize], interval.slot);
+        let slot = this.context.New<LIRMemoryOperand>(this.physical[LIR_FP as usize], interval.slot);
 
         if load {
             this.scratch[index] = register as i32;
-            let mut defines = Vector<*LIROperand>();
+            let mut defines = Vector<&LIROperand>();
             defines.PushBack(scratch);
-            let mut uses = Vector<*LIROperand>();
+            let mut uses = Vector<&LIROperand>();
             uses.PushBack(slot);
-            this.before.PushBack(this.context->arena.New<LIRInstruction>(LIROpcode::Lw, defines, uses));
+            this.before.PushBack(this.context.New<LIRInstruction>(LIROpcode::Lw, defines, uses));
         } else {
-            let defines = Vector<*LIROperand>();
-            let mut uses = Vector<*LIROperand>();
+            let defines = Vector<&LIROperand>();
+            let mut uses = Vector<&LIROperand>();
             uses.PushBack(scratch);
             uses.PushBack(slot);
-            this.after.PushBack(this.context->arena.New<LIRInstruction>(LIROpcode::Sw, defines, uses));
+            this.after.PushBack(this.context.New<LIRInstruction>(LIROpcode::Sw, defines, uses));
         }
 
         scratch
     }
 
-    fn RewriteOperand(&mut this, operand: *LIROperand, load: bool) -> *LIROperand {
-        if operand == null {
-            return operand;
-        } else if operand->kind == LIROperandKind::Memory {
-            let memory = operand as *LIRMemoryOperand;
-            let base = this.RewriteOperand(memory->base, true);
-            if base == memory->base { return operand; }
-            return this.context->arena.New<LIRMemoryOperand>(base, memory->offset);
+    fn RewriteOperand(&mut this, operand: &LIROperand, load: bool) -> &LIROperand {
+        if operand.kind == LIROperandKind::Memory {
+            let memory = operand as &LIRMemoryOperand;
+            let base = this.RewriteOperand(memory.base, true);
+            if SameObject(base, memory.base) { return operand; }
+            return this.context.New<LIRMemoryOperand>(base, memory.offset);
         }
 
         let index = this.VirtualIndex(operand);
@@ -613,18 +611,18 @@ class LIRAllocator {
         if interval.spilled {
             return this.ScratchFor(index as u32, load);
         } else if interval.register < 0 {
-            Logger::Log("Virtual register v" + String::FromInteger(index as HostUnsigned) + " has no register in '" + this.function->name + "'.", LogSeverity::Error);
+            Logger::Log("Virtual register v" + String::FromInteger(index as HostUnsigned) + " has no register in '" + this.function.Unwrap().name + "'.", LogSeverity::Error);
             return this.physical[LIR_ZERO as usize];
         }
 
         this.physical[interval.register as usize]
     }
 
-    fn FrameSlot(&this, operand: *LIROperand) -> isize {
-        if operand->kind != LIROperandKind::Memory { return -1; }
-        let memory = operand as *LIRMemoryOperand;
-        if this.PhysicalIndex(memory->base) != LIR_FP as isize || (memory->offset & 3) != 0 { return -1; }
-        (memory->offset as isize) + 0x40000000
+    fn FrameSlot(&this, operand: &LIROperand) -> isize {
+        if operand.kind != LIROperandKind::Memory { return -1; }
+        let memory = operand as &LIRMemoryOperand;
+        if this.PhysicalIndex(memory.base) != LIR_FP as isize || (memory.offset & 3) != 0 { return -1; }
+        (memory.offset as isize) + 0x40000000
     }
 
     fn Forget(&this, slots: &mut Vector<isize>, registers: &mut Vector<u8>, register: isize) {
@@ -644,28 +642,28 @@ class LIRAllocator {
         let mut slots = Vector<isize>();
         let mut registers = Vector<u8>();
 
-        for block in this.function->blocks {
+        for block in this.function.Unwrap().blocks {
             slots.Clear();
             registers.Clear();
-            let mut kept = Vector<*mut LIRInstruction>();
+            let mut kept = Vector<&mut LIRInstruction>();
 
-            for instruction in block->instructions {
-                let opcode = instruction->opcode;
+            for instruction in block.instructions {
+                let opcode = instruction.opcode;
 
-                if opcode == LIROpcode::Lw && instruction->defines.Length() == 1 {
-                    let slot = this.FrameSlot(instruction->uses[0]);
-                    let destination = this.PhysicalIndex(instruction->defines[0]);
+                if opcode == LIROpcode::Lw && instruction.defines.Length() == 1 {
+                    let slot = this.FrameSlot(instruction.uses[0]);
+                    let destination = this.PhysicalIndex(instruction.defines[0]);
 
                     if slot >= 0 && destination >= 0 {
                         if let Option<usize>::Some(found) = slots.Index(&slot) {
                             let source = registers[found];
                             if source as isize == destination { continue; }
-                            let mut defines = Vector<*LIROperand>();
-                            defines.PushBack(instruction->defines[0]);
-                            let mut uses = Vector<*LIROperand>();
+                            let mut defines = Vector<&LIROperand>();
+                            defines.PushBack(instruction.defines[0]);
+                            let mut uses = Vector<&LIROperand>();
                             uses.PushBack(this.physical[source as usize]);
-                            uses.PushBack(this.context->arena.New<LIRImmediateOperand>(0 as HostSigned));
-                            kept.PushBack(this.context->arena.New<LIRInstruction>(LIROpcode::Addi, defines, uses));
+                            uses.PushBack(this.context.New<LIRImmediateOperand>(0 as HostSigned));
+                            kept.PushBack(this.context.New<LIRInstruction>(LIROpcode::Addi, defines, uses));
                             this.Forget(&mut slots, &mut registers, destination);
                             continue;
                         }
@@ -679,8 +677,8 @@ class LIRAllocator {
                 }
 
                 if opcode == LIROpcode::Sw {
-                    let slot = this.FrameSlot(instruction->uses[1]);
-                    let source = this.PhysicalIndex(instruction->uses[0]);
+                    let slot = this.FrameSlot(instruction.uses[1]);
+                    let source = this.PhysicalIndex(instruction.uses[0]);
 
                     if slot >= 0 && source > 0 {
                         let mut i: usize = 0;
@@ -702,13 +700,13 @@ class LIRAllocator {
                 }
 
                 let writes_memory = opcode == LIROpcode::Sw || opcode == LIROpcode::Sh || opcode == LIROpcode::Sb || opcode == LIROpcode::Asm
-                    || opcode == LIROpcode::Bl || opcode == LIROpcode::Blr || !instruction->implicit_defines.Empty();
+                    || opcode == LIROpcode::Bl || opcode == LIROpcode::Blr || !instruction.implicit_defines.Empty();
 
                 if writes_memory {
                     slots.Clear();
                     registers.Clear();
                 } else {
-                    for operand in instruction->defines {
+                    for operand in instruction.defines {
                         this.Forget(&mut slots, &mut registers, this.PhysicalIndex(operand));
                     }
                 }
@@ -716,15 +714,15 @@ class LIRAllocator {
                 kept.PushBack(instruction);
             }
 
-            block->instructions = kept;
+            block.instructions = kept;
         }
     }
 
     fn Rewrite(&mut this) {
-        for block in this.function->blocks {
-            let mut rewritten = Vector<*mut LIRInstruction>();
+        for block in this.function.Unwrap().blocks {
+            let mut rewritten = Vector<&mut LIRInstruction>();
 
-            for instruction in block->instructions {
+            for instruction in block.instructions {
                 this.scratch.Clear();
                 this.scratch.PushBack(-1);
                 this.scratch.PushBack(-1);
@@ -732,12 +730,12 @@ class LIRAllocator {
                 this.after.Clear();
                 let lowered = instruction;
 
-                for i in 0..lowered->uses.Length() {
-                    lowered->uses[i] = this.RewriteOperand(lowered->uses[i], true);
+                for i in 0..lowered.uses.Length() {
+                    lowered.uses[i] = this.RewriteOperand(lowered.uses[i], true);
                 }
 
-                for i in 0..lowered->defines.Length() {
-                    lowered->defines[i] = this.RewriteOperand(lowered->defines[i], false);
+                for i in 0..lowered.defines.Length() {
+                    lowered.defines[i] = this.RewriteOperand(lowered.defines[i], false);
                 }
 
                 for other in this.before { rewritten.PushBack(other); }
@@ -745,7 +743,7 @@ class LIRAllocator {
                 for other in this.after { rewritten.PushBack(other); }
             }
 
-            block->instructions = rewritten;
+            block.instructions = rewritten;
         }
     }
 }

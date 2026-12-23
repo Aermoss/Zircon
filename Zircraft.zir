@@ -763,13 +763,13 @@ class Shader {
 }
 
 class Overlay {
-    shader: *mut Shader,
+    shader: Unique<Shader>,
     vertex_array: u32 = 0,
     vertex_buffer: u32 = 0,
     vertices = Vector<f32>();
 
     Overlay(&mut this) {
-        this.shader = new Shader("shaders/Interface.vert", "shaders/Interface.frag");
+        this.shader = Unique<Shader>("shaders/Interface.vert", "shaders/Interface.frag");
         glCreateVertexArrays(1, &mut this.vertex_array);
         glCreateBuffers(1, &mut this.vertex_buffer);
         glVertexArrayVertexBuffer(this.vertex_array, 0, this.vertex_buffer, 0, 10 * 4);
@@ -787,7 +787,6 @@ class Overlay {
     ~Overlay(&mut this) {
         glDeleteBuffers(1, &this.vertex_buffer);
         glDeleteVertexArrays(1, &this.vertex_array);
-        delete this.shader;
     }
 
     pub fn Begin(&mut this) {
@@ -840,12 +839,12 @@ class Overlay {
     pub fn Draw(&mut this, transform: &Matrix4, mode: u32) {
         if this.vertices.Empty() { return; }
         glNamedBufferData(this.vertex_buffer, this.vertices.Length() as i64 * 4, this.vertices.Data(), GL_DYNAMIC_DRAW);
-        this.shader->Bind();
-        glUniformMatrix4fv(this.shader->GetUniformLocation("transform"), 1, 0, &transform.values[0]);
-        glUniform1i(this.shader->GetUniformLocation("albedoMap"), 0);
+        this.shader.Bind();
+        glUniformMatrix4fv(this.shader.GetUniformLocation("transform"), 1, 0, &transform.values[0]);
+        glUniform1i(this.shader.GetUniformLocation("albedoMap"), 0);
         glBindVertexArray(this.vertex_array);
         glDrawArrays(mode, 0, (this.vertices.Length() / 10) as i32);
-        this.shader->Unbind();
+        this.shader.Unbind();
     }
 }
 
@@ -926,8 +925,8 @@ fn MeshCacheIndex(x: i32, y: i32, z: i32) -> usize {
 }
 
 class Subchunk {
-    pub position = Vector3(),
-    pub world_position = Vector3(),
+    pub position: Vector3,
+    pub world_position: Vector3,
     pub vertices = Vector<f32>(),
     pub indices = Vector<u32>(),
     pub offset: u32 = 0,
@@ -937,6 +936,11 @@ class Subchunk {
     pub blocks = [0u8; SUBCHUNK_WIDTH * SUBCHUNK_HEIGHT * SUBCHUNK_DEPTH],
     pub lights = [0u8; SUBCHUNK_WIDTH * SUBCHUNK_HEIGHT * SUBCHUNK_DEPTH],
     pub parent = Weak<Chunk>();
+
+    Subchunk(&mut this, position: Vector3) {
+        this.position = position;
+        this.world_position = this.position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32);
+    }
 
     ~Subchunk(&mut this) {}
 
@@ -1025,32 +1029,35 @@ class Subchunk {
         offset + 4
     }
 
-    fn FillMeshCache(&this, chunk: &Shared<Chunk>, blocks: *mut u8, lights: *mut u8) {
-        let east = chunk->east_neighbor.Lock().UnwrapOr(Shared<Chunk>());
-        let west = chunk->west_neighbor.Lock().UnwrapOr(Shared<Chunk>());
+    fn FillMeshCache(&this, chunk: &Shared<Chunk>, blocks: &mut [u8], lights: &mut [u8]) {
+        let (east, west) = (chunk.east_neighbor.Lock(), chunk.west_neighbor.Lock());
         let mut block_chunks = Vector<Shared<Chunk>>();
         let mut light_chunks = Vector<Shared<Chunk>>();
-        let mut block_pointers: [*mut Chunk; 9] = [null; 9];
-        let mut light_pointers: [*mut Chunk; 9] = [null; 9];
+        let mut block_sources: [Option<&mut Chunk>; 9] = [None; 9];
+        let mut light_sources: [Option<&mut Chunk>; 9] = [None; 9];
 
         for dz in -1i32..2 {
             for dx in -1i32..2 {
-                let mut column = if dx == 1 { east.Copy() } else if dx == -1 { west.Copy() } else { chunk.Copy() };
+                let side: Option<&Shared<Chunk>> = if dx == 1 { east.AsRef() } else if dx == -1 { west.AsRef() } else { Some(chunk) };
 
-                if column.Valid() {
-                    if dz == -1 {
-                        column = column->north_neighbor.Lock().UnwrapOr(Shared<Chunk>());
-                    } else if dz == 1 {
-                        column = column->south_neighbor.Lock().UnwrapOr(Shared<Chunk>());
-                    }
-                }
+                let column = match side {
+                    Some(side) if dz == -1 => side.north_neighbor.Lock(),
+                    Some(side) if dz == 1 => side.south_neighbor.Lock(),
+                    Some(side) => Some(side.Copy()),
+                    None => None
+                };
 
                 let grid = ((dz + 1) * 3 + (dx + 1)) as usize;
-                block_pointers[grid] = column.Ptr();
-                block_chunks.PushBack(column);
-                let light_chunk = chunk->parent->GetChunk(Vector3(chunk->position.x + dx as f32, 0.0, chunk->position.z + dz as f32));
-                light_pointers[grid] = light_chunk.Ptr();
-                light_chunks.PushBack(light_chunk);
+
+                if let Some(column) = column {
+                    block_sources[grid] = Some(&mut *column);
+                    block_chunks.PushBack(column);
+                }
+
+                if let Some(light_chunk) = chunk.parent.GetChunk(Vector3(chunk.position.x + dx as f32, 0.0, chunk.position.z + dz as f32)) {
+                    light_sources[grid] = Some(&mut *light_chunk);
+                    light_chunks.PushBack(light_chunk);
+                }
             }
         }
 
@@ -1076,25 +1083,20 @@ class Subchunk {
                     let subchunk = (world_y >> 4) as usize;
                     let cell = ((x - dx * 16) + (world_y & 15) * 16 + (z - dz * 16) * 256) as usize;
 
-                    if block_pointers[grid] != null {
-                        blocks[index] = block_pointers[grid]->subchunks[subchunk]->blocks[cell];
-                    }
-
-                    if light_pointers[grid] != null {
-                        lights[index] = light_pointers[grid]->subchunks[subchunk]->lights[cell];
-                    }
+                    if let Some(source) = block_sources[grid] { blocks[index] = source.subchunks[subchunk].blocks[cell]; }
+                    if let Some(source) = light_sources[grid] { lights[index] = source.subchunks[subchunk].lights[cell]; }
                 }
             }
         }
     }
 
     pub fn Update(&mut this) {
-        let chunk = this.parent.Lock().UnwrapOr(Shared<Chunk>());
-
-        if !chunk.Valid() {
+        let Some(chunk) = this.parent.Lock() else {
             Logger::Error("Failed to lock parent chunk.");
             return;
-        } else if chunk->state == ChunkState::Dead {
+        };
+
+        if chunk.state == ChunkState::Dead {
             return;
         }
 
@@ -1107,8 +1109,8 @@ class Subchunk {
 
         let mut blocks: [u8; MESH_CACHE_SIZE] = undefined;
         let mut lights: [u8; MESH_CACHE_SIZE] = undefined;
-        this.FillMeshCache(&chunk, &mut blocks[0] as *mut u8, &mut lights[0] as *mut u8);
-        let world = chunk->parent;
+        this.FillMeshCache(&chunk, &mut blocks, &mut lights);
+        let world = chunk.parent;
 
         for x in 0i32..16 {
             for y in 0i32..16 {
@@ -1116,12 +1118,12 @@ class Subchunk {
                     let own = MeshCacheIndex(x, y, z);
                     let block = blocks[own];
                     if block == 0 { continue; }
-                    let block_type = world->block_types[block as usize - 1];
-                    let translucent = !block_type->solid;
+                    let &block_type = world.block_types[block as usize - 1];
+                    let translucent = !block_type.solid;
                     let top = if translucent && blocks[MeshCacheIndex(x, y + 1, z)] == 0 { LIQUID_SURFACE } else { 0.5 };
                     let mut light_source = false;
 
-                    for light_block in world->light_blocks {
+                    for light_block in world.light_blocks {
                         if light_block == block {
                             light_source = true;
                             break;
@@ -1132,7 +1134,7 @@ class Subchunk {
                         let (fx, fy, fz) = (x + face_offsets[i * 3], y + face_offsets[i * 3 + 1], z + face_offsets[i * 3 + 2]);
                         let face = MeshCacheIndex(fx, fy, fz);
                         let neighbour_block = blocks[face];
-                        if neighbour_block != 0 && (world->IsOpaque(neighbour_block) || neighbour_block == block) { continue; }
+                        if neighbour_block != 0 && (world.IsOpaque(neighbour_block) || neighbour_block == block) { continue; }
                         let mut shade: [f32; 4] = undefined;
                         let mut block_light: [f32; 4] = undefined;
                         let mut sky_light: [f32; 4] = undefined;
@@ -1153,7 +1155,7 @@ class Subchunk {
                             for k in 0usize..8 {
                                 let offset = (i * 8 + k) * 3;
                                 let neighbour = MeshCacheIndex(fx + face_neighbours[offset], fy + face_neighbours[offset + 1], fz + face_neighbours[offset + 2]);
-                                solid[k] = if world->IsOpaque(blocks[neighbour]) { 1.0 } else { 0.0 };
+                                solid[k] = if world.IsOpaque(blocks[neighbour]) { 1.0 } else { 0.0 };
                                 near_light[k + 1] = (lights[neighbour] & 0x0F) as f32;
                                 near_sky[k + 1] = ((lights[neighbour] >> 4) & 0x0F) as f32;
                             }
@@ -1175,9 +1177,9 @@ class Subchunk {
                         }
 
                         if translucent {
-                            this.translucent_offset = Subchunk::EmitFace(&mut this.translucent_vertices, &mut this.translucent_indices, this.translucent_offset, &this.world_position, i, x, y, z, top, block_type->textures[i], shade, block_light, sky_light);
+                            this.translucent_offset = Subchunk::EmitFace(&mut this.translucent_vertices, &mut this.translucent_indices, this.translucent_offset, &this.world_position, i, x, y, z, top, block_type.textures[i], shade, block_light, sky_light);
                         } else {
-                            this.offset = Subchunk::EmitFace(&mut this.vertices, &mut this.indices, this.offset, &this.world_position, i, x, y, z, 0.5, block_type->textures[i], shade, block_light, sky_light);
+                            this.offset = Subchunk::EmitFace(&mut this.vertices, &mut this.indices, this.offset, &this.world_position, i, x, y, z, 0.5, block_type.textures[i], shade, block_light, sky_light);
                         }
                     }
                 }
@@ -1195,7 +1197,7 @@ enum ChunkState: i32, Equatable {
 }
 
 class Chunk {
-    pub parent: *mut World,
+    pub parent: &mut World,
     pub position: Vector3,
     pub world_position: Vector3,
     vertex_array: u32 = 0,
@@ -1209,40 +1211,31 @@ class Chunk {
     pub minimum_y: f32 = 0.0,
     pub maximum_y: f32 = 0.0,
     pub modified = false,
-    pub subchunks: [*mut Subchunk; CHUNK_HEIGHT / SUBCHUNK_HEIGHT] = [null; CHUNK_HEIGHT / SUBCHUNK_HEIGHT],
+    pub subchunks = Vector<Unique<Subchunk>>(),
     pub state = Atomic<ChunkState>(ChunkState::Empty),
     pub north_neighbor = Weak<Chunk>(),
     pub south_neighbor = Weak<Chunk>(),
     pub east_neighbor = Weak<Chunk>(),
     pub west_neighbor = Weak<Chunk>();
 
-    Chunk(&mut this, parent: *mut World, position: Vector3) {
+    Chunk(&mut this, parent: &mut World, position: Vector3) {
         (this.parent, this.position) = (parent, position);
         this.world_position = this.position * Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32);
 
         for i in 0..(CHUNK_HEIGHT / SUBCHUNK_HEIGHT) {
-            let subchunk = new Subchunk();
-            subchunk->position = Vector3(position.x, position.y + i as f32, position.z);
-            subchunk->world_position = subchunk->position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32);
-            this.subchunks[i] = subchunk;
-        }
-    }
-
-    ~Chunk(&mut this) {
-        for i in 0..(CHUNK_HEIGHT / SUBCHUNK_HEIGHT) {
-            delete this.subchunks[i];
+            this.subchunks.PushBack(Unique<Subchunk>(Vector3(position.x, position.y + i as f32, position.z)));
         }
     }
 
     pub fn SetSubchunkParents(&mut this, chunk: Weak<Chunk>) {
         for i in 0..(CHUNK_HEIGHT / SUBCHUNK_HEIGHT) {
-            this.subchunks[i]->parent = chunk.Copy();
+            this.subchunks[i].parent = chunk.Copy();
         }
     }
 
     pub fn Update(&mut this) {
         for i in 0..(CHUNK_HEIGHT / SUBCHUNK_HEIGHT) {
-            this.subchunks[i]->Update();
+            this.subchunks[i].Update();
         }
     }
 
@@ -1256,23 +1249,23 @@ class Chunk {
         this.indices.Clear();
 
         for i in 0..(CHUNK_HEIGHT / SUBCHUNK_HEIGHT) {
-            let subchunk = this.subchunks[i];
-            this.vertices += subchunk->vertices;
+            let &subchunk = this.subchunks[i];
+            this.vertices += subchunk.vertices;
 
-            for j in 0..subchunk->indices.Length() {
-                this.indices.PushBack(subchunk->indices[j] + this.offset);
-            } this.offset += subchunk->offset;
+            for j in 0..subchunk.indices.Length() {
+                this.indices.PushBack(subchunk.indices[j] + this.offset);
+            } this.offset += subchunk.offset;
         }
 
         this.opaque_index_count = this.indices.Length() as i32;
 
         for i in 0..(CHUNK_HEIGHT / SUBCHUNK_HEIGHT) {
-            let subchunk = this.subchunks[i];
-            this.vertices += subchunk->translucent_vertices;
+            let &subchunk = this.subchunks[i];
+            this.vertices += subchunk.translucent_vertices;
 
-            for j in 0..subchunk->translucent_indices.Length() {
-                this.indices.PushBack(subchunk->translucent_indices[j] + this.offset);
-            } this.offset += subchunk->translucent_offset;
+            for j in 0..subchunk.translucent_indices.Length() {
+                this.indices.PushBack(subchunk.translucent_indices[j] + this.offset);
+            } this.offset += subchunk.translucent_offset;
         }
 
         if this.vertex_array == 0 {
@@ -1460,16 +1453,16 @@ class World {
     chunk_update_queue = Vector<Shared<Chunk>>(),
     chunk_upload_queue = Vector<Shared<Chunk>>(),
     chunk_delete_queue = Vector<Shared<Chunk>>(),
-    buckets: [*mut Vector<Shared<Chunk>>; HASH_SIZE] = [null; HASH_SIZE],
-    current_chunk: Vector3,
-    last_chunk: Vector3,
-    pub block_types = Vector<*mut BlockType>(),
+    buckets = Vector<Vector<Shared<Chunk>>>(),
+    current_chunk = Vector3(0.0, -1.0, 0.0),
+    last_chunk = Vector3(0.0, -1.0, 0.0),
+    pub block_types = Vector<BlockType>(),
     pub light_blocks = Vector<u8>(),
     light_increase_queue = Vector<(Vector3, u8)>(),
     light_decrease_queue = Vector<(Vector3, u8)>(),
     skylight_increase_queue = Vector<(Vector3, u8)>(),
     skylight_decrease_queue = Vector<(Vector3, u8)>(),
-    threads = Vector<*mut Thread>(),
+    threads = Vector<Unique<Thread>>(),
     pub chunk_mutex = Mutex(),
     chunk_update_mutex = Mutex(),
     chunk_upload_mutex = Mutex(),
@@ -1479,75 +1472,60 @@ class World {
     pub running = true;
 
     World(&mut this) {
-        this.current_chunk = Vector3(0.0, -1.0, 0.0);
-        this.last_chunk = Vector3(0.0, -1.0, 0.0);
+        this.buckets.Resize(HASH_SIZE);
 
-        for i in 0..HASH_SIZE {
-            this.buckets[i] = new Vector<Shared<Chunk>>();
-        }
-
-        unsafe { this.threads.PushBack(new Thread(World::GeneratorThread as ThreadFunction, this)); }
-
-        for _ in 0..2 {
-            unsafe { this.threads.PushBack(new Thread(World::MesherThread as ThreadFunction, this)); }
+        unsafe {
+            this.threads.PushBack(Unique<Thread>(World::GeneratorThread as ThreadFunction, this));
+            for _ in 0..2 { this.threads.PushBack(Unique<Thread>(World::MesherThread as ThreadFunction, this)); }
         }
 
         let grass_textures: [f32; 6] = [1.0, 1.0, 2.0, 3.0, 1.0, 1.0];
-        this.block_types.PushBack(new BlockType(grass_textures, true, true, true));
+        this.block_types.PushBack(BlockType(grass_textures, true, true, true));
 
         let dirt_textures: [f32; 6] = [3.0, 3.0, 3.0, 3.0, 3.0, 3.0];
-        this.block_types.PushBack(new BlockType(dirt_textures, true, true, true));
+        this.block_types.PushBack(BlockType(dirt_textures, true, true, true));
 
         let cobblestone_textures: [f32; 6] = [4.0, 4.0, 4.0, 4.0, 4.0, 4.0];
-        this.block_types.PushBack(new BlockType(cobblestone_textures, true, true, true));
+        this.block_types.PushBack(BlockType(cobblestone_textures, true, true, true));
 
         let stone_textures: [f32; 6] = [5.0, 5.0, 5.0, 5.0, 5.0, 5.0];
-        this.block_types.PushBack(new BlockType(stone_textures, true, true, true));
+        this.block_types.PushBack(BlockType(stone_textures, true, true, true));
 
         let spruce_planks_textures: [f32; 6] = [6.0, 6.0, 6.0, 6.0, 6.0, 6.0];
-        this.block_types.PushBack(new BlockType(spruce_planks_textures, true, true, true));
+        this.block_types.PushBack(BlockType(spruce_planks_textures, true, true, true));
 
         let oak_log_textures: [f32; 6] = [7.0, 7.0, 8.0, 8.0, 7.0, 7.0];
-        this.block_types.PushBack(new BlockType(oak_log_textures, true, true, true));
+        this.block_types.PushBack(BlockType(oak_log_textures, true, true, true));
 
         let sand_textures: [f32; 6] = [9.0, 9.0, 9.0, 9.0, 9.0, 9.0];
-        this.block_types.PushBack(new BlockType(sand_textures, true, true, true));
+        this.block_types.PushBack(BlockType(sand_textures, true, true, true));
 
         let oak_leaves_textures: [f32; 6] = [10.0, 10.0, 10.0, 10.0, 10.0, 10.0];
-        this.block_types.PushBack(new BlockType(oak_leaves_textures, false, true, true));
+        this.block_types.PushBack(BlockType(oak_leaves_textures, false, true, true));
 
         let water_textures: [f32; 6] = [11.0, 11.0, 11.0, 11.0, 11.0, 11.0];
-        this.block_types.PushBack(new BlockType(water_textures, false, false, false));
+        this.block_types.PushBack(BlockType(water_textures, false, false, false));
 
         let snow_textures: [f32; 6] = [12.0, 12.0, 12.0, 12.0, 12.0, 12.0];
-        this.block_types.PushBack(new BlockType(snow_textures, true, true, true));
+        this.block_types.PushBack(BlockType(snow_textures, true, true, true));
     }
 
     ~World(&mut this) {
         this.running = false;
 
         for thread in this.threads {
-            thread->Join();
-            delete thread;
+            thread.Join();
         }
 
         this.SaveAll();
-
-        for block_type in this.block_types {
-            delete block_type;
-        }
-
-        for i in 0..HASH_SIZE {
-            delete this.buckets[i];
-        }
     }
 
     pub fn IsOpaque(&this, block: u8) -> bool {
-        block != 0 && this.block_types[block as usize - 1]->opaque
+        block != 0 && this.block_types[block as usize - 1].opaque
     }
 
     pub fn IsSolid(&this, block: u8) -> bool {
-        block != 0 && this.block_types[block as usize - 1]->solid
+        block != 0 && this.block_types[block as usize - 1].solid
     }
 
     fn GetHash(&this, x: i32, z: i32) -> usize {
@@ -1557,20 +1535,20 @@ class World {
     }
 
     pub fn AddChunk(&mut this, chunk: Shared<Chunk>) {
-        let hash = this.GetHash(chunk->position.x as i32, chunk->position.z as i32);
+        let hash = this.GetHash(chunk.position.x as i32, chunk.position.z as i32);
         this.chunk_mutex.Lock();
-        this.buckets[hash]->PushBack(chunk);
+        this.buckets[hash].PushBack(chunk);
         this.chunk_mutex.Unlock();
     }
 
     pub fn RemoveChunk(&mut this, chunk: Shared<Chunk>) {
         let mut index: usize = 0;
-        let hash = this.GetHash(chunk->position.x as i32, chunk->position.z as i32);
+        let hash = this.GetHash(chunk.position.x as i32, chunk.position.z as i32);
         this.chunk_mutex.Lock();
 
-        for _chunk in *this.buckets[hash] {
+        for _chunk in this.buckets[hash] {
             if _chunk.Ptr() == chunk.Ptr() {
-                this.buckets[hash]->RemoveAt(index);
+                this.buckets[hash].RemoveAt(index);
                 break;
             } index += 1;
         }
@@ -1578,29 +1556,28 @@ class World {
         this.chunk_mutex.Unlock();
     }
 
-    pub fn GetChunk(&mut this, position: &Vector3) -> Shared<Chunk> {
-        if position.y != 0.0 { return Shared<Chunk>(); }
+    pub fn GetChunk(&mut this, position: &Vector3) -> Option<Shared<Chunk>> {
+        if position.y != 0.0 { return None; }
         let hash = this.GetHash(position.x as i32, position.z as i32);
         this.chunk_mutex.Lock();
 
-        for chunk in *this.buckets[hash] {
-            if chunk->position.x == position.x && chunk->position.z == position.z {
+        for chunk in this.buckets[hash] {
+            if chunk.position.x == position.x && chunk.position.z == position.z {
                 this.chunk_mutex.Unlock();
-                return chunk.Copy();
+                return Some(chunk.Copy());
             }
         }
 
         this.chunk_mutex.Unlock();
-        Shared<Chunk>()
+        None
     }
 
     pub fn GetRawLight(&mut this, position: &Vector3) -> u8 {
         let chunk_position = (position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-        let chunk = this.GetChunk(&chunk_position);
 
-        if chunk.Valid() {
+        if let Some(chunk) = this.GetChunk(&chunk_position) {
             let subchunk_position = (position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
-            chunk->subchunks[subchunk_position.y as usize]->GetRawLight(position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)))
+            chunk.subchunks[subchunk_position.y as usize].GetRawLight(position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)))
         } else {
             15 << 4
         }
@@ -1608,11 +1585,10 @@ class World {
 
     pub fn GetLight(&mut this, position: &Vector3) -> u8 {
         let chunk_position = (position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-        let chunk = this.GetChunk(&chunk_position);
 
-        if chunk.Valid() {
+        if let Some(chunk) = this.GetChunk(&chunk_position) {
             let subchunk_position = (position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
-            chunk->subchunks[subchunk_position.y as usize]->GetBlockLight(position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)))
+            chunk.subchunks[subchunk_position.y as usize].GetBlockLight(position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)))
         } else {
             0
         }
@@ -1620,11 +1596,10 @@ class World {
 
     pub fn GetSkylight(&mut this, position: &Vector3) -> u8 {
         let chunk_position = (position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-        let chunk = this.GetChunk(&chunk_position);
 
-        if chunk.Valid() {
+        if let Some(chunk) = this.GetChunk(&chunk_position) {
             let subchunk_position = (position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
-            chunk->subchunks[subchunk_position.y as usize]->GetSkylight(position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)))
+            chunk.subchunks[subchunk_position.y as usize].GetSkylight(position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)))
         } else {
             15
         }
@@ -1632,12 +1607,11 @@ class World {
 
     pub fn SetBlock(&mut this, position: &Vector3, block: u8) {
         let chunk_position = (position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-        let chunk = this.GetChunk(&chunk_position);
 
-        if chunk.Valid() {
+        if let Some(chunk) = this.GetChunk(&chunk_position) {
             let subchunk_position = (position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
-            chunk->subchunks[subchunk_position.y as usize]->SetBlock(position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)), block);
-            chunk->modified = true;
+            chunk.subchunks[subchunk_position.y as usize].SetBlock(position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)), block);
+            chunk.modified = true;
             this.UpdateAtPosition(position);
             this.light_mutex.Lock();
             this.DecreaseLight(position);
@@ -1648,26 +1622,25 @@ class World {
 
     pub fn GetBlock(&mut this, position: &Vector3) -> u8 {
         let chunk_position = (position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-        let chunk = this.GetChunk(&chunk_position);
 
-        if chunk.Valid() {
+        if let Some(chunk) = this.GetChunk(&chunk_position) {
             let subchunk_position = (position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
-            chunk->subchunks[subchunk_position.y as usize]->GetBlock(position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)))
+            chunk.subchunks[subchunk_position.y as usize].GetBlock(position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)))
         } else {
             0
         }
     }
 
     pub fn SaveChunk(&mut this, chunk: &Shared<Chunk>) {
-        if !chunk->modified { return; }
+        if !chunk.modified { return; }
         let mut data = Vector<u8>();
         let mut index: usize = 0;
 
         while index < CHUNK_BLOCKS {
-            let block = chunk->subchunks[index / SUBCHUNK_BLOCKS]->blocks[index % SUBCHUNK_BLOCKS];
+            let block = chunk.subchunks[index / SUBCHUNK_BLOCKS].blocks[index % SUBCHUNK_BLOCKS];
             let mut count: usize = 1;
 
-            while index + count < CHUNK_BLOCKS && count < 0xFFFF && chunk->subchunks[(index + count) / SUBCHUNK_BLOCKS]->blocks[(index + count) % SUBCHUNK_BLOCKS] == block {
+            while index + count < CHUNK_BLOCKS && count < 0xFFFF && chunk.subchunks[(index + count) / SUBCHUNK_BLOCKS].blocks[(index + count) % SUBCHUNK_BLOCKS] == block {
                 count += 1;
             }
 
@@ -1680,17 +1653,17 @@ class World {
         EnsureWorldFolder();
         let mut file = File();
 
-        if file.Open(ChunkPath(&chunk->position), FileMode::Write).IsErr() || file.Write(data.Data(), data.Length()).IsErr() {
-            Logger::Warning("Failed to save chunk '" + ChunkPath(&chunk->position) + "'.");
+        if file.Open(ChunkPath(&chunk.position), FileMode::Write).IsErr() || file.Write(data.Data(), data.Length()).IsErr() {
+            Logger::Warning("Failed to save chunk '" + ChunkPath(&chunk.position) + "'.");
             return;
         }
 
         file.Close();
-        chunk->modified = false;
+        chunk.modified = false;
     }
 
     fn LoadChunk(&mut this, chunk: &Shared<Chunk>) -> bool {
-        let path = ChunkPath(&chunk->position);
+        let path = ChunkPath(&chunk.position);
         if !FileExists(&path) { return false; }
         let mut file = File();
         if file.Open(&path, FileMode::Read).IsErr() { return false; }
@@ -1712,7 +1685,7 @@ class World {
 
             for _ in 0..count {
                 if index >= CHUNK_BLOCKS { break; }
-                chunk->subchunks[index / SUBCHUNK_BLOCKS]->blocks[index % SUBCHUNK_BLOCKS] = block;
+                chunk.subchunks[index / SUBCHUNK_BLOCKS].blocks[index % SUBCHUNK_BLOCKS] = block;
                 index += 1;
             }
 
@@ -1726,7 +1699,7 @@ class World {
         this.chunk_mutex.Lock();
 
         for i in 0..HASH_SIZE {
-            for chunk in *this.buckets[i] {
+            for chunk in this.buckets[i] {
                 this.SaveChunk(chunk);
             }
         }
@@ -1736,7 +1709,7 @@ class World {
 
     pub fn GenerateChunk(&mut this, position: Vector3) -> Shared<Chunk> {
         let chunk = Shared<Chunk>(this, position);
-        chunk->SetSubchunkParents(chunk.ToWeak());
+        chunk.SetSubchunkParents(chunk.ToWeak());
 
         if this.LoadChunk(&chunk) {
             this.AddChunk(chunk.Copy());
@@ -1747,7 +1720,7 @@ class World {
 
         for x in 0..CHUNK_WIDTH {
             for z in 0..CHUNK_DEPTH {
-                let (world_x, world_z) = ((chunk->world_position.x + x as f32) as f64, (chunk->world_position.z + z as f32) as f64);
+                let (world_x, world_z) = ((chunk.world_position.x + x as f32) as f64, (chunk.world_position.z + z as f32) as f64);
                 let height = floorf(16.0 + 96.0 * Perlin(world_x, world_z, 0.025, 4, 2006) as f32) as i32;
                 let desert = Perlin(world_x, world_z, 0.004, 2, 7331) > 0.62;
                 heights[x + z * CHUNK_WIDTH] = height;
@@ -1775,7 +1748,7 @@ class World {
         for x in 2i32..14 {
             for z in 2i32..14 {
                 let height = heights[(x + z * CHUNK_WIDTH as i32) as usize];
-                let (world_x, world_z) = (chunk->world_position.x as i32 + x, chunk->world_position.z as i32 + z);
+                let (world_x, world_z) = (chunk.world_position.x as i32 + x, chunk.world_position.z as i32 + z);
                 if this.GetGeneratedBlock(&chunk, x, height - 1, z) != BLOCK_GRASS || height + 8 >= CHUNK_HEIGHT as i32 { continue; }
                 let forest = Perlin(world_x as f64, world_z as f64, 0.01, 2, 4242) > 0.5;
                 let roll = TerrainHash(world_x, world_z, 7) % 1000;
@@ -1809,11 +1782,11 @@ class World {
     }
 
     fn SetGeneratedBlock(&this, chunk: &Shared<Chunk>, x: i32, y: i32, z: i32, block: u8) {
-        chunk->subchunks[(y / SUBCHUNK_HEIGHT as i32) as usize]->blocks[(x + (y % SUBCHUNK_HEIGHT as i32) * SUBCHUNK_WIDTH as i32 + z * (SUBCHUNK_WIDTH * SUBCHUNK_HEIGHT) as i32) as usize] = block;
+        chunk.subchunks[(y / SUBCHUNK_HEIGHT as i32) as usize].blocks[(x + (y % SUBCHUNK_HEIGHT as i32) * SUBCHUNK_WIDTH as i32 + z * (SUBCHUNK_WIDTH * SUBCHUNK_HEIGHT) as i32) as usize] = block;
     }
 
     fn GetGeneratedBlock(&this, chunk: &Shared<Chunk>, x: i32, y: i32, z: i32) -> u8 {
-        chunk->subchunks[(y / SUBCHUNK_HEIGHT as i32) as usize]->blocks[(x + (y % SUBCHUNK_HEIGHT as i32) * SUBCHUNK_WIDTH as i32 + z * (SUBCHUNK_WIDTH * SUBCHUNK_HEIGHT) as i32) as usize]
+        chunk.subchunks[(y / SUBCHUNK_HEIGHT as i32) as usize].blocks[(x + (y % SUBCHUNK_HEIGHT as i32) * SUBCHUNK_WIDTH as i32 + z * (SUBCHUNK_WIDTH * SUBCHUNK_HEIGHT) as i32) as usize]
     }
 
     fn GenerationOrder() -> Vector<Vector3> {
@@ -1837,7 +1810,7 @@ class World {
 
         for x in -1i32..2 {
             for z in -1i32..2 {
-                if !this.GetChunk(Vector3(center.x + x as f32, 0.0, center.z + z as f32)).Valid() {
+                if this.GetChunk(Vector3(center.x + x as f32, 0.0, center.z + z as f32)).IsNone() {
                     return false;
                 }
             }
@@ -1866,45 +1839,45 @@ class World {
                     this.chunk_mutex.Lock();
                     let mut j: usize = 0;
 
-                    while j < this.buckets[i]->Length() {
-                        let chunk = this.buckets[i]->Data()[j].Copy();
-                        let dist_x = chunk->position.x - current_chunk.x;
-                        let dist_z = chunk->position.z - current_chunk.z;
+                    while j < this.buckets[i].Length() {
+                        let chunk = this.buckets[i][j].Copy();
+                        let dist_x = chunk.position.x - current_chunk.x;
+                        let dist_z = chunk.position.z - current_chunk.z;
                         let dist_sq = dist_x * dist_x + dist_z * dist_z;
 
                         if dist_sq > UNLOAD_DISTANCE_SQ as f32 {
-                            let mut ready = chunk->state == ChunkState::Ready;
-                            let east_neighbor = chunk->east_neighbor.Lock().UnwrapOr(Shared<Chunk>());
+                            let mut ready = chunk.state == ChunkState::Ready;
+                            let east_neighbor = chunk.east_neighbor.Lock();
 
-                            if east_neighbor.Valid() {
-                                ready |= east_neighbor->state == ChunkState::Ready;
+                            if let Some(east_neighbor) = &east_neighbor {
+                                ready |= east_neighbor.state == ChunkState::Ready;
                             }
 
-                            let west_neighbor = chunk->west_neighbor.Lock().UnwrapOr(Shared<Chunk>());
+                            let west_neighbor = chunk.west_neighbor.Lock();
 
-                            if west_neighbor.Valid() {
-                                ready |= west_neighbor->state == ChunkState::Ready;
+                            if let Some(west_neighbor) = &west_neighbor {
+                                ready |= west_neighbor.state == ChunkState::Ready;
                             }
 
-                            let north_neighbor = chunk->north_neighbor.Lock().UnwrapOr(Shared<Chunk>());
+                            let north_neighbor = chunk.north_neighbor.Lock();
 
-                            if north_neighbor.Valid() {
-                                ready |= north_neighbor->state == ChunkState::Ready;
+                            if let Some(north_neighbor) = &north_neighbor {
+                                ready |= north_neighbor.state == ChunkState::Ready;
                             }
 
-                            let south_neighbor = chunk->south_neighbor.Lock().UnwrapOr(Shared<Chunk>());
+                            let south_neighbor = chunk.south_neighbor.Lock();
 
-                            if south_neighbor.Valid() {
-                                ready |= south_neighbor->state == ChunkState::Ready;
+                            if let Some(south_neighbor) = &south_neighbor {
+                                ready |= south_neighbor.state == ChunkState::Ready;
                             }
 
                             if ready {
-                                chunk->state = ChunkState::Dead;
-                                if east_neighbor.Valid() { east_neighbor->west_neighbor.Clear(); }
-                                if west_neighbor.Valid() { west_neighbor->east_neighbor.Clear(); }
-                                if north_neighbor.Valid() { north_neighbor->south_neighbor.Clear(); }
-                                if south_neighbor.Valid() { south_neighbor->north_neighbor.Clear(); }
-                                this.buckets[i]->RemoveAt(j);
+                                chunk.state = ChunkState::Dead;
+                                if let Some(east_neighbor) = &east_neighbor { east_neighbor.west_neighbor.Clear(); }
+                                if let Some(west_neighbor) = &west_neighbor { west_neighbor.east_neighbor.Clear(); }
+                                if let Some(north_neighbor) = &north_neighbor { north_neighbor.south_neighbor.Clear(); }
+                                if let Some(south_neighbor) = &south_neighbor { south_neighbor.north_neighbor.Clear(); }
+                                this.buckets[i].RemoveAt(j);
                                 this.chunk_mutex.Unlock();
                                 this.SaveChunk(&chunk);
                                 this.chunk_delete_mutex.Lock();
@@ -1922,30 +1895,28 @@ class World {
                 for offset in generation_order {
                     let position = Vector3(current_chunk.x + offset.x, 0.0, current_chunk.z + offset.z);
 
-                    if !this.GetChunk(&position).Valid() {
+                    if this.GetChunk(&position).IsNone() {
                         let chunk = this.GenerateChunk(position);
-                        chunk->state = ChunkState::Generating;
+                        chunk.state = ChunkState::Generating;
                         this.light_mutex.Lock();
                         this.InitializeSkylight(chunk.Copy());
                         this.light_mutex.Unlock();
                         chunk_update_queue.PushBack(chunk.Copy());
 
                         for i in 0usize..4 {
-                            let neighbor_chunk = this.GetChunk(position + neighbor_offsets[i]);
-
-                            if neighbor_chunk.Valid() {
+                            if let Some(neighbor_chunk) = this.GetChunk(position + neighbor_offsets[i]) {
                                 if i == 0 {
-                                    neighbor_chunk->west_neighbor = chunk;
-                                    chunk->east_neighbor = neighbor_chunk;
+                                    neighbor_chunk.west_neighbor = chunk;
+                                    chunk.east_neighbor = neighbor_chunk;
                                 } else if i == 1 {
-                                    neighbor_chunk->east_neighbor = chunk;
-                                    chunk->west_neighbor = neighbor_chunk;
+                                    neighbor_chunk.east_neighbor = chunk;
+                                    chunk.west_neighbor = neighbor_chunk;
                                 } else if i == 2 {
-                                    neighbor_chunk->south_neighbor = chunk;
-                                    chunk->north_neighbor = neighbor_chunk;
+                                    neighbor_chunk.south_neighbor = chunk;
+                                    chunk.north_neighbor = neighbor_chunk;
                                 } else {
-                                    neighbor_chunk->north_neighbor = chunk;
-                                    chunk->south_neighbor = neighbor_chunk;
+                                    neighbor_chunk.north_neighbor = chunk;
+                                    chunk.south_neighbor = neighbor_chunk;
                                 }
 
                                 let mut found = false;
@@ -2010,8 +1981,8 @@ class World {
 
                 for i in 0..this.chunk_update_queue.Length() {
                     let chunk = this.chunk_update_queue[i].Copy();
-                    let dist_x = chunk->position.x - current_chunk.x;
-                    let dist_z = chunk->position.z - current_chunk.z;
+                    let dist_x = chunk.position.x - current_chunk.x;
+                    let dist_z = chunk.position.z - current_chunk.z;
                     let dist_sq = dist_x * dist_x + dist_z * dist_z;
 
                     if dist_sq < min_dist_sq {
@@ -2023,18 +1994,18 @@ class World {
                 let chunk = this.chunk_update_queue.RemoveAt(best_index);
                 this.chunk_update_mutex.Unlock();
 
-                if chunk->state == ChunkState::Dead {
+                if chunk.state == ChunkState::Dead {
                     continue;
                 }
 
-                chunk->state = ChunkState::Meshing;
-                chunk->Update();
+                chunk.state = ChunkState::Meshing;
+                chunk.Update();
 
-                if chunk->state == ChunkState::Dead {
+                if chunk.state == ChunkState::Dead {
                     continue;
                 }
 
-                chunk->state = ChunkState::Uploading;
+                chunk.state = ChunkState::Uploading;
                 this.chunk_upload_mutex.Lock();
                 this.chunk_upload_queue.PushBack(chunk);
                 this.chunk_upload_mutex.Unlock();
@@ -2064,7 +2035,7 @@ class World {
                 let mut y = CHUNK_HEIGHT - 1;
 
                 while (y as i64) > -1 {
-                    if chunk->subchunks[y / SUBCHUNK_HEIGHT]->GetBlock(Vector3(x as f32, (y % SUBCHUNK_HEIGHT) as f32, z as f32)) != 0 {
+                    if chunk.subchunks[y / SUBCHUNK_HEIGHT].GetBlock(Vector3(x as f32, (y % SUBCHUNK_HEIGHT) as f32, z as f32)) != 0 {
                         break;
                     } y -= 1;
                 }
@@ -2080,11 +2051,11 @@ class World {
                 let mut y = CHUNK_HEIGHT - 1;
 
                 while y > height {
-                    chunk->subchunks[y / SUBCHUNK_HEIGHT]->SetSkylight(Vector3(x as f32, (y % SUBCHUNK_HEIGHT) as f32, z as f32), 15);
+                    chunk.subchunks[y / SUBCHUNK_HEIGHT].SetSkylight(Vector3(x as f32, (y % SUBCHUNK_HEIGHT) as f32, z as f32), 15);
                     y -= 1;
                 }
 
-                let position = Vector3(chunk->world_position.x + x as f32, y as f32, chunk->world_position.z + z as f32);
+                let position = Vector3(chunk.world_position.x + x as f32, y as f32, chunk.world_position.z + z as f32);
                 this.skylight_increase_queue.PushBack((position, 15));
             }
         }
@@ -2110,17 +2081,16 @@ class World {
                 }
 
                 let chunk_position = (neighbour_position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-                let chunk = this.GetChunk(&chunk_position);
 
-                if chunk.Valid() {
+                if let Some(chunk) = this.GetChunk(&chunk_position) {
                     let subchunk_position = (neighbour_position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
                     let local_position = neighbour_position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32));
-                    let subchunk = chunk->subchunks[subchunk_position.y as usize];
+                    let &mut subchunk = chunk.subchunks[subchunk_position.y as usize];
 
-                    let block = subchunk->GetBlock(&local_position);
+                    let block = subchunk.GetBlock(&local_position);
 
                     if !this.IsOpaque(block) && values.1 > 0 {
-                        let current_skylight = subchunk->GetSkylight(&local_position);
+                        let current_skylight = subchunk.GetSkylight(&local_position);
                         let level = if block == 0 && neighbor_offsets[i].y == -1.0 { values.1 } else { values.1 - 1 };
 
                         if current_skylight < level {
@@ -2128,7 +2098,7 @@ class World {
                                 this.UpdateAtPosition(neighbour_position);
                             }
 
-                            subchunk->SetSkylight(&local_position, level);
+                            subchunk.SetSkylight(&local_position, level);
                             this.skylight_increase_queue.PushBack((neighbour_position, level));
                         }
                     }
@@ -2139,13 +2109,12 @@ class World {
 
     pub fn DecreaseSkylight(&mut this, position: &Vector3, light_update: bool) {
         let chunk_position = (position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-        let chunk = this.GetChunk(&chunk_position);
 
-        if chunk.Valid() {
+        if let Some(chunk) = this.GetChunk(&chunk_position) {
             let subchunk_position = (position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
             let local_position = position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32));
-            let old_light = chunk->subchunks[subchunk_position.y as usize]->GetSkylight(&local_position);
-            chunk->subchunks[subchunk_position.y as usize]->SetSkylight(&local_position, 0);
+            let old_light = chunk.subchunks[subchunk_position.y as usize].GetSkylight(&local_position);
+            chunk.subchunks[subchunk_position.y as usize].SetSkylight(&local_position, 0);
             this.skylight_decrease_queue.PushBack((position, old_light));
             this.PropagateSkylightDecrease(light_update);
             this.PropagateSkylightIncrease(light_update);
@@ -2170,19 +2139,18 @@ class World {
                 }
 
                 let chunk_position = (neighbour_position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-                let chunk = this.GetChunk(&chunk_position);
 
-                if chunk.Valid() {
+                if let Some(chunk) = this.GetChunk(&chunk_position) {
                     let subchunk_position = (neighbour_position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
                     let local_position = neighbour_position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32));
-                    let subchunk = chunk->subchunks[subchunk_position.y as usize];
+                    let &mut subchunk = chunk.subchunks[subchunk_position.y as usize];
 
-                    if !this.IsOpaque(subchunk->GetBlock(&local_position)) {
-                        let neighbour_level = subchunk->GetSkylight(&local_position);
+                    if !this.IsOpaque(subchunk.GetBlock(&local_position)) {
+                        let neighbour_level = subchunk.GetSkylight(&local_position);
 
                         if neighbour_level != 0 {
                             if neighbor_offsets[i].y == -1.0 || neighbour_level < values.1 {
-                                subchunk->SetSkylight(&local_position, 0);
+                                subchunk.SetSkylight(&local_position, 0);
 
                                 if light_update {
                                     this.UpdateAtPosition(neighbour_position);
@@ -2201,12 +2169,11 @@ class World {
 
     pub fn IncreaseLight(&mut this, position: &Vector3, newlight: u8, light_update: bool) {
         let chunk_position = (position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-        let chunk = this.GetChunk(&chunk_position);
 
-        if chunk.Valid() {
+        if let Some(chunk) = this.GetChunk(&chunk_position) {
             let subchunk_position = (position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
             let local_position = position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32));
-            chunk->subchunks[subchunk_position.y as usize]->SetBlockLight(&local_position, newlight);
+            chunk.subchunks[subchunk_position.y as usize].SetBlockLight(&local_position, newlight);
             this.light_increase_queue.PushBack((position, newlight));
             this.PropagateIncrease(light_update);
         }
@@ -2230,15 +2197,14 @@ class World {
                 }
 
                 let chunk_position = (neighbour_position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-                let chunk = this.GetChunk(&chunk_position);
 
-                if chunk.Valid() {
+                if let Some(chunk) = this.GetChunk(&chunk_position) {
                     let subchunk_position = (neighbour_position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
                     let local_position = neighbour_position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32));
-                    let subchunk = chunk->subchunks[subchunk_position.y as usize];
+                    let &mut subchunk = chunk.subchunks[subchunk_position.y as usize];
 
-                    if !this.IsOpaque(subchunk->GetBlock(&local_position)) && subchunk->GetBlockLight(&local_position) + 2 <= values.1 {
-                        subchunk->SetBlockLight(&local_position, values.1 - 1);
+                    if !this.IsOpaque(subchunk.GetBlock(&local_position)) && subchunk.GetBlockLight(&local_position) + 2 <= values.1 {
+                        subchunk.SetBlockLight(&local_position, values.1 - 1);
                         this.light_increase_queue.PushBack((neighbour_position, values.1 - 1));
 
                         if light_update {
@@ -2252,13 +2218,12 @@ class World {
 
     pub fn DecreaseLight(&mut this, position: &Vector3) {
         let chunk_position = (position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-        let chunk = this.GetChunk(&chunk_position);
 
-        if chunk.Valid() {
+        if let Some(chunk) = this.GetChunk(&chunk_position) {
             let subchunk_position = (position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
             let local_position = position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32));
-            let old_light = chunk->subchunks[subchunk_position.y as usize]->GetBlockLight(&local_position);
-            chunk->subchunks[subchunk_position.y as usize]->SetBlockLight(&local_position, 0);
+            let old_light = chunk.subchunks[subchunk_position.y as usize].GetBlockLight(&local_position);
+            chunk.subchunks[subchunk_position.y as usize].SetBlockLight(&local_position, 0);
             this.light_decrease_queue.PushBack((position, old_light));
             this.PropagateDecrease(true);
             this.PropagateIncrease(true);
@@ -2283,13 +2248,12 @@ class World {
                 }
 
                 let chunk_position = (neighbour_position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-                let chunk = this.GetChunk(&chunk_position);
 
-                if chunk.Valid() {
+                if let Some(chunk) = this.GetChunk(&chunk_position) {
                     let subchunk_position = (neighbour_position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
                     let local_position = neighbour_position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32));
-                    let subchunk = chunk->subchunks[subchunk_position.y as usize];
-                    let block = subchunk->GetBlock(&local_position);
+                    let &mut subchunk = chunk.subchunks[subchunk_position.y as usize];
+                    let block = subchunk.GetBlock(&local_position);
                     let mut light_source = false;
 
                     for light_block in this.light_blocks {
@@ -2302,11 +2266,11 @@ class World {
                     if light_source {
                         this.light_increase_queue.PushBack((neighbour_position, 15));
                     } else if !this.IsOpaque(block) {
-                        let neighbour_level = subchunk->GetBlockLight(&local_position);
+                        let neighbour_level = subchunk.GetBlockLight(&local_position);
 
                         if neighbour_level != 0 {
                             if neighbour_level < values.1 {
-                                subchunk->SetBlockLight(&local_position, 0);
+                                subchunk.SetBlockLight(&local_position, 0);
 
                                 if light_update {
                                     this.UpdateAtPosition(neighbour_position);
@@ -2343,50 +2307,41 @@ class World {
 
     fn UpdateAtPosition(&mut this, position: Vector3) {
         let chunk_position = (position / Vector3(CHUNK_WIDTH as f32, CHUNK_HEIGHT as f32, CHUNK_DEPTH as f32)).Floor();
-        let chunk = this.GetChunk(&chunk_position);
 
-        if chunk.Valid() {
+        if let Some(chunk) = this.GetChunk(&chunk_position) {
             let subchunk_position = (position / Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32)).Floor();
             let local_position = position - (subchunk_position * Vector3(SUBCHUNK_WIDTH as f32, SUBCHUNK_HEIGHT as f32, SUBCHUNK_DEPTH as f32));
-            chunk->subchunks[subchunk_position.y as usize]->Update();
+            chunk.subchunks[subchunk_position.y as usize].Update();
             this.QueueChunkUpload(chunk.Copy());
 
             if local_position.x == (SUBCHUNK_WIDTH as f32) - 1.0 {
-                let east_neighbor = chunk->east_neighbor.Lock().UnwrapOr(Shared<Chunk>());
-
-                if east_neighbor.Valid() {
-                    east_neighbor->subchunks[subchunk_position.y as usize]->Update();
+                if let Some(east_neighbor) = chunk.east_neighbor.Lock() {
+                    east_neighbor.subchunks[subchunk_position.y as usize].Update();
                     this.QueueChunkUpload(east_neighbor);
                 }
             } else if local_position.x == 0.0 {
-                let west_neighbor = chunk->west_neighbor.Lock().UnwrapOr(Shared<Chunk>());
-
-                if west_neighbor.Valid() {
-                    west_neighbor->subchunks[subchunk_position.y as usize]->Update();
+                if let Some(west_neighbor) = chunk.west_neighbor.Lock() {
+                    west_neighbor.subchunks[subchunk_position.y as usize].Update();
                     this.QueueChunkUpload(west_neighbor);
                 }
             }
 
             if local_position.y == (SUBCHUNK_HEIGHT as f32) - 1.0 {
-                chunk->subchunks[(subchunk_position.y as usize) + 1]->Update();
+                chunk.subchunks[(subchunk_position.y as usize) + 1].Update();
                 this.QueueChunkUpload(chunk.Copy());
             } else if local_position.y == 0.0 {
-                chunk->subchunks[(subchunk_position.y as usize) - 1]->Update();
+                chunk.subchunks[(subchunk_position.y as usize) - 1].Update();
                 this.QueueChunkUpload(chunk.Copy());
             }
 
             if local_position.z == (SUBCHUNK_DEPTH as f32) - 1.0 {
-                let south_neighbor = chunk->south_neighbor.Lock().UnwrapOr(Shared<Chunk>());
-
-                if south_neighbor.Valid() {
-                    south_neighbor->subchunks[subchunk_position.y as usize]->Update();
+                if let Some(south_neighbor) = chunk.south_neighbor.Lock() {
+                    south_neighbor.subchunks[subchunk_position.y as usize].Update();
                     this.QueueChunkUpload(south_neighbor);
                 }
             } else if local_position.z == 0.0 {
-                let north_neighbor = chunk->north_neighbor.Lock().UnwrapOr(Shared<Chunk>());
-
-                if north_neighbor.Valid() {
-                    north_neighbor->subchunks[subchunk_position.y as usize]->Update();
+                if let Some(north_neighbor) = chunk.north_neighbor.Lock() {
+                    north_neighbor.subchunks[subchunk_position.y as usize].Update();
                     this.QueueChunkUpload(north_neighbor);
                 }
             }
@@ -2463,12 +2418,12 @@ class World {
             let chunk = this.chunk_upload_queue.RemoveAt(0);
             this.chunk_upload_mutex.Unlock();
 
-            if chunk->state == ChunkState::Dead {
+            if chunk.state == ChunkState::Dead {
                 continue;
             }
 
-            chunk->Upload();
-            chunk->state = ChunkState::Ready;
+            chunk.Upload();
+            chunk.state = ChunkState::Ready;
         }
 
         loop {
@@ -2481,7 +2436,7 @@ class World {
 
             let chunk = this.chunk_delete_queue.RemoveAt(0);
             this.chunk_delete_mutex.Unlock();
-            chunk->Delete();
+            chunk.Delete();
         }
     }
 
@@ -2489,13 +2444,13 @@ class World {
         this.chunk_mutex.Lock();
 
         for i in 0..HASH_SIZE {
-            for chunk in *this.buckets[i] {
-                if !chunk->Visible(frustum) { continue; }
+            for chunk in this.buckets[i] {
+                if !chunk.Visible(frustum) { continue; }
 
                 if translucent {
-                    chunk->RenderTranslucent();
+                    chunk.RenderTranslucent();
                 } else {
-                    chunk->Render();
+                    chunk.Render();
                 }
             }
         }
@@ -2583,7 +2538,7 @@ class Player {
     collider = Collider(Vector3(), Vector3()),
     pub flying = false,
     grounded = false,
-    world: *mut World,
+    world: &mut World,
     last_jump = 0.0,
     last_walk = 0.0,
     jump_state = true,
@@ -2620,8 +2575,8 @@ class Player {
     pub fn PlaceableBlocks(&this) -> Vector<u8> {
         let mut blocks = Vector<u8>();
 
-        for i in 0..this.world->block_types.Length() {
-            if this.world->block_types[i]->placeable {
+        for i in 0..this.world.block_types.Length() {
+            if this.world.block_types[i].placeable {
                 blocks.PushBack((i + 1) as u8);
             }
         }
@@ -2712,10 +2667,10 @@ class Player {
                 if glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) >= GLFW_PRESS {
                     if this.left_click_state {
                         let eye_translation = this.translation + Vector3(0.0, this.eye_level, 0.0);
-                        let ray = this.world->Raycast(eye_translation, this.front.Normalize(), REACH_DISTANCE);
+                        let ray = this.world.Raycast(eye_translation, this.front.Normalize(), REACH_DISTANCE);
 
                         if ray.hit {
-                            this.world->SetBlock(&ray.position, 0);
+                            this.world.SetBlock(&ray.position, 0);
                         } this.left_click_state = false;
                     }
                 } else {
@@ -2725,13 +2680,13 @@ class Player {
                 if glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) >= GLFW_PRESS {
                     if this.right_click_state {
                         let eye_translation = this.translation + Vector3(0.0, this.eye_level, 0.0);
-                        let ray = this.world->Raycast(eye_translation, this.front.Normalize(), REACH_DISTANCE);
+                        let ray = this.world.Raycast(eye_translation, this.front.Normalize(), REACH_DISTANCE);
 
                         if ray.hit {
                             let collider = Collider(Vector3(-0.5, -0.5, -0.5), Vector3(0.5, 0.5, 0.5));
 
                             if !this.collider.Collide(collider + ray.position + ray.normal) {
-                                this.world->SetBlock(ray.position + ray.normal, this.selected_block);
+                                this.world.SetBlock(ray.position + ray.normal, this.selected_block);
                             }
                         } this.right_click_state = false;
                     }
@@ -2742,12 +2697,12 @@ class Player {
                 if glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_MIDDLE) >= GLFW_PRESS {
                     if this.middle_click_state {
                         let eye_translation = this.translation + Vector3(0.0, this.eye_level, 0.0);
-                        let ray = this.world->Raycast(eye_translation, this.front.Normalize(), REACH_DISTANCE);
+                        let ray = this.world.Raycast(eye_translation, this.front.Normalize(), REACH_DISTANCE);
 
                         if ray.hit {
-                            let block = this.world->GetBlock(&ray.position);
+                            let block = this.world.GetBlock(&ray.position);
 
-                            if block != 0 && this.world->block_types[block as usize - 1]->placeable {
+                            if block != 0 && this.world.block_types[block as usize - 1].placeable {
                                 this.selected_block = block;
                             }
                         } this.middle_click_state = false;
@@ -2765,7 +2720,7 @@ class Player {
             this.mouse_skip = true;
         }
 
-        if !this.world->AreaLoaded(&this.translation) {
+        if !this.world.AreaLoaded(&this.translation) {
             this.velocity = Vector3(0.0, 0.0, 0.0);
             return;
         }
@@ -2900,9 +2855,9 @@ class Player {
 
                     while k != (this.translation.z + adjusted_velocity.z) as i64 + step_z * (steps_xz + 2) {
                         let position = Vector3(i as f32, j as f32, k as f32);
-                        let number = this.world->GetBlock(&position);
+                        let number = this.world.GetBlock(&position);
 
-                        if this.world->IsSolid(number) {
+                        if this.world.IsSolid(number) {
                             let collider = Collider(Vector3(-0.5, -0.5, -0.5), Vector3(0.5, 0.5, 0.5));
                             let result = this.collider.Collide(collider + position, adjusted_velocity);
                             
@@ -2991,12 +2946,12 @@ fn UpdateViewport(window: *mut GLFWwindow, width: i32, height: i32) {
 }
 
 fn ScrollCallback(window: *mut GLFWwindow, x_offset: f64, y_offset: f64) {
-    let player = unsafe { glfwGetWindowUserPointer(window) as *mut Player };
+    let player = unsafe { &mut *(glfwGetWindowUserPointer(window) as *mut Player) };
 
-    if player->flying && glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) >= GLFW_PRESS {
-        player->flight_multiplier = fmaxf(2.0, fminf(10.0, player->flight_multiplier + y_offset as f32));
+    if player.flying && glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) >= GLFW_PRESS {
+        player.flight_multiplier = fmaxf(2.0, fminf(10.0, player.flight_multiplier + y_offset as f32));
     } else if y_offset != 0.0 {
-        player->SelectNext(if y_offset > 0.0 { -1 } else { 1 });
+        player.SelectNext(if y_offset > 0.0 { -1 } else { 1 });
     }
 }
 
@@ -3063,8 +3018,8 @@ fn Main(args: &mut Vector<String>) -> i32 {
                     glfwGetWindowPos(window, &mut windowed_x, &mut windowed_y);
                     glfwGetWindowSize(window, &mut windowed_width, &mut windowed_height);
                     let monitor = glfwGetPrimaryMonitor();
-                    let mode = glfwGetVideoMode(monitor);
-                    glfwSetWindowMonitor(window, monitor, 0, 0, mode->width, mode->height, mode->refreshRate);
+                    let mode = unsafe { &*glfwGetVideoMode(monitor) };
+                    glfwSetWindowMonitor(window, monitor, 0, 0, mode.width, mode.height, mode.refreshRate);
                 } else {
                     glfwSetWindowMonitor(window, null, windowed_x, windowed_y, windowed_width, windowed_height, 0);
                 }
@@ -3173,7 +3128,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
                 }
 
                 overlay.Rectangle(x, 16.0, slot, slot, -1.0, Vector4(0.0, 0.0, 0.0, 0.5));
-                overlay.Rectangle(x + 6.0, 22.0, slot - 12.0, slot - 12.0, world.block_types[block as usize - 1]->textures[2], Vector4(1.0, 1.0, 1.0, 1.0));
+                overlay.Rectangle(x + 6.0, 22.0, slot - 12.0, slot - 12.0, world.block_types[block as usize - 1].textures[2], Vector4(1.0, 1.0, 1.0, 1.0));
                 x += slot + gap;
             }
 

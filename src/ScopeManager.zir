@@ -18,83 +18,83 @@
 
 class ScopeManager {
     pub arena = Arena(),
-    pub lambda_scopes = Vector<*Scope>(),
-    pub current: *mut Scope = null;
+    pub lambda_scopes = Vector<&Scope>(),
+    pub current: &mut Scope;
 
     ScopeManager(&mut this) {
-        this.PushScope(String("global"), true);
+        this.current = this.arena.New<Scope>(Option<&mut Scope>::None, String("global"), true);
     }
 
     pub fn PushScope(&mut this, name: &String, global: bool) {
-        let scope = this.arena.New<Scope>(this.current, name, global);
-
-        if this.current != null {
-            this.current->children.PushBack(scope);
-        } this.current = scope;
+        let scope = this.arena.New<Scope>(Some(this.current), name, global);
+        this.current.children.PushBack(scope);
+        this.current = scope;
     }
 
     pub fn PopScope(&mut this) {
-        if this.current == null {
-            Logger::Log("ScopeManager", "No scope to pop!", LogSeverity::Fatal);
-        }
-
-        if !this.current->global {
-            this.current->parent->children.RemoveAll(&this.current);
-        } this.current = this.current->parent;
+        let parent = this.current.parent.Expect("No scope to pop!");
+        if !this.current.global { RemoveObject(&mut parent.children, this.current); }
+        this.current = parent;
     }
 
-    fn LookupScope(&this, scope: *Scope, segment: &ASTPathSegment, path: *ASTPath) -> *Scope {
-        if scope == null { return null; }
-        let mut types = Vector<*HIRType>();
+    fn LookupScope(&this, scope: &Scope, segment: &ASTPathSegment, path: &ASTPath) -> Option<&Scope> {
+        let mut types = Vector<&HIRType>();
 
         for _type in segment.types {
-            let resolved = HIRLowerer::Get()->LowerType(_type);
-            if resolved == null { return null; }
+            let resolved = HIRLowerer::Get().LowerType(_type)?;
             types.PushBack(resolved);
         }
 
         if !types.Empty() {
-            for symbol in scope->Get(&segment.name, SymbolKind::Generic) {
-                let instance = symbol->generic->Instantiate(&types, path);
-                if instance == null { return null; }
-                HIRLowerer::Get()->CompleteInstance(instance);
-                return instance->scope;
+            for symbol in scope.Get(&segment.name, SymbolKind::Generic) {
+                let generic = symbol.generic.Unwrap();
+                if generic.declaration.kind == ASTDeclarationKind::Function { continue; }
+                let instance = generic.Instantiate(&types, Some(path))?;
+                HIRLowerer::Get().CompleteInstance(instance);
+                return Some(instance.scope?);
             }
         } else {
-            for child in scope->children {
-                if child->global && child->name == segment.name {
-                    return child;
+            for child in scope.children {
+                if child.global && child.name == segment.name {
+                    return Some(child);
                 }
             }
 
-            for symbol in scope->Get(&segment.name, SymbolKind::Type) {
-                let owner = HIRLowerer::Get()->TypeScope(symbol->_type);
-                if owner != null { return owner; }
-                if segment.name == "This" && scope->global { return scope; }
+            for symbol in scope.Get(&segment.name, SymbolKind::Type) {
+                if let Some(_type) = symbol._type {
+                    if let Some(owner) = HIRLowerer::Get().TypeScope(_type) { return Some(owner); }
+                }
+
+                if segment.name == "This" && scope.global { return Some(scope); }
             }
         }
 
-        null
+        None
     }
 
-    fn LookupSymbol(&this, scope: *Scope, segment: &ASTPathSegment, path: *ASTPath) -> Vector<*Symbol> {
-        if scope == null { return Vector<*Symbol>(); }
-        let mut types = Vector<*HIRType>();
+    fn LookupSymbol(&this, scope: &Scope, segment: &ASTPathSegment, path: &ASTPath) -> Vector<&Symbol> {
+        let mut types = Vector<&HIRType>();
 
         for _type in segment.types {
-            let resolved = HIRLowerer::Get()->LowerType(_type);
-            if resolved == null { return Vector<*Symbol>(); }
+            let Some(resolved) = HIRLowerer::Get().LowerType(_type) else { return Vector<&Symbol>(); };
             types.PushBack(resolved);
         }
 
-        let mut symbols = Vector<*Symbol>();
+        let mut symbols = Vector<&Symbol>();
 
-        for symbol in scope->Get(&segment.name) {
+        for symbol in scope.Get(&segment.name) {
             if !types.Empty() {
-                if symbol->kind != SymbolKind::Generic { continue; }
-                let instance = symbol->generic->Instantiate(&types, path);
-                if instance == null || instance->symbol == null { return Vector<*Symbol>(); }
-                symbols.PushBack(instance->symbol);
+                if symbol.kind != SymbolKind::Generic { continue; }
+                let generic = symbol.generic.Unwrap();
+
+                if generic.HasPack() {
+                    symbols.PushBack(symbol);
+                    continue;
+                }
+
+                let Some(instance) = generic.Instantiate(&types, Some(path)) else { return Vector<&Symbol>(); };
+                if instance.symbol.IsNone() { return Vector<&Symbol>(); }
+                symbols.PushBack(instance.symbol.Unwrap());
             } else {
                 symbols.PushBack(symbol);
             }
@@ -103,118 +103,114 @@ class ScopeManager {
         symbols
     }
 
-    pub fn ResolveScope(&this, path: *ASTPath) -> *Scope {
-        let mut scope: *Scope = null;
+    pub fn ResolveScope(&this, path: &ASTPath) -> Option<&Scope> {
+        let mut scope: Option<&Scope> = None;
 
-        if path->absolute {
+        if path.absolute {
             let mut root = this.current;
-            while root->parent != null { root = root->parent; }
-            if path->segments.Length() == 1 { return root; }
-            scope = this.LookupScope(root, &path->segments[0], path);
+            while root.parent.IsSome() { root = root.parent.Unwrap(); }
+            if path.segments.Length() == 1 { return Some(root); }
+            scope = this.LookupScope(root, &path.segments[0], path);
         } else {
-            if path->segments.Length() == 1 { return null; }
-            let mut cursor = this.current;
+            if path.segments.Length() == 1 { return None; }
+            let mut cursor: Option<&Scope> = Some(this.current);
 
-            while cursor != null {
-                scope = this.LookupScope(cursor, &path->segments[0], path);
-                if scope != null { break; }
-                cursor = cursor->parent;
+            while let Some(current) = cursor {
+                scope = this.LookupScope(current, &path.segments[0], path);
+                if scope.IsSome() { break; }
+                cursor = current.Parent();
             }
         }
 
-        for i in 1..(path->segments.Length() - 1) {
-            if scope == null { break; }
-            scope = this.LookupScope(scope, &path->segments[i], path);
+        for i in 1..(path.segments.Length() - 1) {
+            if scope.IsNone() { break; }
+            scope = this.LookupScope(scope.Unwrap(), &path.segments[i], path);
         }
 
         scope
     }
 
-    pub fn Resolve(&this, path: *ASTPath, test: bool) -> Vector<*Symbol> {
-        if path == null || path->segments.Empty() {
-            return Vector<*Symbol>();
+    pub fn Resolve(&this, path: &ASTPath, test: bool) -> Vector<&Symbol> {
+        if path.segments.Empty() {
+            return Vector<&Symbol>();
         }
 
-        if path->segments.Length() == 1 && !path->absolute {
-            let mut cursor = this.current;
+        if path.segments.Length() == 1 && !path.absolute {
+            let mut cursor: Option<&Scope> = Some(this.current);
 
-            while cursor != null {
-                let symbols = this.LookupSymbol(cursor, path->segments.Back().Unwrap(), path);
+            while let Some(current) = cursor {
+                let symbols = this.LookupSymbol(current, path.segments.Back().Unwrap(), path);
                 if !symbols.Empty() { return symbols; }
-                cursor = cursor->parent;
+                cursor = current.Parent();
             }
         } else {
-            let scope = this.ResolveScope(path);
-
-            if scope != null {
-                let symbols = this.LookupSymbol(scope, path->segments.Back().Unwrap(), path);
+            if let Some(scope) = this.ResolveScope(path) {
+                let symbols = this.LookupSymbol(scope, path.segments.Back().Unwrap(), path);
                 if !symbols.Empty() { return symbols; }
             }
         }
 
         if !test {
-            if path->segments.Length() == 1 && !path->absolute && this.IsCaptured(&path->segments[0].name) {
-                Logger::Log("Lambda cannot capture '" + path->segments[0].name + "'; capturing closures are not supported yet.", path, LogSeverity::Error);
+            if path.segments.Length() == 1 && !path.absolute && this.IsCaptured(&path.segments[0].name) {
+                Logger::Log("Lambda cannot capture '" + path.segments[0].name + "'; capturing closures are not supported yet.", path, LogSeverity::Error);
             } else {
-                Logger::Log("Symbol '" + path->segments.Back().Unwrap().name + "' not found.", path, LogSeverity::Error);
+                Logger::Log("Symbol '" + path.segments.Back().Unwrap().name + "' not found.", path, LogSeverity::Error);
             }
         }
 
-        Vector<*Symbol>()
+        Vector<&Symbol>()
     }
 
-    pub fn HasLocal(&this, name: &String) -> bool {
-        let mut cursor: *Scope = this.current;
+    fn IsLocalOf(&this, scope: &Scope, name: &String) -> bool {
+        let mut cursor = Some(scope);
 
-        while cursor != null && !cursor->global {
-            if cursor->Has(name) { return true; }
-            cursor = cursor->parent;
+        while let Some(current) = cursor {
+            if current.global { return false; }
+            if current.Has(name) { return true; }
+            cursor = current.Parent();
         }
 
         false
+    }
+
+    pub fn HasLocal(&this, name: &String) -> bool {
+        this.IsLocalOf(this.current, name)
     }
 
     fn IsCaptured(&this, name: &String) -> bool {
         for scope in this.lambda_scopes {
-            let mut cursor: *Scope = scope;
-
-            while cursor != null && !cursor->global {
-                if cursor->Has(name) { return true; }
-                cursor = cursor->parent;
-            }
+            if this.IsLocalOf(scope, name) { return true; }
         }
 
         false
     }
 
-    pub fn ResolveType(&this, path: *ASTPath, test: bool) -> Vector<*Symbol> {
-        if path == null || path->segments.Empty() {
-            return Vector<*Symbol>();
+    pub fn ResolveType(&this, path: &ASTPath, test: bool) -> Vector<&Symbol> {
+        if path.segments.Empty() {
+            return Vector<&Symbol>();
         }
 
-        if path->segments.Length() == 1 && !path->absolute {
-            let mut cursor = this.current;
+        if path.segments.Length() == 1 && !path.absolute {
+            let mut cursor: Option<&Scope> = Some(this.current);
 
-            while cursor != null {
-                let mut symbols = Vector<*Symbol>();
+            while let Some(current) = cursor {
+                let mut symbols = Vector<&Symbol>();
 
-                for symbol in this.LookupSymbol(cursor, path->segments.Back().Unwrap(), path) {
-                    if symbol->kind == SymbolKind::Type {
+                for symbol in this.LookupSymbol(current, path.segments.Back().Unwrap(), path) {
+                    if symbol.kind == SymbolKind::Type {
                         symbols.PushBack(symbol);
                     }
                 }
 
                 if !symbols.Empty() { return symbols; }
-                cursor = cursor->parent;
+                cursor = current.Parent();
             }
         } else {
-            let scope = this.ResolveScope(path);
+            if let Some(scope) = this.ResolveScope(path) {
+                let mut symbols = Vector<&Symbol>();
 
-            if scope != null {
-                let mut symbols = Vector<*Symbol>();
-
-                for symbol in this.LookupSymbol(scope, path->segments.Back().Unwrap(), path) {
-                    if symbol->kind == SymbolKind::Type {
+                for symbol in this.LookupSymbol(scope, path.segments.Back().Unwrap(), path) {
+                    if symbol.kind == SymbolKind::Type {
                         symbols.PushBack(symbol);
                     }
                 }
@@ -224,54 +220,59 @@ class ScopeManager {
         }
 
         if !test {
-            Logger::Log("Symbol '" + path->segments.Back().Unwrap().name + "' not found.", path, LogSeverity::Error);
+            Logger::Log("Symbol '" + path.segments.Back().Unwrap().name + "' not found.", path, LogSeverity::Error);
         }
 
-        Vector<*Symbol>()
+        Vector<&Symbol>()
     }
 
-    pub fn ResolveCandidates(&this, path: *ASTPath, values: &Vector<*HIRExpression>, test: bool) -> Vector<*HIRFunctionDeclaration> {
-        let mut symbols = Vector<*Symbol>();
-        let mut result = Vector<*HIRFunctionDeclaration>();
-        if path == null || path->segments.Empty() { return result; }
-        let segment = path->segments.Back().Unwrap();
+    pub fn InstanceFunction(&this, instance: Option<&GenericInstance>) -> Option<&HIRFunctionDeclaration> {
+        let declaration = instance?.declaration?;
+        if declaration.kind != HIRDeclarationKind::Function { return None; }
+        Some(declaration as &HIRFunctionDeclaration)
+    }
 
-        if path->segments.Length() == 1 && !path->absolute {
-            let mut cursor = this.current;
+    pub fn ResolveCandidates(&this, path: &ASTPath, values: &Vector<&HIRExpression>, test: bool) -> Vector<&HIRFunctionDeclaration> {
+        let mut symbols = Vector<&Symbol>();
+        let mut result = Vector<&HIRFunctionDeclaration>();
+        if path.segments.Empty() { return result; }
+        let segment = path.segments.Back().Unwrap();
 
-            while cursor != null {
-                symbols = cursor->Get(&segment.name);
+        if path.segments.Length() == 1 && !path.absolute {
+            let mut cursor: Option<&Scope> = Some(this.current);
+
+            while let Some(current) = cursor {
+                symbols = current.Get(&segment.name);
                 if !symbols.Empty() { break; }
-                cursor = cursor->parent;
+                cursor = current.Parent();
             }
         } else {
-            let scope = this.ResolveScope(path);
-
-            if scope != null {
-                symbols = scope->Get(&segment.name);
+            if let Some(scope) = this.ResolveScope(path) {
+                symbols = scope.Get(&segment.name);
             }
         }
 
         let mut inference_error = String();
-        let mut fallback: *Symbol = null;
-        let mut fallback_types = Vector<*HIRType>();
+        let mut fallback: Option<&mut GenericDeclaration> = None;
+        let mut fallback_types = Vector<&HIRType>();
         let (mut functions, mut generic_functions) = (false, false);
 
         for symbol in symbols {
-            match symbol->kind {
-                SymbolKind::Declaration if symbol->declaration->kind == HIRDeclarationKind::Function => {
+            match symbol.kind {
+                SymbolKind::Declaration if symbol.declaration.Unwrap().kind == HIRDeclarationKind::Function => {
                     functions = true;
-                    if segment.types.Empty() { result.PushBack(symbol->declaration as *HIRFunctionDeclaration); }
+                    if segment.types.Empty() { result.PushBack(symbol.declaration.Unwrap() as &HIRFunctionDeclaration); }
                 },
-                SymbolKind::Generic if symbol->generic->declaration->kind == ASTDeclarationKind::Function => {
+                SymbolKind::Generic if symbol.generic.Unwrap().declaration.kind == ASTDeclarationKind::Function => {
                     generic_functions = true;
-                    let function = symbol->generic->declaration as *ASTFunctionDeclaration;
-                    let infer = segment.types.Empty() && !function->types.Empty();
-                    let mut types = Vector<*HIRType>();
+                    let generic = symbol.generic.Unwrap();
+                    let function = generic.declaration as &ASTFunctionDeclaration;
+                    let infer = segment.types.Empty() && !function.types.Empty();
+                    let mut types = Vector<&HIRType>();
 
                     if infer {
                         let mut error = String();
-                        types = HIRLowerer::Get()->InferTypeArguments(function, values, 0, &mut error);
+                        types = HIRLowerer::Get().InferTypeArguments(function, values, 0, &mut error);
 
                         if types.Empty() {
                             if inference_error.Empty() { inference_error = error; }
@@ -280,49 +281,46 @@ class ScopeManager {
                     }
 
                     for _type in segment.types {
-                        let resolved = HIRLowerer::Get()->LowerType(_type);
-                        if resolved == null { continue; }
+                        let Some(resolved) = HIRLowerer::Get().LowerType(_type) else { continue; };
                         types.PushBack(resolved);
                     }
 
-                    if !function->pack_name.Empty() {
-                        let fixed = function->parameters.Length();
+                    if !function.pack_name.Empty() {
+                        let fixed = function.parameters.Length();
                         let start = if fixed < values.Length() { fixed } else { values.Length() };
 
                         for i in start..values.Length() {
-                            types.PushBack(values[i]->_type);
+                            types.PushBack(values[i]._type);
                         }
                     }
 
-                    if infer && !HIRLowerer::Get()->InferredBoundsHold(function, &types, symbol->generic->scope) {
-                        if fallback == null { (fallback, fallback_types) = (symbol, types); }
+                    if infer && !HIRLowerer::Get().InferredBoundsHold(function, &types, generic.scope) {
+                        if fallback.IsNone() { (fallback, fallback_types) = (Some(generic), types); }
                         continue;
                     }
 
-                    let instance = symbol->generic->Instantiate(&types, path);
+                    let instance = generic.Instantiate(&types, Some(path));
 
-                    if instance != null && instance->declaration != null && instance->declaration->kind == HIRDeclarationKind::Function {
-                        result.PushBack(instance->declaration as *HIRFunctionDeclaration);
-                    }
+                    if let Some(function) = this.InstanceFunction(instance) { result.PushBack(function); }
                 },
                 _ => {}
             }
         }
 
-        if result.Empty() && fallback != null {
-            let instance = fallback->generic->Instantiate(&fallback_types, path);
+        if let (true, Some(generic)) = (result.Empty(), fallback) {
+            let instance = generic.Instantiate(&fallback_types, Some(path));
 
-            if instance != null && instance->declaration != null && instance->declaration->kind == HIRDeclarationKind::Function {
-                result.PushBack(instance->declaration as *HIRFunctionDeclaration);
+            if let Some(function) = this.InstanceFunction(instance) {
+                result.PushBack(function);
             } else {
-                HIRLowerer::Get()->inference_failed = true;
+                HIRLowerer::Get().inference_failed = true;
                 return result;
             }
         }
 
         if result.Empty() && !inference_error.Empty() {
             Logger::Log(&inference_error, path, LogSeverity::Error);
-            HIRLowerer::Get()->inference_failed = true;
+            HIRLowerer::Get().inference_failed = true;
             return result;
         }
 
@@ -333,15 +331,15 @@ class ScopeManager {
                 Logger::Log("Invalid arguments for: '" + segment.name + "'.", path, LogSeverity::Error);
             }
 
-            HIRLowerer::Get()->inference_failed = true;
+            HIRLowerer::Get().inference_failed = true;
             return result;
         }
 
         if result.Empty() && !test {
             if !symbols.Empty() {
-                Logger::Log("Symbol '" + path->segments.Back().Unwrap().name + "' is not a function.", path, LogSeverity::Error);
+                Logger::Log("Symbol '" + segment.name + "' is not a function.", path, LogSeverity::Error);
             } else {
-                Logger::Log("Symbol '" + path->segments.Back().Unwrap().name + "' not found.", path, LogSeverity::Error);
+                Logger::Log("Symbol '" + segment.name + "' not found.", path, LogSeverity::Error);
             }
         }
 

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/map",
+#[include "std/opt", "std/str", "std/vec", "std/map",
     "src/MIR.zir", "src/MIRAnalysis.zir", "src/LIR.zir", "src/Logger.zir" : *]
 
 enum LIRAssemblyKind: u8 {
@@ -69,12 +69,12 @@ fn LIRAssemblyForm(name: &String) -> (LIROpcode, LIRAssemblyKind, usize) {
 }
 
 class LIRPhiEdge {
-    pub from: *MIRBlock,
-    pub to: *MIRBlock,
-    pub block: *mut LIRBlock,
+    pub from: &MIRBlock,
+    pub to: &MIRBlock,
+    pub block: &mut LIRBlock,
     pub index: usize;
 
-    LIRPhiEdge(&mut this, from: *MIRBlock, to: *MIRBlock, block: *mut LIRBlock, index: usize) {
+    LIRPhiEdge(&mut this, from: &MIRBlock, to: &MIRBlock, block: &mut LIRBlock, index: usize) {
         (this.from, this.to, this.block, this.index) = (from, to, block, index);
     }
 }
@@ -94,109 +94,106 @@ class LIRConstant {
 class LIRLowerer {
     pub context = LIRContext(),
     builder: LIRBuilder = undefined,
-    values = Map<*MIRValue, *LIROperand>(),
-    blocks = Map<*MIRBlock, *mut LIRBlock>(),
+    values = Map<*MIRValue, &LIROperand>(),
+    blocks = Map<*MIRBlock, &mut LIRBlock>(),
     edges = Vector<LIRPhiEdge>(),
     zero_widths = Vector<u8>(),
-    scaled_indices = Vector<*LIROperand>(),
+    scaled_indices = Vector<&LIROperand>(),
     scaled_sizes = Vector<HostSigned>(),
-    scaled_values = Vector<*LIROperand>(),
-    block: *MIRBlock = null,
-    function: *MIRFunctionDeclaration = null,
+    scaled_values = Vector<&LIROperand>(),
+    block: Option<&MIRBlock> = None,
+    function: Option<&MIRFunctionDeclaration> = None,
     constant_index: u32 = 0,
-    module: *mut LIRModule = null;
+    module = LIRModule();
 
-    pub fn Lower(&mut this, module: *MIRModule) -> *LIRModule {
-        this.module = this.context.arena.New<LIRModule>();
-        this.builder = LIRBuilder(&mut this.context, this.module);
+    pub fn Lower(&mut this, module: &MIRModule) -> &LIRModule {
+        this.module = LIRModule();
+        this.builder = LIRBuilder(&mut this.context, &mut this.module);
         this.LowerModule(module);
-        this.module
+        &this.module
     }
 
-    fn LowerModule(&mut this, module: *MIRModule) {
-        for declaration in module->declarations {
+    fn LowerModule(&mut this, module: &MIRModule) {
+        for declaration in module.declarations {
             this.LowerDeclaration(declaration);
         }
     }
 
-    fn LowerDeclaration(&mut this, declaration: *MIRDeclaration) {
-        match declaration->kind {
+    fn LowerDeclaration(&mut this, declaration: &MIRDeclaration) {
+        match declaration.kind {
             MIRDeclarationKind::Function => {
-                this.LowerFunctionDeclaration(declaration as *MIRFunctionDeclaration);
+                this.LowerFunctionDeclaration(declaration as &MIRFunctionDeclaration);
             },
             MIRDeclarationKind::Static => {
-                let _static = declaration as *MIRStaticDeclaration;
-                this.LowerGlobal(_static->name.Copy(), _static->linkage == MIRDeclarationLinkage::External, _static->_type, _static->initializer);
+                let _static = declaration as &MIRStaticDeclaration;
+                if let Some(initializer) = _static.initializer { this.LowerGlobal(_static.name.Copy(), _static.linkage == MIRDeclarationLinkage::External, _static._type, initializer); }
             },
             MIRDeclarationKind::Constant => {
-                let constant = declaration as *MIRConstantDeclaration;
-                if constant->referenced { this.LowerGlobal(constant->name.Copy(), true, constant->_type, constant->initializer); }
+                let constant = declaration as &MIRConstantDeclaration;
+                if constant.referenced { this.LowerGlobal(constant.name.Copy(), true, constant._type, constant.initializer); }
             },
             MIRDeclarationKind::Assembly => {
-                this.module->assembly.PushBack((declaration as *MIRAssemblyDeclaration)->text.Copy());
+                this.module.assembly.PushBack((declaration as &MIRAssemblyDeclaration).text.Copy());
             },
             _ => {}
         }
     }
 
-    fn Unsupported(&mut this, feature: *i8) -> *LIROperand {
-        let function = this.builder.GetCurrentFunction();
-        let location = if function != null { " (in '" + function->name + "')" } else { String() };
+    fn Unsupported(&mut this, feature: *i8) -> &LIROperand {
+        let location = if this.builder.InFunction() { " (in '" + this.builder.GetCurrentFunction().name + "')" } else { String() };
         Logger::Log(feature.ToString() + " is not supported by the Svarog backend" + location + '.', LogSeverity::Error);
-        null
+        this.Zero()
     }
 
-    fn LowerGlobal(&mut this, name: String, global: bool, _type: *MIRType, initializer: *MIRValue) -> *mut LIRGlobal {
-        if initializer == null { return null; }
+    fn LowerGlobal(&mut this, name: String, global: bool, _type: &MIRType, initializer: &MIRValue) {
         let lowered = this.builder.BuildGlobal(name, global, this.AlignOf(_type), this.SizeOf(_type));
         this.WriteConstant(lowered, 0, initializer);
-        lowered
     }
 
-    fn WriteInteger(&mut this, global: *mut LIRGlobal, offset: u32, value: HostUnsigned, size: u32) {
+    fn WriteInteger(&mut this, global: &mut LIRGlobal, offset: u32, value: HostUnsigned, size: u32) {
         for i in 0..size as usize {
-            global->data[offset as usize + i] = ((value >> ((i * 8) as HostUnsigned)) & 0xFF) as u8;
+            global.data[offset as usize + i] = ((value >> ((i * 8) as HostUnsigned)) & 0xFF) as u8;
         }
     }
 
-    fn WriteConstant(&mut this, global: *mut LIRGlobal, offset: u32, value: *MIRValue) {
-        if value->kind == MIRValueKind::Constant {
-            let constant = value as *MIRConstant;
+    fn WriteConstant(&mut this, global: &mut LIRGlobal, offset: u32, value: &MIRValue) {
+        if value.kind == MIRValueKind::Constant {
+            let constant = value as &MIRConstant;
 
-            match constant->kind {
+            match constant.kind {
                 MIRConstantKind::Integer => {
-                    this.WriteInteger(global, offset, (constant as *MIRConstantInteger)->value, this.SizeOf(constant->_type));
+                    this.WriteInteger(global, offset, (constant as &MIRConstantInteger).value, this.SizeOf(constant._type));
                     return;
                 },
                 MIRConstantKind::Null | MIRConstantKind::Undef => {
                     return;
                 },
                 MIRConstantKind::String => {
-                    let string = (constant as *MIRConstantString)->value.Copy();
+                    let string = (constant as &MIRConstantString).value.Copy();
 
-                    if constant->_type->kind == MIRTypeKind::Pointer {
-                        global->relocations.PushBack(LIRRelocation(offset, this.LowerStringData(&string)));
+                    if constant._type.kind == MIRTypeKind::Pointer {
+                        global.relocations.PushBack(LIRRelocation(offset, this.LowerStringData(&string)));
                         return;
                     }
 
-                    let size = this.SizeOf(constant->_type) as usize;
+                    let size = this.SizeOf(constant._type) as usize;
 
                     for i in 0..string.Length() {
                         if i >= size { break; }
-                        global->data[offset as usize + i] = string[i] as u8;
+                        global.data[offset as usize + i] = string[i] as u8;
                     } return;
                 },
                 MIRConstantKind::Array => {
-                    let element_size = this.SizeOf((constant->_type as *MIRArrayType)->element);
-                    let elements = (constant as *MIRConstantArray)->elements.Copy();
+                    let element_size = this.SizeOf((constant._type as &MIRArrayType).element);
+                    let elements = (constant as &MIRConstantArray).elements.Copy();
 
                     for i in 0..elements.Length() {
                         this.WriteConstant(global, offset + i as u32 * element_size, elements[i]);
                     } return;
                 },
                 MIRConstantKind::Structure => {
-                    let _type = constant->_type as *MIRStructureType;
-                    let fields = (constant as *MIRConstantStructure)->fields.Copy();
+                    let _type = constant._type as &MIRStructureType;
+                    let fields = (constant as &MIRConstantStructure).fields.Copy();
 
                     for i in 0..fields.Length() {
                         this.WriteConstant(global, offset + this.FieldOffset(_type, i as u32), fields[i]);
@@ -213,13 +210,13 @@ class LIRLowerer {
         let result = this.EvaluateConstant(value);
 
         if !result.valid {
-            Logger::Log("Global '" + global->name + "' has an initializer that cannot be evaluated at compile time.", LogSeverity::Error);
+            Logger::Log("Global '" + global.name + "' has an initializer that cannot be evaluated at compile time.", LogSeverity::Error);
         } else if result.symbol.Empty() {
-            this.WriteInteger(global, offset, result.value as HostUnsigned, this.SizeOf(value->_type));
+            this.WriteInteger(global, offset, result.value as HostUnsigned, this.SizeOf(value._type));
         } else if result.value != 0 {
-            Logger::Log("Global '" + global->name + "' has an initializer with a symbol offset, which is not supported by the Svarog backend.", LogSeverity::Error);
+            Logger::Log("Global '" + global.name + "' has an initializer with a symbol offset, which is not supported by the Svarog backend.", LogSeverity::Error);
         } else {
-            global->relocations.PushBack(LIRRelocation(offset, result.symbol.Copy()));
+            global.relocations.PushBack(LIRRelocation(offset, result.symbol.Copy()));
         }
     }
 
@@ -229,16 +226,16 @@ class LIRLowerer {
         let global = this.builder.BuildGlobal(name.Copy(), false, 1, (value.Length() + 1) as u32);
 
         for i in 0..value.Length() {
-            global->data[i] = value[i] as u8;
+            global.data[i] = value[i] as u8;
         }
 
         name
     }
 
-    fn EvaluateConstant(&mut this, value: *MIRValue) -> LIRConstant {
-        match value->kind {
+    fn EvaluateConstant(&mut this, value: &MIRValue) -> LIRConstant {
+        match value.kind {
             MIRValueKind::DeclarationReference => {
-                return LIRConstant((value as *MIRDeclarationReference)->declaration->name.Copy(), 0);
+                return LIRConstant((value as &MIRDeclarationReference).declaration.name.Copy(), 0);
             },
             MIRValueKind::Constant => {},
             _ => {
@@ -246,11 +243,11 @@ class LIRLowerer {
             }
         }
 
-        let constant = value as *MIRConstant;
+        let constant = value as &MIRConstant;
 
-        match constant->kind {
+        match constant.kind {
             MIRConstantKind::Integer => {
-                return LIRConstant(String(), (constant as *MIRConstantInteger)->value as HostSigned);
+                return LIRConstant(String(), (constant as &MIRConstantInteger).value as HostSigned);
             },
             MIRConstantKind::Null | MIRConstantKind::Undef => {
                 return LIRConstant(String(), 0);
@@ -261,18 +258,18 @@ class LIRLowerer {
             }
         }
 
-        let expression = constant as *MIRConstantExpression;
+        let expression = constant as &MIRConstantExpression;
 
-        match expression->kind {
+        match expression.kind {
             MIRConstantExpressionKind::Cast => {
-                let cast = expression as *MIRCastExpression;
-                let mut result = this.EvaluateConstant(cast->value);
+                let cast = expression as &MIRCastExpression;
+                let mut result = this.EvaluateConstant(cast.value);
                 if !result.valid || !result.symbol.Empty() { return result; }
-                let source_width = this.IntegerWidth(cast->value->_type);
+                let source_width = this.IntegerWidth(cast.value._type);
 
-                match cast->kind {
+                match cast.kind {
                     MIRCastKind::Trunc => {
-                        result.value = this.TruncateValue(result.value, this.IntegerWidth(cast->_type));
+                        result.value = this.TruncateValue(result.value, this.IntegerWidth(cast._type));
                     },
                     MIRCastKind::ZExt => {
                         result.value = this.TruncateValue(result.value, source_width);
@@ -289,26 +286,26 @@ class LIRLowerer {
                 result
             },
             MIRConstantExpressionKind::ArrayGEP => {
-                let gep = expression as *MIRArrayGEPExpression;
-                let mut result = this.EvaluateConstant(gep->pointer);
-                let index = this.EvaluateConstant(gep->index);
+                let gep = expression as &MIRArrayGEPExpression;
+                let mut result = this.EvaluateConstant(gep.pointer);
+                let index = this.EvaluateConstant(gep.index);
                 if !result.valid || !index.valid || !index.symbol.Empty() { return LIRConstant(); }
-                result.value += index.value * this.SizeOf((gep->pointer->_type as *MIRPointerType)->pointee) as HostSigned;
+                result.value += index.value * this.SizeOf((gep.pointer._type as &MIRPointerType).pointee) as HostSigned;
                 result
             },
             MIRConstantExpressionKind::StructGEP => {
-                let gep = expression as *MIRStructGEPExpression;
-                let mut result = this.EvaluateConstant(gep->pointer);
+                let gep = expression as &MIRStructGEPExpression;
+                let mut result = this.EvaluateConstant(gep.pointer);
                 if !result.valid { return result; }
-                result.value += this.FieldOffset((gep->pointer->_type as *MIRPointerType)->pointee as *MIRStructureType, gep->index) as HostSigned;
+                result.value += this.FieldOffset((gep.pointer._type as &MIRPointerType).pointee as &MIRStructureType, gep.index) as HostSigned;
                 result
             },
             MIRConstantExpressionKind::Unary => {
-                let unary = expression as *MIRUnaryExpression;
-                let mut result = this.EvaluateConstant(unary->operand);
+                let unary = expression as &MIRUnaryExpression;
+                let mut result = this.EvaluateConstant(unary.operand);
                 if !result.valid || !result.symbol.Empty() { return LIRConstant(); }
 
-                match unary->kind {
+                match unary.kind {
                     MIRUnaryKind::Neg => {
                         result.value = -result.value;
                     },
@@ -323,13 +320,13 @@ class LIRLowerer {
                 result
             },
             MIRConstantExpressionKind::Binary => {
-                let binary = expression as *MIRBinaryExpression;
-                let mut left = this.EvaluateConstant(binary->left);
-                let right = this.EvaluateConstant(binary->right);
+                let binary = expression as &MIRBinaryExpression;
+                let mut left = this.EvaluateConstant(binary.left);
+                let right = this.EvaluateConstant(binary.right);
                 if !left.valid || !right.valid || !right.symbol.Empty() { return LIRConstant(); }
-                let width = this.IntegerWidth(binary->left->_type);
+                let width = this.IntegerWidth(binary.left._type);
 
-                match binary->kind {
+                match binary.kind {
                     MIRBinaryKind::Add => {
                         left.value += right.value;
                         return left;
@@ -348,7 +345,7 @@ class LIRLowerer {
                 let ua = (this.TruncateValue(left.value, width) as HostUnsigned) & 0xFFFFFFFF;
                 let ub = (this.TruncateValue(right.value, width) as HostUnsigned) & 0xFFFFFFFF;
 
-                match binary->kind {
+                match binary.kind {
                     MIRBinaryKind::Mul => { left.value = a * b; },
                     MIRBinaryKind::SDiv if b == -1 => { left.value = -a; },
                     MIRBinaryKind::SRem if b == -1 => { left.value = 0; },
@@ -369,35 +366,35 @@ class LIRLowerer {
         }
     }
 
-    fn LowerFunctionDeclaration(&mut this, function: *MIRFunctionDeclaration) {
-        let lowered = this.builder.BuildFunction(function->name.Copy());
-        lowered->global = function->linkage == MIRDeclarationLinkage::External;
-        if function->blocks.Empty() { return; }
-        lowered->frame_size = 8;
+    fn LowerFunctionDeclaration(&mut this, function: &MIRFunctionDeclaration) {
+        let lowered = this.builder.BuildFunction(function.name.Copy());
+        lowered.global = function.linkage == MIRDeclarationLinkage::External;
+        if function.blocks.Empty() { return; }
+        lowered.frame_size = 8;
         this.builder.SetCurrentFunction(lowered);
         this.zero_widths.Clear();
         this.blocks.Clear();
         this.edges.Clear();
         this.values.Clear();
 
-        for block in function->blocks {
-            this.blocks[block] = this.builder.BuildBlock(block->name.Copy());
+        for block in function.blocks {
+            this.blocks[block] = this.builder.BuildBlock(block.name.Copy());
         }
 
-        this.builder.SetCurrentBlock(this.blocks[function->blocks[0]]);
-        this.function = function;
+        this.builder.SetCurrentBlock(this.blocks[function.blocks[0]]);
+        this.function = Some(function);
 
-        let mut words = Vector<*LIROperand>();
+        let mut words = Vector<&LIROperand>();
         let mut stack: usize = 0;
 
-        for parameter in function->parameters {
-            for _ in 0..this.Words(parameter->_type) {
+        for parameter in function.parameters {
+            for _ in 0..this.Words(parameter._type) {
                 let destination = this.builder.VirtualRegister();
 
                 if words.Length() < LIR_ARGUMENT_COUNT {
                     this.EmitMove(destination, this.Physical(LIR_A0 + (words.Length() as u8)));
                 } else {
-                    this.Emit(LIROpcode::Lw, destination, this.builder.MemoryOperand(this.Physical(LIR_FP), (stack * 4) as i32), null);
+                    this.Emit(LIROpcode::Lw, Some(destination), &[this.builder.MemoryOperand(this.Physical(LIR_FP), (stack * 4) as i32)]);
                     stack += 1;
                 }
 
@@ -407,11 +404,11 @@ class LIRLowerer {
 
         let mut index: usize = 0;
 
-        for parameter in function->parameters {
-            if this.Words(parameter->_type) == 2 {
+        for parameter in function.parameters {
+            if this.Words(parameter._type) == 2 {
                 let temporary = this.LegalMemory(this.AllocateStack(8, 4), 8);
-                this.Emit(LIROpcode::Sw, null, words[index], temporary);
-                this.Emit(LIROpcode::Sw, null, words[index + 1], this.builder.MemoryOperand(temporary->base, temporary->offset + 4));
+                this.Emit(LIROpcode::Sw, None, &[words[index], temporary]);
+                this.Emit(LIROpcode::Sw, None, &[words[index + 1], this.builder.MemoryOperand(temporary.base, temporary.offset + 4)]);
                 this.values[parameter] = temporary;
                 index += 2;
             } else {
@@ -422,153 +419,147 @@ class LIRLowerer {
 
         let mut aggregate_uses = Map<*MIRValue, u32>();
 
-        for block in function->blocks {
-            for instruction in block->instructions {
+        for block in function.blocks {
+            for instruction in block.instructions {
                 for operand in MIROperands(instruction) {
                     if this.IsAggregateLoad(operand) { aggregate_uses[operand] = aggregate_uses.Get(operand, 0) + 1; }
                 }
             }
 
-            if block->terminator != null {
-                for operand in MIROperands(block->terminator as *MIRInstruction) {
+            if let Some(terminator) = block.terminator {
+                for operand in MIROperands(terminator as &MIRInstruction) {
                     if this.IsAggregateLoad(operand) { aggregate_uses[operand] = aggregate_uses.Get(operand, 0) + 1; }
                 }
             }
         }
 
-        for block in function->blocks {
-            this.block = block;
+        for block in function.blocks {
+            this.block = Some(block);
             this.scaled_indices.Clear();
             this.scaled_sizes.Clear();
             this.scaled_values.Clear();
             this.builder.SetCurrentBlock(this.blocks[block]);
-            let count = block->instructions.Length();
+            let count = block.instructions.Length();
 
             for i in 0..count {
-                let instruction = block->instructions[i];
+                let instruction = block.instructions[i];
 
-                if i + 1 < count && this.IsAggregateLoad(instruction) && aggregate_uses.Get(&instruction, 0) == 1 && this.IsForwardedStore(block->instructions[i + 1], instruction) {
-                    let pointer = this.LowerValue((instruction as *MIRLoadInstruction)->pointer);
-
-                    if pointer != null {
-                        this.values[instruction] = this.EnsureMemory(pointer);
-                        continue;
-                    }
+                if i + 1 < count && this.IsAggregateLoad(instruction) && aggregate_uses.Get(&(instruction as *MIRValue), 0) == 1 && this.IsForwardedStore(block.instructions[i + 1], instruction) {
+                    this.values.Insert(instruction, this.EnsureMemory(this.LowerValue((instruction as &MIRLoadInstruction).pointer)));
+                    continue;
                 }
 
-                this.values[instruction] = this.LowerInstruction(instruction);
+                if let Some(value) = this.LowerInstruction(instruction) { this.values.Insert(instruction, value); }
             }
 
-            if block->terminator != null {
-                this.LowerTerminator(block->terminator);
+            if let Some(terminator) = block.terminator {
+                this.LowerTerminator(terminator);
             }
         }
 
         this.LowerPhiCopies();
         this.OptimizeFunction(lowered);
-        this.builder.SetCurrentFunction(null);
+        this.builder.LeaveFunction();
     }
 
-    fn IsAggregateLoad(&this, value: *MIRValue) -> bool {
-        if value == null || value->kind != MIRValueKind::Instruction || (value as *MIRInstruction)->kind != MIRInstructionKind::Load { return false; }
-        let load = value as *MIRLoadInstruction;
-        this.IsAggregate(load->_type) && !load->_volatile && (load->alignment == 0 || load->alignment >= this.AlignOf(load->_type))
+    fn IsAggregateLoad(&this, value: &MIRValue) -> bool {
+        if value.kind != MIRValueKind::Instruction || (value as &MIRInstruction).kind != MIRInstructionKind::Load { return false; }
+        let load = value as &MIRLoadInstruction;
+        this.IsAggregate(load._type) && !load._volatile && (load.alignment == 0 || load.alignment >= this.AlignOf(load._type))
     }
 
-    fn IsForwardedStore(&this, instruction: *MIRInstruction, load: *MIRInstruction) -> bool {
-        if instruction->kind != MIRInstructionKind::Store { return false; }
-        let store = instruction as *MIRStoreInstruction;
-        store->value == load as *MIRValue && !store->_volatile && (store->alignment == 0 || store->alignment >= this.AlignOf(store->value->_type))
+    fn IsForwardedStore(&this, instruction: &MIRInstruction, load: &MIRInstruction) -> bool {
+        if instruction.kind != MIRInstructionKind::Store { return false; }
+        let store = instruction as &MIRStoreInstruction;
+        SameObject(store.value, load as &MIRValue) && !store._volatile && (store.alignment == 0 || store.alignment >= this.AlignOf(store.value._type))
     }
 
-    fn VirtualIndex(&this, operand: *LIROperand) -> isize {
-        if operand != null && operand->kind == LIROperandKind::Memory {
-            return this.VirtualIndex((operand as *LIRMemoryOperand)->base);
-        } else if operand != null && operand->kind == LIROperandKind::Register && (operand as *LIRRegisterOperand)->kind == LIRRegisterKind::Virtual {
-            return (operand as *LIRVirtualRegister)->index as isize;
+    fn VirtualIndex(&this, operand: &LIROperand) -> isize {
+        if operand.kind == LIROperandKind::Memory {
+            return this.VirtualIndex((operand as &LIRMemoryOperand).base);
+        } else if operand.kind == LIROperandKind::Register && (operand as &LIRRegisterOperand).kind == LIRRegisterKind::Virtual {
+            return (operand as &LIRVirtualRegister).index as isize;
         }
 
         -1
     }
 
-    fn IsPure(&this, instruction: *LIRInstruction) -> bool {
-        let opcode = instruction->opcode;
+    fn IsPure(&this, instruction: &LIRInstruction) -> bool {
+        let opcode = instruction.opcode;
         (opcode >= LIROpcode::Slt && opcode <= LIROpcode::Srai) || opcode == LIROpcode::Li || opcode == LIROpcode::La
     }
 
-    fn IsZero(&this, operand: *LIROperand) -> bool {
-        operand->kind == LIROperandKind::Register && (operand as *LIRRegisterOperand)->kind == LIRRegisterKind::Physical
-            && (operand as *LIRPhysicalRegister)->index == LIR_ZERO
+    fn IsZero(&this, operand: &LIROperand) -> bool {
+        operand.kind == LIROperandKind::Register && (operand as &LIRRegisterOperand).kind == LIRRegisterKind::Physical
+            && (operand as &LIRPhysicalRegister).index == LIR_ZERO
     }
 
-    fn IsImmediateValue(&this, operand: *LIROperand, value: HostSigned) -> bool {
+    fn IsImmediateValue(&this, operand: &LIROperand, value: HostSigned) -> bool {
         this.IsImmediate(operand) && this.ImmediateValue(operand) == value
     }
 
-    fn OptimizeFunction(&mut this, function: *mut LIRFunction) {
-        let count = function->register_index as usize;
+    fn OptimizeFunction(&mut this, function: &mut LIRFunction) {
+        let count = function.register_index as usize;
         let mut uses = Vector<u32>();
         let mut defines = Vector<u32>();
-        let mut definers = Vector<*mut LIRInstruction>();
+        let mut definers = Vector<Option<&mut LIRInstruction>>();
 
         for _ in 0..count {
             uses.PushBack(0);
             defines.PushBack(0);
-            definers.PushBack(null);
+            definers.PushBack(None);
         }
 
-        for block in function->blocks {
-            for instruction in block->instructions {
-                for operand in instruction->uses {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                for operand in instruction.uses {
                     let index = this.VirtualIndex(operand);
                     if index >= 0 { uses[index as usize] += 1; }
                 }
 
-                for operand in instruction->defines {
+                for operand in instruction.defines {
                     let index = this.VirtualIndex(operand);
 
                     if index >= 0 {
                         defines[index as usize] += 1;
-                        definers[index as usize] = instruction;
+                        definers[index as usize] = Some(instruction);
                     }
                 }
             }
         }
 
-        for block in function->blocks {
-            let size = block->instructions.Length();
+        for block in function.blocks {
+            let size = block.instructions.Length();
             if size < 2 { continue; }
-            let branch = block->instructions[size - 2];
-            if branch->opcode != LIROpcode::Bne || block->instructions[size - 1]->opcode != LIROpcode::B { continue; }
-            let condition = this.VirtualIndex(branch->uses[0]);
+            let branch = block.instructions[size - 2];
+            if branch.opcode != LIROpcode::Bne || block.instructions[size - 1].opcode != LIROpcode::B { continue; }
+            let condition = this.VirtualIndex(branch.uses[0]);
             if condition < 0 || uses[condition as usize] != 1 || defines[condition as usize] != 1 { continue; }
-            let mut definer = definers[condition as usize];
+            let Some(mut definer) = definers[condition as usize] else { continue; };
             let mut inverted = false;
 
-            if definer->opcode == LIROpcode::Xori && this.IsImmediateValue(definer->uses[1], 1) {
-                let inner = this.VirtualIndex(definer->uses[0]);
+            if definer.opcode == LIROpcode::Xori && this.IsImmediateValue(definer.uses[1], 1) {
+                let inner = this.VirtualIndex(definer.uses[0]);
                 if inner < 0 || uses[inner as usize] != 1 || defines[inner as usize] != 1 { continue; }
-                (definer, inverted) = (definers[inner as usize], true);
+                let Some(inner_definer) = definers[inner as usize] else { continue; };
+                (definer, inverted) = (inner_definer, true);
             }
 
-            let position = match block->instructions.Index(&definer) {
-                Option<usize>::Some(position) => position,
-                Option<usize>::None => continue
-            };
+            let Some(position) = block.IndexOf(definer) else { continue; };
 
-            if definer->uses.Length() != 2 { continue; }
-            let mut left = definer->uses[0];
-            let mut right = definer->uses[1];
+            if definer.uses.Length() != 2 { continue; }
+            let mut left = definer.uses[0];
+            let mut right = definer.uses[1];
             let mut stable = true;
 
-            for operand in definer->uses {
+            for operand in definer.uses {
                 let index = this.VirtualIndex(operand);
-                if operand->kind != LIROperandKind::Register || this.IsZero(operand) { continue; }
+                if operand.kind != LIROperandKind::Register || this.IsZero(operand) { continue; }
                 if index < 0 || index as usize >= count { stable = false; continue; }
                 if defines[index as usize] == 1 { continue; }
 
                 for k in (position + 1)..(size - 2) {
-                    for other in block->instructions[k]->defines {
+                    for other in block.instructions[k].defines {
                         if this.VirtualIndex(other) == index { stable = false; }
                     }
                 }
@@ -577,7 +568,7 @@ class LIRLowerer {
             if !stable { continue; }
             let mut opcode = LIROpcode::Nop;
 
-            match definer->opcode {
+            match definer.opcode {
                 LIROpcode::Sltiu if this.IsImmediateValue(right, 1) => {
                     (opcode, right) = (if inverted { LIROpcode::Bne } else { LIROpcode::Beq }, this.Zero());
                 },
@@ -595,13 +586,13 @@ class LIRLowerer {
                 }
             }
 
-            let mut fused = Vector<*mut LIRInstruction>();
+            let mut fused = Vector<&mut LIRInstruction>();
 
             for i in 0..(size - 2) {
-                fused.PushBack(block->instructions[i]);
+                fused.PushBack(block.instructions[i]);
             }
 
-            for operand in definer->uses {
+            for operand in definer.uses {
                 let index = this.VirtualIndex(operand);
                 if index >= 0 { uses[index as usize] += 1; }
             }
@@ -610,67 +601,64 @@ class LIRLowerer {
                 right = this.Zero();
             } else if this.IsImmediate(right) {
                 let register = this.builder.VirtualRegister();
-                let mut li_defines = Vector<*LIROperand>();
+                let mut li_defines = Vector<&LIROperand>();
                 li_defines.PushBack(register);
-                let mut li_uses = Vector<*LIROperand>();
+                let mut li_uses = Vector<&LIROperand>();
                 li_uses.PushBack(right);
-                fused.PushBack(this.context.arena.New<LIRInstruction>(LIROpcode::Li, li_defines, li_uses));
+                fused.PushBack(this.context.New<LIRInstruction>(LIROpcode::Li, li_defines, li_uses));
                 right = register;
             }
 
-            let branch_defines = Vector<*LIROperand>();
-            let mut branch_uses = Vector<*LIROperand>();
+            let branch_defines = Vector<&LIROperand>();
+            let mut branch_uses = Vector<&LIROperand>();
             branch_uses.PushBack(left);
             branch_uses.PushBack(right);
-            branch_uses.PushBack(branch->uses[2]);
-            fused.PushBack(this.context.arena.New<LIRInstruction>(opcode, branch_defines, branch_uses));
-            fused.PushBack(block->instructions[size - 1]);
-            block->instructions = fused;
+            branch_uses.PushBack(branch.uses[2]);
+            fused.PushBack(this.context.New<LIRInstruction>(opcode, branch_defines, branch_uses));
+            fused.PushBack(block.instructions[size - 1]);
+            block.instructions = fused;
             uses[condition as usize] = 0;
         }
 
         this.RemoveDeadInstructions(function, &mut uses);
 
-        for block in function->blocks {
-            let size = block->instructions.Length();
+        for block in function.blocks {
+            let size = block.instructions.Length();
             if size < 2 { continue; }
-            let branch = block->instructions[size - 2];
-            if branch->opcode != LIROpcode::Bne && branch->opcode != LIROpcode::Beq { continue; }
-            if !this.IsZero(branch->uses[1]) || block->instructions[size - 1]->opcode != LIROpcode::B { continue; }
-            let condition = this.VirtualIndex(branch->uses[0]);
+            let branch = block.instructions[size - 2];
+            if branch.opcode != LIROpcode::Bne && branch.opcode != LIROpcode::Beq { continue; }
+            if !this.IsZero(branch.uses[1]) || block.instructions[size - 1].opcode != LIROpcode::B { continue; }
+            let condition = this.VirtualIndex(branch.uses[0]);
             if condition < 0 || condition as usize >= count || uses[condition as usize] != 1 || defines[condition as usize] != 1 { continue; }
-            let definer = definers[condition as usize];
-            if definer->opcode != LIROpcode::Xor && definer->opcode != LIROpcode::Sub { continue; }
+            let Some(definer) = definers[condition as usize] else { continue; };
+            if definer.opcode != LIROpcode::Xor && definer.opcode != LIROpcode::Sub { continue; }
 
-            let position = match block->instructions.Index(&definer) {
-                Option<usize>::Some(position) => position,
-                Option<usize>::None => continue
-            };
+            let Some(position) = block.IndexOf(definer) else { continue; };
 
             let mut stable = true;
 
-            for operand in definer->uses {
+            for operand in definer.uses {
                 let index = this.VirtualIndex(operand);
-                if operand->kind != LIROperandKind::Register || this.IsZero(operand) { continue; }
+                if operand.kind != LIROperandKind::Register || this.IsZero(operand) { continue; }
                 if index < 0 || index as usize >= count { stable = false; continue; }
                 if defines[index as usize] == 1 { continue; }
 
                 for k in (position + 1)..(size - 2) {
-                    for other in block->instructions[k]->defines {
+                    for other in block.instructions[k].defines {
                         if this.VirtualIndex(other) == index { stable = false; }
                     }
                 }
             }
 
             if !stable { continue; }
-            let branch_defines = Vector<*LIROperand>();
-            let mut branch_uses = Vector<*LIROperand>();
-            branch_uses.PushBack(definer->uses[0]);
-            branch_uses.PushBack(definer->uses[1]);
-            branch_uses.PushBack(branch->uses[2]);
-            block->instructions[size - 2] = this.context.arena.New<LIRInstruction>(branch->opcode, branch_defines, branch_uses);
+            let branch_defines = Vector<&LIROperand>();
+            let mut branch_uses = Vector<&LIROperand>();
+            branch_uses.PushBack(definer.uses[0]);
+            branch_uses.PushBack(definer.uses[1]);
+            branch_uses.PushBack(branch.uses[2]);
+            block.instructions[size - 2] = this.context.New<LIRInstruction>(branch.opcode, branch_defines, branch_uses);
 
-            for operand in definer->uses {
+            for operand in definer.uses {
                 let index = this.VirtualIndex(operand);
                 if index >= 0 && (index as usize) < count { uses[index as usize] += 1; }
             }
@@ -680,44 +668,41 @@ class LIRLowerer {
 
         this.RemoveDeadInstructions(function, &mut uses);
 
-        for block in function->blocks {
+        for block in function.blocks {
             let mut k: usize = 0;
 
-            while k < block->instructions.Length() {
-                let instruction = block->instructions[k];
+            while k < block.instructions.Length() {
+                let instruction = block.instructions[k];
                 k += 1;
-                if instruction->opcode != LIROpcode::Addi || !this.IsImmediateValue(instruction->uses[1], 0) { continue; }
-                if instruction->uses[0]->kind != LIROperandKind::Register { continue; }
-                let (target, source) = (this.VirtualIndex(instruction->defines[0]), this.VirtualIndex(instruction->uses[0]));
+                if instruction.opcode != LIROpcode::Addi || !this.IsImmediateValue(instruction.uses[1], 0) { continue; }
+                if instruction.uses[0].kind != LIROperandKind::Register { continue; }
+                let (target, source) = (this.VirtualIndex(instruction.defines[0]), this.VirtualIndex(instruction.uses[0]));
                 if target < 0 || source < 0 || target == source || target as usize >= count || source as usize >= count { continue; }
                 if uses[source as usize] != 1 || defines[source as usize] != 1 { continue; }
-                let definer = definers[source as usize];
-                if definer == null || definer->defines.Length() != 1 || !(this.IsPure(definer) || this.IsLoad(definer)) { continue; }
+                let Some(definer) = definers[source as usize] else { continue; };
+                if definer.defines.Length() != 1 || !(this.IsPure(definer) || this.IsLoad(definer)) { continue; }
 
-                let position = match block->instructions.Index(&definer) {
-                    Option<usize>::Some(position) => position,
-                    Option<usize>::None => continue
-                };
+                let Some(position) = block.IndexOf(definer) else { continue; };
 
                 let copy = k - 1;
                 if position >= copy { continue; }
                 let mut clean = true;
 
                 for j in (position + 1)..copy {
-                    let other = block->instructions[j];
+                    let other = block.instructions[j];
 
-                    for operand in other->uses {
+                    for operand in other.uses {
                         if this.VirtualIndex(operand) == target { clean = false; }
                     }
 
-                    for operand in other->defines {
+                    for operand in other.defines {
                         if this.VirtualIndex(operand) == target { clean = false; }
                     }
                 }
 
                 if !clean { continue; }
-                definer->defines[0] = instruction->defines[0];
-                block->instructions.RemoveAt(copy);
+                definer.defines[0] = instruction.defines[0];
+                block.instructions.RemoveAt(copy);
                 k -= 1;
                 uses[source as usize] = 0;
                 defines[source as usize] = 0;
@@ -727,26 +712,26 @@ class LIRLowerer {
         this.RemoveDeadInstructions(function, &mut uses);
     }
 
-    fn IsLoad(&this, instruction: *LIRInstruction) -> bool {
-        let opcode = instruction->opcode;
+    fn IsLoad(&this, instruction: &LIRInstruction) -> bool {
+        let opcode = instruction.opcode;
         opcode == LIROpcode::Lb || opcode == LIROpcode::Lbu || opcode == LIROpcode::Lh || opcode == LIROpcode::Lhu || opcode == LIROpcode::Lw
             || opcode == LIROpcode::Lui || opcode == LIROpcode::Auipc
     }
 
-    fn RemoveDeadInstructions(&mut this, function: *mut LIRFunction, uses: &mut Vector<u32>) {
+    fn RemoveDeadInstructions(&mut this, function: &mut LIRFunction, uses: &mut Vector<u32>) {
         let count = uses.Length();
         let mut changed = true;
 
         while changed {
             changed = false;
 
-            for block in function->blocks {
-                let mut kept = Vector<*mut LIRInstruction>();
+            for block in function.blocks {
+                let mut kept = Vector<&mut LIRInstruction>();
 
-                for instruction in block->instructions {
-                    let mut dead = this.IsPure(instruction) && !instruction->defines.Empty();
+                for instruction in block.instructions {
+                    let mut dead = this.IsPure(instruction) && !instruction.defines.Empty();
 
-                    for operand in instruction->defines {
+                    for operand in instruction.defines {
                         let index = this.VirtualIndex(operand);
                         if index < 0 || index as usize >= count || uses[index as usize] != 0 { dead = false; }
                     }
@@ -756,20 +741,20 @@ class LIRLowerer {
                         continue;
                     }
 
-                    for operand in instruction->uses {
+                    for operand in instruction.uses {
                         let index = this.VirtualIndex(operand);
                         if index >= 0 && (index as usize) < count { uses[index as usize] -= 1; }
                     } changed = true;
                 }
 
-                block->instructions = kept;
+                block.instructions = kept;
             }
         }
     }
 
-    fn HasPhis(&this, block: *MIRBlock) -> bool {
-        for instruction in block->instructions {
-            if instruction->kind == MIRInstructionKind::Phi {
+    fn HasPhis(&this, block: &MIRBlock) -> bool {
+        for instruction in block.instructions {
+            if instruction.kind == MIRInstructionKind::Phi {
                 return true;
             }
         }
@@ -777,30 +762,30 @@ class LIRLowerer {
         false
     }
 
-    fn EdgeTarget(&mut this, to: *MIRBlock, conditional: bool) -> *LIRBlock {
+    fn EdgeTarget(&mut this, to: &MIRBlock, conditional: bool) -> &LIRBlock {
         let target = this.blocks[to];
         if !this.HasPhis(to) { return target; }
         let current = this.builder.GetCurrentBlock();
 
         if !conditional {
-            this.edges.PushBack(LIRPhiEdge(this.block, to, current, current->instructions.Length()));
+            this.edges.PushBack(LIRPhiEdge(this.block.Unwrap(), to, current, current.instructions.Length()));
             return target;
         }
 
-        let split = this.builder.BuildBlock(this.block->name + ".to." + to->name);
-        this.edges.PushBack(LIRPhiEdge(this.block, to, split, 0));
+        let split = this.builder.BuildBlock(this.block.Unwrap().name + ".to." + to.name);
+        this.edges.PushBack(LIRPhiEdge(this.block.Unwrap(), to, split, 0));
         this.builder.SetCurrentBlock(split);
         this.EmitBranch(target);
         this.builder.SetCurrentBlock(current);
         split
     }
 
-    fn EmitParallelCopy(&mut this, destinations: &Vector<*LIROperand>, initial_sources: &Vector<*LIROperand>) {
+    fn EmitParallelCopy(&mut this, destinations: &Vector<&LIROperand>, initial_sources: &Vector<&LIROperand>) {
         let mut sources = initial_sources.Copy();
         let mut pending = Vector<usize>();
 
         for i in 0..destinations.Length() {
-            if destinations[i] != sources[i] {
+            if !SameObject(destinations[i], sources[i]) {
                 pending.PushBack(i);
             }
         }
@@ -812,7 +797,7 @@ class LIRLowerer {
                 let mut blocked = false;
 
                 for other in pending {
-                    if other != pending[k] && sources[other] == destinations[pending[k]] {
+                    if other != pending[k] && SameObject(sources[other], destinations[pending[k]]) {
                         blocked = true;
                     }
                 }
@@ -834,32 +819,31 @@ class LIRLowerer {
             this.EmitMove(temporary, saved);
 
             for other in pending {
-                if sources[other] == saved {
+                if SameObject(sources[other], saved) {
                     sources[other] = temporary;
                 }
             }
         }
     }
 
-    fn IsUndef(&this, value: *MIRValue) -> bool {
-        value->kind == MIRValueKind::Constant && (value as *MIRConstant)->kind == MIRConstantKind::Undef
+    fn IsUndef(&this, value: &MIRValue) -> bool {
+        value.kind == MIRValueKind::Constant && (value as &MIRConstant).kind == MIRConstantKind::Undef
     }
 
     fn LowerPhiCopies(&mut this) {
         for edge in this.edges {
             let mut scratch = LIRBlock("".ToString());
             this.builder.SetCurrentBlock(&mut scratch);
-            let mut destinations = Vector<*LIROperand>();
-            let mut sources = Vector<*LIROperand>();
+            let mut destinations = Vector<&LIROperand>();
+            let mut sources = Vector<&LIROperand>();
 
-            for instruction in edge.to->instructions {
-                if instruction->kind != MIRInstructionKind::Phi { continue; }
-                let phi = instruction as *MIRPhiInstruction;
-                let destination = this.values.Get(phi as *MIRValue, null);
-                if destination == null { continue; }
+            for instruction in edge.to.instructions {
+                if instruction.kind != MIRInstructionKind::Phi { continue; }
+                let phi = instruction as &MIRPhiInstruction;
+                let Some(destination) = this.values.Get(&(phi as &MIRValue)) else { continue; };
 
-                for incoming in phi->incomings {
-                    if incoming.block == edge.from {
+                for incoming in phi.incomings {
+                    if SameObject(incoming.block, edge.from) {
                         if this.IsUndef(incoming.value) { break; }
                         destinations.PushBack(destination);
                         sources.PushBack(this.EnsureRegister(this.LowerValue(incoming.value)));
@@ -871,131 +855,121 @@ class LIRLowerer {
             this.EmitParallelCopy(&destinations, &sources);
 
             for i in 0..scratch.instructions.Length() {
-                edge.block->instructions.Insert(edge.index + i, scratch.instructions[i]);
+                edge.block.instructions.Insert(edge.index + i, scratch.instructions[i]);
             }
         }
-
-        this.builder.SetCurrentBlock(null);
     }
 
-    fn LowerValue(&mut this, value: *MIRValue) -> *LIROperand {
-        if value == null {
-            return null;
-        }
-
-        match value->kind {
-            MIRValueKind::Constant => this.LowerConstant(value as *MIRConstant),
+    fn LowerValue(&mut this, value: &MIRValue) -> &LIROperand {
+        match value.kind {
+            MIRValueKind::Constant => this.LowerConstant(value as &MIRConstant),
             MIRValueKind::Instruction | MIRValueKind::Parameter => {
                 if !this.values.Contains(&value) {
-                    this.Unsupported("Using a value before its definition");
+                    return this.Unsupported("Using a value before its definition");
                 }
 
-                this.values.Get(&value, null)
+                this.values[value]
             },
-            MIRValueKind::DeclarationReference => this.builder.SymbolOperand((value as *MIRDeclarationReference)->declaration->name.Copy())
+            MIRValueKind::DeclarationReference => this.builder.SymbolOperand((value as &MIRDeclarationReference).declaration.name.Copy())
         }
     }
 
-    fn IsEmptyConstant(&this, value: *MIRValue) -> bool {
-        if value->kind != MIRValueKind::Constant { return false; }
-        let kind = (value as *MIRConstant)->kind;
+    fn IsEmptyConstant(&this, value: &MIRValue) -> bool {
+        if value.kind != MIRValueKind::Constant { return false; }
+        let kind = (value as &MIRConstant).kind;
         kind == MIRConstantKind::Null || kind == MIRConstantKind::Undef
     }
 
-    fn LowerConstant(&mut this, constant: *MIRConstant) -> *LIROperand {
-        match constant->kind {
-            MIRConstantKind::Integer => this.Immediate(this.TruncateValue((constant as *MIRConstantInteger)->value as HostSigned, this.IntegerWidth(constant->_type))),
-            MIRConstantKind::Null | MIRConstantKind::Undef if !this.IsAggregate(constant->_type) => this.Immediate(0),
+    fn LowerConstant(&mut this, constant: &MIRConstant) -> &LIROperand {
+        match constant.kind {
+            MIRConstantKind::Integer => this.Immediate(this.TruncateValue((constant as &MIRConstantInteger).value as HostSigned, this.IntegerWidth(constant._type))),
+            MIRConstantKind::Null | MIRConstantKind::Undef if !this.IsAggregate(constant._type) => this.Immediate(0),
             MIRConstantKind::Float => this.Unsupported("Floating point"),
             MIRConstantKind::Expression => {
                 let result = this.EvaluateConstant(constant);
                 if !result.valid { return this.Unsupported("This constant expression"); }
 
                 if result.symbol.Empty() {
-                    return this.Immediate(this.TruncateValue(result.value, this.IntegerWidth(constant->_type)));
+                    return this.Immediate(this.TruncateValue(result.value, this.IntegerWidth(constant._type)));
                 }
 
                 this.builder.MemoryOperand(this.EnsureRegister(this.builder.SymbolOperand(result.symbol.Copy())), result.value as i32)
             },
-            MIRConstantKind::String if constant->_type->kind == MIRTypeKind::Pointer => this.builder.SymbolOperand(this.LowerStringData(&(constant as *MIRConstantString)->value)),
+            MIRConstantKind::String if constant._type.kind == MIRTypeKind::Pointer => this.builder.SymbolOperand(this.LowerStringData(&(constant as &MIRConstantString).value)),
             _ => {
                 let name = ".Lconstant." + String::FromInteger(this.constant_index as HostUnsigned);
                 this.constant_index += 1;
-                this.LowerGlobal(name.Copy(), false, constant->_type, constant);
+                this.LowerGlobal(name.Copy(), false, constant._type, constant);
                 this.builder.SymbolOperand(name.Copy())
             }
         }
     }
 
-    fn LowerInstruction(&mut this, instruction: *MIRInstruction) -> *LIROperand {
-        match instruction->kind {
-            MIRInstructionKind::Alloca => this.LowerAllocaInstruction(instruction as *MIRAllocaInstruction),
-            MIRInstructionKind::Load => this.LowerLoadInstruction(instruction as *MIRLoadInstruction),
-            MIRInstructionKind::Store => this.LowerStoreInstruction(instruction as *MIRStoreInstruction),
+    fn LowerInstruction(&mut this, instruction: &MIRInstruction) -> Option<&LIROperand> {
+        match instruction.kind {
+            MIRInstructionKind::Alloca => Some(this.LowerAllocaInstruction(instruction as &MIRAllocaInstruction)),
+            MIRInstructionKind::Load => Some(this.LowerLoadInstruction(instruction as &MIRLoadInstruction)),
+            MIRInstructionKind::Store => this.LowerStoreInstruction(instruction as &MIRStoreInstruction),
             MIRInstructionKind::ArrayGEP => {
-                let gep = instruction as *MIRArrayGEPInstruction;
-                this.LowerArrayGEP(gep->pointer, gep->index)
+                let gep = instruction as &MIRArrayGEPInstruction;
+                this.LowerArrayGEP(gep.pointer, gep.index)
             },
             MIRInstructionKind::StructGEP => {
-                let gep = instruction as *MIRStructGEPInstruction;
-                this.LowerStructGEP(gep->pointer, gep->index)
+                let gep = instruction as &MIRStructGEPInstruction;
+                Some(this.LowerStructGEP(gep.pointer, gep.index))
             },
             MIRInstructionKind::Unary => {
-                let unary = instruction as *MIRUnaryInstruction;
-                this.LowerUnary(unary->kind, unary->operand, unary->_type)
+                let unary = instruction as &MIRUnaryInstruction;
+                this.LowerUnary(unary.kind, unary.operand, unary._type)
             },
             MIRInstructionKind::Binary => {
-                let binary = instruction as *MIRBinaryInstruction;
-                this.LowerBinary(binary->kind, binary->left, binary->right)
+                let binary = instruction as &MIRBinaryInstruction;
+                this.LowerBinary(binary.kind, binary.left, binary.right)
             },
-            MIRInstructionKind::Call => this.LowerCallInstruction(instruction as *MIRCallInstruction),
+            MIRInstructionKind::Call => this.LowerCallInstruction(instruction as &MIRCallInstruction),
             MIRInstructionKind::Cast => {
-                let cast = instruction as *MIRCastInstruction;
-                this.LowerCast(cast->kind, cast->value, cast->_type)
+                let cast = instruction as &MIRCastInstruction;
+                Some(this.LowerCast(cast.kind, cast.value, cast._type))
             },
-            MIRInstructionKind::Select => this.LowerSelectInstruction(instruction as *MIRSelectInstruction),
-            MIRInstructionKind::Phi => this.LowerPhiInstruction(instruction as *MIRPhiInstruction),
-            MIRInstructionKind::Assembly => this.LowerAssemblyInstruction(instruction as *MIRAssemblyInstruction),
+            MIRInstructionKind::Select => this.LowerSelectInstruction(instruction as &MIRSelectInstruction),
+            MIRInstructionKind::Phi => Some(this.LowerPhiInstruction(instruction as &MIRPhiInstruction)),
+            MIRInstructionKind::Assembly => this.LowerAssemblyInstruction(instruction as &MIRAssemblyInstruction),
             MIRInstructionKind::Terminator => {
-                this.LowerTerminator(instruction as *MIRTerminator);
-                null
+                this.LowerTerminator(instruction as &MIRTerminator);
+                None
             }
         }
     }
 
-    fn IntegerWidth(&this, _type: *MIRType) -> u32 {
-        if _type == null {
-            return 0;
-        }
-
-        match _type->kind {
-            MIRTypeKind::Integer => (_type as *MIRIntegerType)->width,
+    fn IntegerWidth(&this, _type: &MIRType) -> u32 {
+        match _type.kind {
+            MIRTypeKind::Integer => (_type as &MIRIntegerType).width,
             MIRTypeKind::Pointer | MIRTypeKind::Function => 32,
             _ => 0
         }
     }
 
-    fn IsAggregate(&this, _type: *MIRType) -> bool {
-        _type != null && (_type->kind == MIRTypeKind::Array || _type->kind == MIRTypeKind::Structure)
+    fn IsAggregate(&this, _type: &MIRType) -> bool {
+        (_type.kind == MIRTypeKind::Array || _type.kind == MIRTypeKind::Structure)
     }
 
-    fn AlignOf(&this, _type: *MIRType) -> u32 {
-        match _type->kind {
+    fn AlignOf(&this, _type: &MIRType) -> u32 {
+        match _type.kind {
             MIRTypeKind::Integer => {
-                let width = (_type as *MIRIntegerType)->width;
+                let width = (_type as &MIRIntegerType).width;
                 if width <= 8 { 1 } else { width / 8 }
             },
             MIRTypeKind::Float => {
-                let width = (_type as *MIRFloatType)->width;
+                let width = (_type as &MIRFloatType).width;
                 if width <= 8 { 1 } else { width / 8 }
             },
             MIRTypeKind::Pointer | MIRTypeKind::Function => 4,
-            MIRTypeKind::Array => this.AlignOf((_type as *MIRArrayType)->element),
-            MIRTypeKind::Structure if (_type as *MIRStructureType)->packed => 1,
+            MIRTypeKind::Array => this.AlignOf((_type as &MIRArrayType).element),
+            MIRTypeKind::Structure if (_type as &MIRStructureType).packed => 1,
             MIRTypeKind::Structure => {
                 let mut alignment: u32 = 1;
 
-                for field in (_type as *MIRStructureType)->fields {
+                for field in (_type as &MIRStructureType).fields {
                     let field_alignment = this.AlignOf(field);
 
                     if field_alignment > alignment {
@@ -1009,27 +983,27 @@ class LIRLowerer {
         }
     }
 
-    fn SizeOf(&this, _type: *MIRType) -> u32 {
-        match _type->kind {
+    fn SizeOf(&this, _type: &MIRType) -> u32 {
+        match _type.kind {
             MIRTypeKind::Integer => {
-                let width = (_type as *MIRIntegerType)->width;
+                let width = (_type as &MIRIntegerType).width;
                 if width <= 8 { 1 } else { width / 8 }
             },
             MIRTypeKind::Float => {
-                let width = (_type as *MIRFloatType)->width;
+                let width = (_type as &MIRFloatType).width;
                 if width <= 8 { 1 } else { width / 8 }
             },
             MIRTypeKind::Pointer | MIRTypeKind::Function => 4,
             MIRTypeKind::Array => {
-                let array = _type as *MIRArrayType;
-                this.SizeOf(array->element) * array->length as u32
+                let array = _type as &MIRArrayType;
+                this.SizeOf(array.element) * array.length as u32
             },
             MIRTypeKind::Structure => {
                 let mut size: u32 = 0;
-                let packed = (_type as *MIRStructureType)->packed;
+                let packed = (_type as &MIRStructureType).packed;
                 let alignment = this.AlignOf(_type);
 
-                for field in (_type as *MIRStructureType)->fields {
+                for field in (_type as &MIRStructureType).fields {
                     let field_alignment: u32 = if packed { 1 } else { this.AlignOf(field) };
                     size = this.AlignUp(size, field_alignment);
                     size += this.SizeOf(field);
@@ -1052,18 +1026,18 @@ class LIRLowerer {
         value
     }
 
-    fn FieldOffset(&this, _type: *MIRStructureType, index: u32) -> u32 {
+    fn FieldOffset(&this, _type: &MIRStructureType, index: u32) -> u32 {
         let mut offset: u32 = 0;
 
         for i in 0..index as usize {
-            let field = _type->fields[i];
-            let field_alignment: u32 = if _type->packed { 1 } else { this.AlignOf(field) };
+            let field = _type.fields[i];
+            let field_alignment: u32 = if _type.packed { 1 } else { this.AlignOf(field) };
             offset = this.AlignUp(offset, field_alignment);
             offset += this.SizeOf(field);
         }
 
-        if index as usize < _type->fields.Length() && !_type->packed {
-            offset = this.AlignUp(offset, this.AlignOf(_type->fields[index as usize]));
+        if index as usize < _type.fields.Length() && !_type.packed {
+            offset = this.AlignUp(offset, this.AlignOf(_type.fields[index as usize]));
         }
 
         offset
@@ -1099,53 +1073,54 @@ class LIRLowerer {
         result
     }
 
-    fn IsImmediate(&this, operand: *LIROperand) -> bool {
-        operand != null && operand->kind == LIROperandKind::Immediate
+    fn IsImmediate(&this, operand: &LIROperand) -> bool {
+        operand.kind == LIROperandKind::Immediate
     }
 
-    fn ImmediateValue(&this, operand: *LIROperand) -> HostSigned {
-        (operand as *LIRImmediateOperand)->value
+    fn ImmediateValue(&this, operand: &LIROperand) -> HostSigned {
+        (operand as &LIRImmediateOperand).value
     }
 
-    fn Immediate(&mut this, value: HostSigned) -> *LIROperand {
+    fn Immediate(&mut this, value: HostSigned) -> &LIROperand {
         this.builder.ImmediateOperand(value)
     }
 
-    fn Physical(&mut this, index: u8) -> *LIROperand {
+    fn Physical(&mut this, index: u8) -> &LIROperand {
         this.builder.PhysicalRegister(index)
     }
 
-    fn Zero(&mut this) -> *LIROperand {
+    fn Zero(&mut this) -> &LIROperand {
         this.Physical(LIR_ZERO)
     }
 
-    fn Emit(&mut this, opcode: LIROpcode, destination: *LIROperand, first: *LIROperand, second: *LIROperand) -> *mut LIRInstruction {
-        let mut defines = Vector<*LIROperand>();
-        if destination != null { defines.PushBack(destination); }
-        let mut uses = Vector<*LIROperand>();
-        if first != null { uses.PushBack(first); }
-        if second != null { uses.PushBack(second); }
-        let index = this.VirtualIndex(destination);
-        if index >= 0 && (index as usize) < this.zero_widths.Length() { this.zero_widths[index as usize] = 32; }
-        this.builder.BuildInstruction(opcode, defines, uses)
+    fn Emit(&mut this, opcode: LIROpcode, destination: Option<&LIROperand>, uses: &[&LIROperand]) -> &mut LIRInstruction {
+        let mut defines = Vector<&LIROperand>();
+
+        if let Some(operand) = destination {
+            defines.PushBack(operand);
+            let index = this.VirtualIndex(operand);
+            if index >= 0 && (index as usize) < this.zero_widths.Length() { this.zero_widths[index as usize] = 32; }
+        }
+
+        this.builder.BuildInstruction(opcode, defines, Vector<&LIROperand>(uses))
     }
 
-    fn EmitValue(&mut this, opcode: LIROpcode, first: *LIROperand, second: *LIROperand) -> *LIROperand {
+    fn EmitValue(&mut this, opcode: LIROpcode, uses: &[&LIROperand]) -> &LIROperand {
         let destination = this.builder.VirtualRegister();
-        this.Emit(opcode, destination, first, second);
+        this.Emit(opcode, Some(destination), uses);
         let width: u8 = match opcode {
             LIROpcode::Lbu => 8,
             LIROpcode::Lhu => 16,
             LIROpcode::Slt | LIROpcode::Slti | LIROpcode::Sltu | LIROpcode::Sltiu => 1,
-            LIROpcode::Andi if this.IsImmediate(second) => {
-                let bits = this.Log2(this.ImmediateValue(second) + 1);
+            LIROpcode::Andi if this.IsImmediate(uses[1]) => {
+                let bits = this.Log2(this.ImmediateValue(uses[1]) + 1);
                 if bits > 0 && bits < 32 { bits as u8 } else { 32 }
             },
             _ => 32
         };
 
         if width < 32 {
-            let index = destination->index as usize;
+            let index = destination.index as usize;
             while this.zero_widths.Length() <= index { this.zero_widths.PushBack(32); }
             this.zero_widths[index] = width;
         }
@@ -1153,53 +1128,49 @@ class LIRLowerer {
         destination
     }
 
-    fn KnownWidth(&this, operand: *LIROperand) -> u32 {
+    fn KnownWidth(&this, operand: &LIROperand) -> u32 {
         let index = this.VirtualIndex(operand);
         if index < 0 || index as usize >= this.zero_widths.Length() { return 32; }
         this.zero_widths[index as usize] as u32
     }
 
-    fn EmitMove(&mut this, destination: *LIROperand, source: *LIROperand) {
-        this.Emit(LIROpcode::Addi, destination, source, this.Immediate(0));
+    fn EmitMove(&mut this, destination: &LIROperand, source: &LIROperand) {
+        this.Emit(LIROpcode::Addi, Some(destination), &[source, this.Immediate(0)]);
     }
 
-    fn EmitBranch(&mut this, target: *LIRBlock) {
-        this.Emit(LIROpcode::B, null, this.builder.BlockOperand(target), null);
+    fn EmitBranch(&mut this, target: &LIRBlock) {
+        this.Emit(LIROpcode::B, None, &[this.builder.BlockOperand(target)]);
     }
 
-    fn EmitAddImmediate(&mut this, base: *LIROperand, value: HostSigned) -> *LIROperand {
+    fn EmitAddImmediate(&mut this, base: &LIROperand, value: HostSigned) -> &LIROperand {
         if value == 0 {
             base
         } else if this.FitsSigned16(value) {
-            this.EmitValue(LIROpcode::Addi, base, this.Immediate(value))
+            this.EmitValue(LIROpcode::Addi, &[base, this.Immediate(value)])
         } else {
-            this.EmitValue(LIROpcode::Add, base, this.EmitValue(LIROpcode::Li, this.Immediate(value), null))
+            this.EmitValue(LIROpcode::Add, &[base, this.EmitValue(LIROpcode::Li, &[this.Immediate(value)])])
         }
     }
 
-    fn EnsureRegister(&mut this, operand: *LIROperand) -> *LIROperand {
-        if operand == null {
-            return this.Zero();
-        }
-
-        match operand->kind {
+    fn EnsureRegister(&mut this, operand: &LIROperand) -> &LIROperand {
+        match operand.kind {
             LIROperandKind::Register => operand,
             LIROperandKind::Immediate => {
                 if this.ImmediateValue(operand) == 0 { return this.Zero(); }
-                this.EmitValue(LIROpcode::Li, operand, null)
+                this.EmitValue(LIROpcode::Li, &[operand])
             },
             LIROperandKind::Memory => {
-                let memory = operand as *LIRMemoryOperand;
-                this.EmitAddImmediate(this.EnsureRegister(memory->base), memory->offset as HostSigned)
+                let memory = operand as &LIRMemoryOperand;
+                this.EmitAddImmediate(this.EnsureRegister(memory.base), memory.offset as HostSigned)
             },
-            LIROperandKind::Symbol => this.EmitValue(LIROpcode::La, operand, null),
+            LIROperandKind::Symbol => this.EmitValue(LIROpcode::La, &[operand]),
             _ => this.Zero()
         }
     }
 
-    fn EnsureMemory(&mut this, operand: *LIROperand) -> *LIRMemoryOperand {
-        if operand != null && operand->kind == LIROperandKind::Memory {
-            operand as *LIRMemoryOperand
+    fn EnsureMemory(&mut this, operand: &LIROperand) -> &LIRMemoryOperand {
+        if operand.kind == LIROperandKind::Memory {
+            operand as &LIRMemoryOperand
         } else if this.IsImmediate(operand) {
             let value = this.ImmediateValue(operand);
             if this.FitsSigned16(value) { return this.builder.MemoryOperand(this.Zero(), value as i32); }
@@ -1210,80 +1181,80 @@ class LIRLowerer {
         }
     }
 
-    fn LegalMemory(&mut this, memory: *LIRMemoryOperand, size: u32) -> *LIRMemoryOperand {
-        if this.FitsSigned16(memory->offset as HostSigned) && this.FitsSigned16(memory->offset as HostSigned + size as HostSigned) {
+    fn LegalMemory(&mut this, memory: &LIRMemoryOperand, size: u32) -> &LIRMemoryOperand {
+        if this.FitsSigned16(memory.offset as HostSigned) && this.FitsSigned16(memory.offset as HostSigned + size as HostSigned) {
             return memory;
         }
 
         this.builder.MemoryOperand(this.EnsureRegister(memory), 0)
     }
 
-    fn ZeroExtend(&mut this, operand: *LIROperand, width: u32) -> *LIROperand {
+    fn ZeroExtend(&mut this, operand: &LIROperand, width: u32) -> &LIROperand {
         if this.IsImmediate(operand) { return this.Immediate(this.TruncateValue(this.ImmediateValue(operand), width)); }
         let register = this.EnsureRegister(operand);
         if width >= 32 || this.KnownWidth(register) <= width { return register; }
-        if width <= 16 { return this.EmitValue(LIROpcode::Andi, register, this.Immediate((1 as HostSigned << width as HostSigned) - 1)); }
+        if width <= 16 { return this.EmitValue(LIROpcode::Andi, &[register, this.Immediate((1 as HostSigned << width as HostSigned) - 1)]); }
         let shift = this.Immediate((32 - width) as HostSigned);
-        this.EmitValue(LIROpcode::Srli, this.EmitValue(LIROpcode::Slli, register, shift), shift)
+        this.EmitValue(LIROpcode::Srli, &[this.EmitValue(LIROpcode::Slli, &[register, shift]), shift])
     }
 
-    fn SignExtend(&mut this, operand: *LIROperand, width: u32) -> *LIROperand {
+    fn SignExtend(&mut this, operand: &LIROperand, width: u32) -> &LIROperand {
         if this.IsImmediate(operand) { return this.Immediate(this.SignExtendValue(this.ImmediateValue(operand), width)); }
         let register = this.EnsureRegister(operand);
         if width >= 32 { return register; }
         let shift = this.Immediate((32 - width) as HostSigned);
-        this.EmitValue(LIROpcode::Srai, this.EmitValue(LIROpcode::Slli, register, shift), shift)
+        this.EmitValue(LIROpcode::Srai, &[this.EmitValue(LIROpcode::Slli, &[register, shift]), shift])
     }
 
-    fn AllocateStack(&mut this, size: u32, alignment: u32) -> *LIRMemoryOperand {
+    fn AllocateStack(&mut this, size: u32, alignment: u32) -> &LIRMemoryOperand {
         let function = this.builder.GetCurrentFunction();
-        function->frame_size = this.AlignUp(function->frame_size + size, if alignment > 4 { 4 } else { alignment });
-        this.builder.MemoryOperand(this.Physical(LIR_FP), -(function->frame_size as i32))
+        function.frame_size = this.AlignUp(function.frame_size + size, if alignment > 4 { 4 } else { alignment });
+        this.builder.MemoryOperand(this.Physical(LIR_FP), -(function.frame_size as i32))
     }
 
-    fn MemoryAddress(&mut this, memory: *LIRMemoryOperand) -> *LIROperand {
+    fn MemoryAddress(&mut this, memory: &LIRMemoryOperand) -> &LIROperand {
         let address = this.builder.VirtualRegister();
-        let base = this.EnsureRegister(memory->base);
+        let base = this.EnsureRegister(memory.base);
 
-        if this.FitsSigned16(memory->offset as HostSigned) {
-            this.Emit(LIROpcode::Addi, address, base, this.Immediate(memory->offset as HostSigned));
+        if this.FitsSigned16(memory.offset as HostSigned) {
+            this.Emit(LIROpcode::Addi, Some(address), &[base, this.Immediate(memory.offset as HostSigned)]);
         } else {
-            this.Emit(LIROpcode::Add, address, base, this.EnsureRegister(this.Immediate(memory->offset as HostSigned)));
+            this.Emit(LIROpcode::Add, Some(address), &[base, this.EnsureRegister(this.Immediate(memory.offset as HostSigned))]);
         }
 
         address
     }
 
-    fn EmitWordLoop(&mut this, destination: *LIRMemoryOperand, source: *LIRMemoryOperand, size: u32) {
+    fn EmitWordLoop(&mut this, destination: &LIRMemoryOperand, source: Option<&LIRMemoryOperand>, size: u32) {
         let target = this.MemoryAddress(destination);
-        let from = if source != null { this.MemoryAddress(source) } else { null };
+        let from = match source { Some(memory) => Some(this.MemoryAddress(memory)), None => None };
         let end = this.EmitAddImmediate(target, size as HostSigned);
         let end_register = this.EnsureRegister(end);
-        let name = this.builder.GetCurrentBlock()->name.Copy();
+        let name = this.builder.GetCurrentBlock().name.Copy();
         let loop_block = this.builder.BuildBlock(name + ".copy");
         let exit_block = this.builder.BuildBlock(name + ".copied");
         this.EmitBranch(loop_block);
         this.builder.SetCurrentBlock(loop_block);
 
-        if from != null {
-            let value = this.EmitValue(LIROpcode::Lw, this.builder.MemoryOperand(from, 0), null);
-            this.Emit(LIROpcode::Sw, null, value, this.builder.MemoryOperand(target, 0));
-            this.Emit(LIROpcode::Addi, from, from, this.Immediate(4));
+        if let Some(register) = from {
+            let value = this.EmitValue(LIROpcode::Lw, &[this.builder.MemoryOperand(register, 0)]);
+            this.Emit(LIROpcode::Sw, None, &[value, this.builder.MemoryOperand(target, 0)]);
+            this.Emit(LIROpcode::Addi, Some(register), &[register, this.Immediate(4)]);
         } else {
-            this.Emit(LIROpcode::Sw, null, this.Zero(), this.builder.MemoryOperand(target, 0));
+            this.Emit(LIROpcode::Sw, None, &[this.Zero(), this.builder.MemoryOperand(target, 0)]);
         }
 
-        this.Emit(LIROpcode::Addi, target, target, this.Immediate(4));
+        this.Emit(LIROpcode::Addi, Some(target), &[target, this.Immediate(4)]);
         this.EmitCompareBranch(LIROpcode::Bne, target, end_register, loop_block);
         this.EmitBranch(exit_block);
         this.builder.SetCurrentBlock(exit_block);
     }
 
-    fn CopyMemory(&mut this, destination: *LIRMemoryOperand, source: *LIRMemoryOperand, size: u32, alignment: u32) {
+    fn CopyMemory(&mut this, destination: &LIRMemoryOperand, source: &LIRMemoryOperand, size: u32, alignment: u32) {
         let unit: u32 = if alignment >= 4 && size % 4 == 0 { 4 } else if alignment >= 2 && size % 2 == 0 { 2 } else { 1 };
 
         if unit == 4 && size >= 64 {
-            this.EmitWordLoop(destination, source, size);
+            this.EmitWordLoop(destination, Some(source), size);
             return;
         }
 
@@ -1294,17 +1265,17 @@ class LIRLowerer {
         let mut offset: u32 = 0;
 
         while offset < size {
-            let value = this.EmitValue(load, this.builder.MemoryOperand(legal_source->base, legal_source->offset + offset as i32), null);
-            this.Emit(store, null, value, this.builder.MemoryOperand(legal_destination->base, legal_destination->offset + offset as i32));
+            let value = this.EmitValue(load, &[this.builder.MemoryOperand(legal_source.base, legal_source.offset + offset as i32)]);
+            this.Emit(store, None, &[value, this.builder.MemoryOperand(legal_destination.base, legal_destination.offset + offset as i32)]);
             offset += unit;
         }
     }
 
-    fn ZeroMemory(&mut this, destination: *LIRMemoryOperand, size: u32, alignment: u32) {
+    fn ZeroMemory(&mut this, destination: &LIRMemoryOperand, size: u32, alignment: u32) {
         let unit: u32 = if alignment >= 4 && size % 4 == 0 { 4 } else if alignment >= 2 && size % 2 == 0 { 2 } else { 1 };
 
         if unit == 4 && size >= 64 {
-            this.EmitWordLoop(destination, null, size);
+            this.EmitWordLoop(destination, None, size);
             return;
         }
 
@@ -1313,7 +1284,7 @@ class LIRLowerer {
         let mut offset: u32 = 0;
 
         while offset < size {
-            this.Emit(store, null, this.Zero(), this.builder.MemoryOperand(legal_destination->base, legal_destination->offset + offset as i32));
+            this.Emit(store, None, &[this.Zero(), this.builder.MemoryOperand(legal_destination.base, legal_destination.offset + offset as i32)]);
             offset += unit;
         }
     }
@@ -1326,16 +1297,16 @@ class LIRLowerer {
         if size == 1 { LIROpcode::Sb } else if size == 2 { LIROpcode::Sh } else { LIROpcode::Sw }
     }
 
-    fn IsScalar(&this, _type: *MIRType) -> bool {
+    fn IsScalar(&this, _type: &MIRType) -> bool {
         let width = this.IntegerWidth(_type);
         width > 0 && width <= 32
     }
 
-    fn Words(&this, _type: *MIRType) -> u32 {
+    fn Words(&this, _type: &MIRType) -> u32 {
         if this.IsAggregate(_type) && this.SizeOf(_type) > 4 && this.SizeOf(_type) <= 8 { 2 } else { 1 }
     }
 
-    fn Extend(&mut this, operand: *LIROperand, _type: *MIRType, extension: MIRExtension) -> *LIROperand {
+    fn Extend(&mut this, operand: &LIROperand, _type: &MIRType, extension: MIRExtension) -> &LIROperand {
         let width = this.IntegerWidth(_type);
         if width == 0 || width >= 32 { return operand; }
 
@@ -1346,116 +1317,111 @@ class LIRLowerer {
         }
     }
 
-    fn LowerAllocaInstruction(&mut this, alloca: *MIRAllocaInstruction) -> *LIROperand {
-        this.AllocateStack(this.SizeOf(alloca->_type), this.AlignOf(alloca->_type))
+    fn LowerAllocaInstruction(&mut this, alloca: &MIRAllocaInstruction) -> &LIROperand {
+        this.AllocateStack(this.SizeOf(alloca._type), this.AlignOf(alloca._type))
     }
 
-    fn LoadBytes(&mut this, memory: *LIRMemoryOperand, size: u32) -> *LIROperand {
+    fn LoadBytes(&mut this, memory: &LIRMemoryOperand, size: u32) -> &LIROperand {
         let legal = this.LegalMemory(memory, size);
-        let mut result = this.EmitValue(LIROpcode::Lbu, this.builder.MemoryOperand(legal->base, legal->offset), null);
+        let mut result = this.EmitValue(LIROpcode::Lbu, &[this.builder.MemoryOperand(legal.base, legal.offset)]);
 
         for k in 1..size {
-            let byte = this.EmitValue(LIROpcode::Lbu, this.builder.MemoryOperand(legal->base, legal->offset + k as i32), null);
-            let shifted = this.EmitValue(LIROpcode::Slli, byte, this.Immediate((8 * k) as HostSigned));
-            result = this.EmitValue(LIROpcode::Or, result, shifted);
+            let byte = this.EmitValue(LIROpcode::Lbu, &[this.builder.MemoryOperand(legal.base, legal.offset + k as i32)]);
+            let shifted = this.EmitValue(LIROpcode::Slli, &[byte, this.Immediate((8 * k) as HostSigned)]);
+            result = this.EmitValue(LIROpcode::Or, &[result, shifted]);
         }
 
         result
     }
 
-    fn StoreBytes(&mut this, source: *LIROperand, memory: *LIRMemoryOperand, size: u32) {
+    fn StoreBytes(&mut this, source: &LIROperand, memory: &LIRMemoryOperand, size: u32) {
         let legal = this.LegalMemory(memory, size);
 
         for k in 0..size {
-            let byte = if k == 0 { source } else { this.EmitValue(LIROpcode::Srli, source, this.Immediate((8 * k) as HostSigned)) };
-            this.Emit(LIROpcode::Sb, null, byte, this.builder.MemoryOperand(legal->base, legal->offset + k as i32));
+            let byte = if k == 0 { source } else { this.EmitValue(LIROpcode::Srli, &[source, this.Immediate((8 * k) as HostSigned)]) };
+            this.Emit(LIROpcode::Sb, None, &[byte, this.builder.MemoryOperand(legal.base, legal.offset + k as i32)]);
         }
     }
 
-    fn LowerLoadInstruction(&mut this, load: *MIRLoadInstruction) -> *LIROperand {
-        let pointer = this.LowerValue(load->pointer);
-        if pointer == null { return null; }
-        let (size, natural_alignment) = (this.SizeOf(load->_type), this.AlignOf(load->_type));
+    fn LowerLoadInstruction(&mut this, load: &MIRLoadInstruction) -> &LIROperand {
+        let pointer = this.LowerValue(load.pointer);
+        let (size, natural_alignment) = (this.SizeOf(load._type), this.AlignOf(load._type));
         let mut alignment = natural_alignment;
-        if load->alignment != 0 && load->alignment < alignment { alignment = load->alignment; }
+        if load.alignment != 0 && load.alignment < alignment { alignment = load.alignment; }
 
-        if this.IsAggregate(load->_type) {
+        if this.IsAggregate(load._type) {
             let temporary = this.AllocateStack(size, natural_alignment);
             this.CopyMemory(temporary, this.EnsureMemory(pointer), size, alignment);
             return temporary;
-        } else if !this.IsScalar(load->_type) {
-            return this.Unsupported(if load->_type->kind == MIRTypeKind::Float { "Floating point" } else { "64-bit integer arithmetic" });
+        } else if !this.IsScalar(load._type) {
+            return this.Unsupported(if load._type.kind == MIRTypeKind::Float { "Floating point" } else { "64-bit integer arithmetic" });
         }
 
         if alignment < size {
             return this.LoadBytes(this.EnsureMemory(pointer), size);
         }
 
-        this.EmitValue(this.LoadOpcode(size), this.LegalMemory(this.EnsureMemory(pointer), size), null)
+        this.EmitValue(this.LoadOpcode(size), &[this.LegalMemory(this.EnsureMemory(pointer), size)])
     }
 
-    fn LowerStoreInstruction(&mut this, store: *MIRStoreInstruction) -> *LIROperand {
-        let _type = store->value->_type;
+    fn LowerStoreInstruction(&mut this, store: &MIRStoreInstruction) -> Option<&LIROperand> {
+        let _type = store.value._type;
         let (size, mut alignment) = (this.SizeOf(_type), this.AlignOf(_type));
-        if store->alignment != 0 && store->alignment < alignment { alignment = store->alignment; }
+        if store.alignment != 0 && store.alignment < alignment { alignment = store.alignment; }
 
-        if this.IsAggregate(_type) && this.IsEmptyConstant(store->value) {
-            let pointer = this.LowerValue(store->pointer);
-            if pointer == null { return null; }
+        if this.IsAggregate(_type) && this.IsEmptyConstant(store.value) {
+            let pointer = this.LowerValue(store.pointer);
             this.ZeroMemory(this.EnsureMemory(pointer), size, alignment);
-            return null;
+            return None;
         }
 
-        let value = this.LowerValue(store->value);
-        let pointer = this.LowerValue(store->pointer);
-        if value == null || pointer == null { return null; }
-
+        let value = this.LowerValue(store.value);
+        let pointer = this.LowerValue(store.pointer);
         if this.IsAggregate(_type) {
             this.CopyMemory(this.EnsureMemory(pointer), this.EnsureMemory(value), size, alignment);
-            return null;
+            return None;
         } else if !this.IsScalar(_type) {
-            return this.Unsupported(if _type->kind == MIRTypeKind::Float { "Floating point" } else { "64-bit integer arithmetic" });
+            return Some(this.Unsupported(if _type.kind == MIRTypeKind::Float { "Floating point" } else { "64-bit integer arithmetic" }));
         }
 
         let source = this.EnsureRegister(value);
 
         if alignment < size {
             this.StoreBytes(source, this.EnsureMemory(pointer), size);
-            return null;
+            return None;
         }
 
-        this.Emit(this.StoreOpcode(size), null, source, this.LegalMemory(this.EnsureMemory(pointer), size));
-        null
+        this.Emit(this.StoreOpcode(size), None, &[source, this.LegalMemory(this.EnsureMemory(pointer), size)]);
+        None
     }
 
-    fn LowerArrayGEP(&mut this, pointer_value: *MIRValue, index_value: *MIRValue) -> *LIROperand {
+    fn LowerArrayGEP(&mut this, pointer_value: &MIRValue, index_value: &MIRValue) -> Option<&LIROperand> {
         let pointer = this.LowerValue(pointer_value);
         let index = this.LowerValue(index_value);
-        if pointer == null || index == null { return null; }
-        let element_size = this.SizeOf((pointer_value->_type as *MIRPointerType)->pointee) as HostSigned;
+        let element_size = this.SizeOf((pointer_value._type as &MIRPointerType).pointee) as HostSigned;
         let base = this.EnsureMemory(pointer);
 
         if this.IsImmediate(index) {
-            return this.builder.MemoryOperand(base->base, (base->offset as HostSigned + this.ImmediateValue(index) * element_size) as i32);
+            return Some(this.builder.MemoryOperand(base.base, (base.offset as HostSigned + this.ImmediateValue(index) * element_size) as i32));
         } else if element_size == 0 {
-            return base;
+            return Some(base);
         }
 
-        this.builder.MemoryOperand(this.EmitValue(LIROpcode::Add, base->base, this.ScaledIndex(this.EnsureRegister(index), element_size)), base->offset)
+        Some(this.builder.MemoryOperand(this.EmitValue(LIROpcode::Add, &[base.base, this.ScaledIndex(this.EnsureRegister(index), element_size)]), base.offset))
     }
 
-    fn ScaledIndex(&mut this, index: *LIROperand, element_size: HostSigned) -> *LIROperand {
+    fn ScaledIndex(&mut this, index: &LIROperand, element_size: HostSigned) -> &LIROperand {
         let shift = this.Log2(element_size);
         if shift == 0 { return index; }
 
         for i in 0..this.scaled_indices.Length() {
-            if this.scaled_indices[i] == index && this.scaled_sizes[i] == element_size { return this.scaled_values[i]; }
+            if SameObject(this.scaled_indices[i], index) && this.scaled_sizes[i] == element_size { return this.scaled_values[i]; }
         }
 
         let scaled = if shift > 0 {
-            this.EmitValue(LIROpcode::Slli, index, this.Immediate(shift))
+            this.EmitValue(LIROpcode::Slli, &[index, this.Immediate(shift)])
         } else {
-            this.EmitValue(LIROpcode::Mul, index, this.EnsureRegister(this.Immediate(element_size)))
+            this.EmitValue(LIROpcode::Mul, &[index, this.EnsureRegister(this.Immediate(element_size))])
         };
 
         if this.scaled_indices.Length() < 16 {
@@ -1467,34 +1433,32 @@ class LIRLowerer {
         scaled
     }
 
-    fn LowerStructGEP(&mut this, pointer_value: *MIRValue, index: u32) -> *LIROperand {
+    fn LowerStructGEP(&mut this, pointer_value: &MIRValue, index: u32) -> &LIROperand {
         let pointer = this.LowerValue(pointer_value);
-        if pointer == null { return null; }
         let base = this.EnsureMemory(pointer);
-        let _type = (pointer_value->_type as *MIRPointerType)->pointee as *MIRStructureType;
-        this.builder.MemoryOperand(base->base, base->offset + this.FieldOffset(_type, index) as i32)
+        let _type = (pointer_value._type as &MIRPointerType).pointee as &MIRStructureType;
+        this.builder.MemoryOperand(base.base, base.offset + this.FieldOffset(_type, index) as i32)
     }
 
-    fn LowerUnary(&mut this, kind: MIRUnaryKind, operand_value: *MIRValue, _type: *MIRType) -> *LIROperand {
+    fn LowerUnary(&mut this, kind: MIRUnaryKind, operand_value: &MIRValue, _type: &MIRType) -> Option<&LIROperand> {
         if kind == MIRUnaryKind::FNeg || !this.IsScalar(_type) {
-            return this.Unsupported(if kind == MIRUnaryKind::FNeg { "Floating point" } else { "64-bit integer arithmetic" });
+            return Some(this.Unsupported(if kind == MIRUnaryKind::FNeg { "Floating point" } else { "64-bit integer arithmetic" }));
         }
 
         let operand = this.LowerValue(operand_value);
-        if operand == null { return null; }
         let width = this.IntegerWidth(_type);
 
         match kind {
             MIRUnaryKind::Neg => {
-                if this.IsImmediate(operand) { return this.Immediate(this.TruncateValue(-this.ImmediateValue(operand), width)); }
-                this.EmitValue(LIROpcode::Sub, this.Zero(), this.EnsureRegister(operand))
+                if this.IsImmediate(operand) { return Some(this.Immediate(this.TruncateValue(-this.ImmediateValue(operand), width))); }
+                Some(this.EmitValue(LIROpcode::Sub, &[this.Zero(), this.EnsureRegister(operand)]))
             },
             MIRUnaryKind::Not => {
-                if this.IsImmediate(operand) { return this.Immediate(this.TruncateValue(!this.ImmediateValue(operand), width)); }
-                if width <= 16 { return this.EmitValue(LIROpcode::Xori, this.EnsureRegister(operand), this.Immediate((1 as HostSigned << width as HostSigned) - 1)); }
-                this.EmitValue(LIROpcode::Subi, this.EmitValue(LIROpcode::Sub, this.Zero(), this.EnsureRegister(operand)), this.Immediate(1))
+                if this.IsImmediate(operand) { return Some(this.Immediate(this.TruncateValue(!this.ImmediateValue(operand), width))); }
+                if width <= 16 { return Some(this.EmitValue(LIROpcode::Xori, &[this.EnsureRegister(operand), this.Immediate((1 as HostSigned << width as HostSigned) - 1)])); }
+                Some(this.EmitValue(LIROpcode::Subi, &[this.EmitValue(LIROpcode::Sub, &[this.Zero(), this.EnsureRegister(operand)]), this.Immediate(1)]))
             },
-            _ => null
+            _ => None
         }
     }
 
@@ -1502,17 +1466,16 @@ class LIRLowerer {
         kind >= MIRBinaryKind::ICmpEq && kind <= MIRBinaryKind::ICmpUge
     }
 
-    fn LowerBinary(&mut this, kind: MIRBinaryKind, left_value: *MIRValue, right_value: *MIRValue) -> *LIROperand {
+    fn LowerBinary(&mut this, kind: MIRBinaryKind, left_value: &MIRValue, right_value: &MIRValue) -> Option<&LIROperand> {
         if (kind >= MIRBinaryKind::FAdd && kind <= MIRBinaryKind::FRem) || kind >= MIRBinaryKind::FCmpEq {
-            return this.Unsupported("Floating point");
-        } else if !this.IsScalar(left_value->_type) {
-            return this.Unsupported("64-bit integer arithmetic");
+            return Some(this.Unsupported("Floating point"));
+        } else if !this.IsScalar(left_value._type) {
+            return Some(this.Unsupported("64-bit integer arithmetic"));
         }
 
         let mut left = this.LowerValue(left_value);
         let mut right = this.LowerValue(right_value);
-        if left == null || right == null { return null; }
-        let width = this.IntegerWidth(left_value->_type);
+        let width = this.IntegerWidth(left_value._type);
 
         let commutative = kind == MIRBinaryKind::Add || kind == MIRBinaryKind::Mul || kind == MIRBinaryKind::And || kind == MIRBinaryKind::Or
             || kind == MIRBinaryKind::Xor || kind == MIRBinaryKind::ICmpEq || kind == MIRBinaryKind::ICmpNe;
@@ -1527,52 +1490,52 @@ class LIRLowerer {
 
         match kind {
             MIRBinaryKind::Add => {
-                if immediate && this.FitsSigned16(value) { return this.EmitValue(LIROpcode::Addi, this.EnsureRegister(left), right); }
-                this.EmitValue(LIROpcode::Add, this.EnsureRegister(left), this.EnsureRegister(right))
+                if immediate && this.FitsSigned16(value) { return Some(this.EmitValue(LIROpcode::Addi, &[this.EnsureRegister(left), right])); }
+                Some(this.EmitValue(LIROpcode::Add, &[this.EnsureRegister(left), this.EnsureRegister(right)]))
             },
             MIRBinaryKind::Sub => {
-                if immediate && this.FitsSigned16(value) { return this.EmitValue(LIROpcode::Subi, this.EnsureRegister(left), right); }
-                this.EmitValue(LIROpcode::Sub, this.EnsureRegister(left), this.EnsureRegister(right))
+                if immediate && this.FitsSigned16(value) { return Some(this.EmitValue(LIROpcode::Subi, &[this.EnsureRegister(left), right])); }
+                Some(this.EmitValue(LIROpcode::Sub, &[this.EnsureRegister(left), this.EnsureRegister(right)]))
             },
             MIRBinaryKind::Mul => {
                 let shift = if immediate { this.Log2(value) } else { -1 };
-                if shift >= 0 { return this.EmitValue(LIROpcode::Slli, this.EnsureRegister(left), this.Immediate(shift)); }
-                this.EmitValue(LIROpcode::Mul, this.EnsureRegister(left), this.EnsureRegister(right))
+                if shift >= 0 { return Some(this.EmitValue(LIROpcode::Slli, &[this.EnsureRegister(left), this.Immediate(shift)])); }
+                Some(this.EmitValue(LIROpcode::Mul, &[this.EnsureRegister(left), this.EnsureRegister(right)]))
             },
             MIRBinaryKind::SDiv | MIRBinaryKind::SRem => {
                 let opcode = if kind == MIRBinaryKind::SDiv { LIROpcode::Div } else { LIROpcode::Rem };
-                this.EmitValue(opcode, this.EnsureRegister(this.SignExtend(left, width)), this.EnsureRegister(this.SignExtend(right, width)))
+                Some(this.EmitValue(opcode, &[this.EnsureRegister(this.SignExtend(left, width)), this.EnsureRegister(this.SignExtend(right, width))]))
             },
             MIRBinaryKind::UDiv | MIRBinaryKind::URem => {
                 let opcode = if kind == MIRBinaryKind::UDiv { LIROpcode::Divu } else { LIROpcode::Remu };
-                this.EmitValue(opcode, this.EnsureRegister(this.ZeroExtend(left, width)), this.EnsureRegister(this.ZeroExtend(right, width)))
+                Some(this.EmitValue(opcode, &[this.EnsureRegister(this.ZeroExtend(left, width)), this.EnsureRegister(this.ZeroExtend(right, width))]))
             },
             MIRBinaryKind::And | MIRBinaryKind::Or | MIRBinaryKind::Xor => {
                 let register_opcode = if kind == MIRBinaryKind::And { LIROpcode::And } else if kind == MIRBinaryKind::Or { LIROpcode::Or } else { LIROpcode::Xor };
                 let immediate_opcode = if kind == MIRBinaryKind::And { LIROpcode::Andi } else if kind == MIRBinaryKind::Or { LIROpcode::Ori } else { LIROpcode::Xori };
-                if immediate && this.FitsUnsigned16(value) { return this.EmitValue(immediate_opcode, this.EnsureRegister(left), right); }
-                this.EmitValue(register_opcode, this.EnsureRegister(left), this.EnsureRegister(right))
+                if immediate && this.FitsUnsigned16(value) { return Some(this.EmitValue(immediate_opcode, &[this.EnsureRegister(left), right])); }
+                Some(this.EmitValue(register_opcode, &[this.EnsureRegister(left), this.EnsureRegister(right)]))
             },
             MIRBinaryKind::Shl => {
-                if immediate { return this.EmitValue(LIROpcode::Slli, this.EnsureRegister(left), this.Immediate(value & 31)); }
-                this.EmitValue(LIROpcode::Sll, this.EnsureRegister(left), this.EnsureRegister(right))
+                if immediate { return Some(this.EmitValue(LIROpcode::Slli, &[this.EnsureRegister(left), this.Immediate(value & 31)])); }
+                Some(this.EmitValue(LIROpcode::Sll, &[this.EnsureRegister(left), this.EnsureRegister(right)]))
             },
             MIRBinaryKind::LShr => {
                 let extended = this.EnsureRegister(this.ZeroExtend(left, width));
-                if immediate { return this.EmitValue(LIROpcode::Srli, extended, this.Immediate(value & 31)); }
-                this.EmitValue(LIROpcode::Srl, extended, this.EnsureRegister(right))
+                if immediate { return Some(this.EmitValue(LIROpcode::Srli, &[extended, this.Immediate(value & 31)])); }
+                Some(this.EmitValue(LIROpcode::Srl, &[extended, this.EnsureRegister(right)]))
             },
             MIRBinaryKind::AShr => {
                 let extended = this.EnsureRegister(this.SignExtend(left, width));
-                if immediate { return this.EmitValue(LIROpcode::Srai, extended, this.Immediate(value & 31)); }
-                this.EmitValue(LIROpcode::Sra, extended, this.EnsureRegister(right))
+                if immediate { return Some(this.EmitValue(LIROpcode::Srai, &[extended, this.Immediate(value & 31)])); }
+                Some(this.EmitValue(LIROpcode::Sra, &[extended, this.EnsureRegister(right)]))
             },
-            _ if this.IsComparison(kind) => this.LowerComparison(kind, left, right, width),
-            _ => null
+            _ if this.IsComparison(kind) => Some(this.LowerComparison(kind, left, right, width)),
+            _ => None
         }
     }
 
-    fn LowerComparison(&mut this, kind: MIRBinaryKind, left_operand: *LIROperand, right_operand: *LIROperand, width: u32) -> *LIROperand {
+    fn LowerComparison(&mut this, kind: MIRBinaryKind, left_operand: &LIROperand, right_operand: &LIROperand, width: u32) -> &LIROperand {
         let signed = kind == MIRBinaryKind::ICmpSlt || kind == MIRBinaryKind::ICmpSgt || kind == MIRBinaryKind::ICmpSle || kind == MIRBinaryKind::ICmpSge;
         let left = if signed { this.SignExtend(left_operand, width) } else { this.ZeroExtend(left_operand, width) };
         let right = if signed { this.SignExtend(right_operand, width) } else { this.ZeroExtend(right_operand, width) };
@@ -1584,54 +1547,54 @@ class LIRLowerer {
                 let mut difference = this.EnsureRegister(left);
 
                 if !immediate {
-                    difference = this.EmitValue(LIROpcode::Xor, difference, right);
+                    difference = this.EmitValue(LIROpcode::Xor, &[difference, right]);
                 } else if value != 0 && this.FitsUnsigned16(value) {
-                    difference = this.EmitValue(LIROpcode::Xori, difference, right);
+                    difference = this.EmitValue(LIROpcode::Xori, &[difference, right]);
                 } else if value != 0 {
-                    difference = this.EmitValue(LIROpcode::Xor, difference, this.EnsureRegister(right));
+                    difference = this.EmitValue(LIROpcode::Xor, &[difference, this.EnsureRegister(right)]);
                 }
 
-                if kind == MIRBinaryKind::ICmpEq { return this.EmitValue(LIROpcode::Sltiu, difference, this.Immediate(1)); }
-                this.EmitValue(LIROpcode::Sltu, this.Zero(), difference)
+                if kind == MIRBinaryKind::ICmpEq { return this.EmitValue(LIROpcode::Sltiu, &[difference, this.Immediate(1)]); }
+                this.EmitValue(LIROpcode::Sltu, &[this.Zero(), difference])
             },
             MIRBinaryKind::ICmpSlt | MIRBinaryKind::ICmpSge => {
-                let result = if immediate && this.FitsSigned16(value) { this.EmitValue(LIROpcode::Slti, this.EnsureRegister(left), right) } else { this.EmitValue(LIROpcode::Slt, this.EnsureRegister(left), this.EnsureRegister(right)) };
-                if kind == MIRBinaryKind::ICmpSlt { result } else { this.EmitValue(LIROpcode::Xori, result, this.Immediate(1)) }
+                let result = if immediate && this.FitsSigned16(value) { this.EmitValue(LIROpcode::Slti, &[this.EnsureRegister(left), right]) } else { this.EmitValue(LIROpcode::Slt, &[this.EnsureRegister(left), this.EnsureRegister(right)]) };
+                if kind == MIRBinaryKind::ICmpSlt { result } else { this.EmitValue(LIROpcode::Xori, &[result, this.Immediate(1)]) }
             },
             MIRBinaryKind::ICmpUlt | MIRBinaryKind::ICmpUge => {
-                let result = if immediate && this.FitsUnsigned16(value) { this.EmitValue(LIROpcode::Sltiu, this.EnsureRegister(left), right) } else { this.EmitValue(LIROpcode::Sltu, this.EnsureRegister(left), this.EnsureRegister(right)) };
-                if kind == MIRBinaryKind::ICmpUlt { result } else { this.EmitValue(LIROpcode::Xori, result, this.Immediate(1)) }
+                let result = if immediate && this.FitsUnsigned16(value) { this.EmitValue(LIROpcode::Sltiu, &[this.EnsureRegister(left), right]) } else { this.EmitValue(LIROpcode::Sltu, &[this.EnsureRegister(left), this.EnsureRegister(right)]) };
+                if kind == MIRBinaryKind::ICmpUlt { result } else { this.EmitValue(LIROpcode::Xori, &[result, this.Immediate(1)]) }
             },
             _ => {
                 let opcode = if signed { LIROpcode::Slt } else { LIROpcode::Sltu };
-                let result = this.EmitValue(opcode, this.EnsureRegister(right), this.EnsureRegister(left));
+                let result = this.EmitValue(opcode, &[this.EnsureRegister(right), this.EnsureRegister(left)]);
                 let strict = kind == MIRBinaryKind::ICmpSgt || kind == MIRBinaryKind::ICmpUgt;
-                if strict { result } else { this.EmitValue(LIROpcode::Xori, result, this.Immediate(1)) }
+                if strict { result } else { this.EmitValue(LIROpcode::Xori, &[result, this.Immediate(1)]) }
             }
         }
     }
 
-    fn IsBoolean(&this, value: *MIRValue, depth: u32) -> bool {
-        if value->kind == MIRValueKind::Constant { return true; }
-        if value->kind != MIRValueKind::Instruction || depth > 4 { return false; }
-        let instruction = value as *MIRInstruction;
+    fn IsBoolean(&this, value: &MIRValue, depth: u32) -> bool {
+        if value.kind == MIRValueKind::Constant { return true; }
+        if value.kind != MIRValueKind::Instruction || depth > 4 { return false; }
+        let instruction = value as &MIRInstruction;
 
-        match instruction->kind {
+        match instruction.kind {
             MIRInstructionKind::Binary => {
-                let binary = instruction as *MIRBinaryInstruction;
-                if this.IsComparison(binary->kind) { return true; }
-                let logical = binary->kind == MIRBinaryKind::And || binary->kind == MIRBinaryKind::Or || binary->kind == MIRBinaryKind::Xor;
-                logical && this.IsBoolean(binary->left, depth + 1) && this.IsBoolean(binary->right, depth + 1)
+                let binary = instruction as &MIRBinaryInstruction;
+                if this.IsComparison(binary.kind) { return true; }
+                let logical = binary.kind == MIRBinaryKind::And || binary.kind == MIRBinaryKind::Or || binary.kind == MIRBinaryKind::Xor;
+                logical && this.IsBoolean(binary.left, depth + 1) && this.IsBoolean(binary.right, depth + 1)
             },
-            MIRInstructionKind::Load => value->_type->kind == MIRTypeKind::Integer && (value->_type as *MIRIntegerType)->width == 1,
+            MIRInstructionKind::Load => value._type.kind == MIRTypeKind::Integer && (value._type as &MIRIntegerType).width == 1,
             MIRInstructionKind::Call => true,
             MIRInstructionKind::Select => {
-                let select = instruction as *MIRSelectInstruction;
-                this.IsBoolean(select->then_value, depth + 1) && this.IsBoolean(select->else_value, depth + 1)
+                let select = instruction as &MIRSelectInstruction;
+                this.IsBoolean(select.then_value, depth + 1) && this.IsBoolean(select.else_value, depth + 1)
             },
             MIRInstructionKind::Phi => {
-                for incoming in (instruction as *MIRPhiInstruction)->incomings {
-                    if incoming.value != value && !this.IsBoolean(incoming.value, depth + 1) { return false; }
+                for incoming in (instruction as &MIRPhiInstruction).incomings {
+                    if !SameObject(incoming.value, value) && !this.IsBoolean(incoming.value, depth + 1) { return false; }
                 }
 
                 true
@@ -1640,34 +1603,34 @@ class LIRLowerer {
         }
     }
 
-    fn LowerCondition(&mut this, value: *MIRValue) -> *LIROperand {
+    fn LowerCondition(&mut this, value: &MIRValue) -> &LIROperand {
         let condition = this.LowerValue(value);
-        if condition == null || this.IsImmediate(condition) { return condition; }
+        if this.IsImmediate(condition) { return condition; }
         if this.IsBoolean(value, 0) { return condition; }
-        this.EmitValue(LIROpcode::Andi, this.EnsureRegister(condition), this.Immediate(1))
+        this.EmitValue(LIROpcode::Andi, &[this.EnsureRegister(condition), this.Immediate(1)])
     }
 
-    fn LowerCallInstruction(&mut this, call: *MIRCallInstruction) -> *LIROperand {
+    fn LowerCallInstruction(&mut this, call: &MIRCallInstruction) -> Option<&LIROperand> {
         let function = this.builder.GetCurrentFunction();
-        let mut sources = Vector<*LIROperand>();
+        let mut sources = Vector<&LIROperand>();
         let mut stack: usize = 0;
 
-        for i in 0..call->arguments.Length() {
-            let argument = call->arguments[i];
+        for i in 0..call.arguments.Length() {
+            let argument = call.arguments[i];
 
-            if !this.IsScalar(argument->_type) && !this.IsAggregate(argument->_type) {
-                return this.Unsupported(if argument->_type->kind == MIRTypeKind::Float { "Floating point" } else { "64-bit integer arithmetic" });
+            if !this.IsScalar(argument._type) && !this.IsAggregate(argument._type) {
+                return Some(this.Unsupported(if argument._type.kind == MIRTypeKind::Float { "Floating point" } else { "64-bit integer arithmetic" }));
             }
 
-            let mut pieces = Vector<*LIROperand>();
+            let mut pieces = Vector<&LIROperand>();
 
-            if this.Words(argument->_type) == 2 {
+            if this.Words(argument._type) == 2 {
                 let memory = this.LegalMemory(this.EnsureMemory(this.LowerValue(argument)), 8);
-                pieces.PushBack(this.EmitValue(LIROpcode::Lw, memory, null));
-                pieces.PushBack(this.EmitValue(LIROpcode::Lw, this.builder.MemoryOperand(memory->base, memory->offset + 4), null));
+                pieces.PushBack(this.EmitValue(LIROpcode::Lw, &[memory]));
+                pieces.PushBack(this.EmitValue(LIROpcode::Lw, &[this.builder.MemoryOperand(memory.base, memory.offset + 4)]));
             } else {
                 let mut source = this.LowerValue(argument);
-                if i < call->attributes.Length() { source = this.Extend(source, argument->_type, call->attributes[i].extension); }
+                if i < call.attributes.Length() { source = this.Extend(source, argument._type, call.attributes[i].extension); }
                 pieces.PushBack(this.EnsureRegister(source));
             }
 
@@ -1676,23 +1639,18 @@ class LIRLowerer {
                     sources.PushBack(piece);
                 } else {
                     let offset = (stack * 4) as u32;
-                    this.Emit(LIROpcode::Sw, null, piece, this.builder.MemoryOperand(this.Physical(LIR_SP), offset as i32));
-                    if offset + 4 > function->outgoing_size { function->outgoing_size = offset + 4; }
+                    this.Emit(LIROpcode::Sw, None, &[piece, this.builder.MemoryOperand(this.Physical(LIR_SP), offset as i32)]);
+                    if offset + 4 > function.outgoing_size { function.outgoing_size = offset + 4; }
                     stack += 1;
                 }
             }
         }
 
-        let mut callee: *LIROperand = null;
-        let mut opcode = LIROpcode::Blr;
+        let direct = call.callee.kind == MIRValueKind::DeclarationReference && (call.callee as &MIRDeclarationReference).declaration.kind == MIRDeclarationKind::Function;
+        let target = this.LowerValue(call.callee);
+        let (callee, opcode) = if direct { (target, LIROpcode::Bl) } else { (this.EnsureRegister(target), LIROpcode::Blr) };
 
-        if call->callee->kind == MIRValueKind::DeclarationReference && (call->callee as *MIRDeclarationReference)->declaration->kind == MIRDeclarationKind::Function {
-            (callee, opcode) = (this.LowerValue(call->callee), LIROpcode::Bl);
-        } else {
-            callee = this.EnsureRegister(this.LowerValue(call->callee));
-        }
-
-        let mut arguments = Vector<*LIROperand>();
+        let mut arguments = Vector<&LIROperand>();
 
         for i in 0..sources.Length() {
             let register = this.Physical(LIR_A0 + (i as u8));
@@ -1700,90 +1658,87 @@ class LIRLowerer {
             arguments.PushBack(register);
         }
 
-        let mut clobbers = Vector<*LIROperand>();
+        let mut clobbers = Vector<&LIROperand>();
 
         for i in LIR_T0..(LIR_A7 + 1) {
             clobbers.PushBack(this.Physical(i));
         }
 
-        let instruction = this.Emit(opcode, null, callee, null);
-        instruction->implicit_uses = arguments;
-        instruction->implicit_defines = clobbers;
-        function->has_calls = true;
+        let instruction = this.Emit(opcode, None, &[callee]);
+        instruction.implicit_uses = arguments;
+        instruction.implicit_defines = clobbers;
+        function.has_calls = true;
 
-        if call->_type == null || call->_type->kind == MIRTypeKind::Void {
-            return null;
-        } else if this.Words(call->_type) == 2 {
+        if call._type.kind == MIRTypeKind::Void {
+            return None;
+        } else if this.Words(call._type) == 2 {
             let (low, high) = (this.builder.VirtualRegister(), this.builder.VirtualRegister());
             this.EmitMove(low, this.Physical(LIR_A0));
             this.EmitMove(high, this.Physical(LIR_A0 + 1));
             let temporary = this.LegalMemory(this.AllocateStack(8, 4), 8);
-            this.Emit(LIROpcode::Sw, null, low, temporary);
-            this.Emit(LIROpcode::Sw, null, high, this.builder.MemoryOperand(temporary->base, temporary->offset + 4));
-            return temporary;
-        } else if !this.IsScalar(call->_type) {
-            return this.Unsupported(if call->_type->kind == MIRTypeKind::Float { "Floating point" } else { "Returning this type by value" });
+            this.Emit(LIROpcode::Sw, None, &[low, temporary]);
+            this.Emit(LIROpcode::Sw, None, &[high, this.builder.MemoryOperand(temporary.base, temporary.offset + 4)]);
+            return Some(temporary);
+        } else if !this.IsScalar(call._type) {
+            return Some(this.Unsupported(if call._type.kind == MIRTypeKind::Float { "Floating point" } else { "Returning this type by value" }));
         }
 
         let result = this.builder.VirtualRegister();
         this.EmitMove(result, this.Physical(LIR_A0));
-        result
+        Some(result)
     }
 
-    fn LowerCast(&mut this, kind: MIRCastKind, value_value: *MIRValue, _type: *MIRType) -> *LIROperand {
+    fn LowerCast(&mut this, kind: MIRCastKind, value_value: &MIRValue, _type: &MIRType) -> &LIROperand {
         if kind != MIRCastKind::Trunc && kind != MIRCastKind::ZExt && kind != MIRCastKind::SExt && kind != MIRCastKind::PtrToInt && kind != MIRCastKind::IntToPtr && kind != MIRCastKind::Bitcast {
             return this.Unsupported("Floating point");
-        } else if kind != MIRCastKind::Bitcast && kind != MIRCastKind::Trunc && (!this.IsScalar(value_value->_type) || !this.IsScalar(_type)) {
+        } else if kind != MIRCastKind::Bitcast && kind != MIRCastKind::Trunc && (!this.IsScalar(value_value._type) || !this.IsScalar(_type)) {
             return this.Unsupported("64-bit integer arithmetic");
         }
 
         let value = this.LowerValue(value_value);
-        if value == null { return null; }
 
         match kind {
             MIRCastKind::Trunc => {
                 if this.IsImmediate(value) { return this.Immediate(this.TruncateValue(this.ImmediateValue(value), this.IntegerWidth(_type))); }
                 value
             },
-            MIRCastKind::ZExt => this.ZeroExtend(value, this.IntegerWidth(value_value->_type)),
-            MIRCastKind::SExt => this.SignExtend(value, this.IntegerWidth(value_value->_type)),
+            MIRCastKind::ZExt => this.ZeroExtend(value, this.IntegerWidth(value_value._type)),
+            MIRCastKind::SExt => this.SignExtend(value, this.IntegerWidth(value_value._type)),
             _ => value
         }
     }
 
-    fn LowerSelectInstruction(&mut this, select: *MIRSelectInstruction) -> *LIROperand {
-        let condition = this.LowerCondition(select->condition);
-        let then_value = this.LowerValue(select->then_value);
-        let else_value = this.LowerValue(select->else_value);
-        if condition == null || then_value == null || else_value == null { return null; }
-
+    fn LowerSelectInstruction(&mut this, select: &MIRSelectInstruction) -> Option<&LIROperand> {
+        let condition = this.LowerCondition(select.condition);
+        let then_value = this.LowerValue(select.then_value);
+        let else_value = this.LowerValue(select.else_value);
         if this.IsImmediate(condition) {
-            return if this.ImmediateValue(condition) != 0 { then_value } else { else_value };
+            return if this.ImmediateValue(condition) != 0 { Some(then_value) } else { Some(else_value) };
         }
 
         let else_register = this.EnsureRegister(else_value);
-        let mask = this.EmitValue(LIROpcode::Sub, this.Zero(), condition);
-        let difference = this.EmitValue(LIROpcode::Xor, this.EnsureRegister(then_value), else_register);
-        this.EmitValue(LIROpcode::Xor, else_register, this.EmitValue(LIROpcode::And, difference, mask))
+        let mask = this.EmitValue(LIROpcode::Sub, &[this.Zero(), condition]);
+        let difference = this.EmitValue(LIROpcode::Xor, &[this.EnsureRegister(then_value), else_register]);
+        Some(this.EmitValue(LIROpcode::Xor, &[else_register, this.EmitValue(LIROpcode::And, &[difference, mask])]))
     }
 
-    fn LowerPhiInstruction(&mut this, phi: *MIRPhiInstruction) -> *LIROperand {
-        if !this.IsScalar(phi->_type) && !this.IsAggregate(phi->_type) {
-            return this.Unsupported(if phi->_type->kind == MIRTypeKind::Float { "Floating point" } else { "64-bit integer arithmetic" });
+    fn LowerPhiInstruction(&mut this, phi: &MIRPhiInstruction) -> &LIROperand {
+        if !this.IsScalar(phi._type) && !this.IsAggregate(phi._type) {
+            return this.Unsupported(if phi._type.kind == MIRTypeKind::Float { "Floating point" } else { "64-bit integer arithmetic" });
         }
 
         this.builder.VirtualRegister()
     }
 
-    fn PhysicalRegisterByName(&mut this, name: &String) -> *LIROperand {
+    fn PhysicalRegisterByName(&mut this, name: &String) -> Option<&LIROperand> {
         let index = LIRRegisterIndex(name);
 
         if index < 0 {
             Logger::Log("Unknown register '" + name + "' in inline assembly.", LogSeverity::Error);
-            return null;
+            return None;
         }
 
-        this.Physical(index as u8)
+        Some(this.Physical(index as u8))
     }
 
     fn AssemblyError(&mut this, line: &String, message: &String) {
@@ -1820,29 +1775,29 @@ class LIRLowerer {
         true
     }
 
-    fn AssemblyRegister(&mut this, line: &String, text: &String) -> *LIROperand {
+    fn AssemblyRegister(&mut this, line: &String, text: &String) -> Option<&LIROperand> {
         let index = LIRRegisterIndex(text);
 
         if index < 0 {
             this.AssemblyError(line, "Expected a register, found '" + text + "'");
-            return null;
+            return None;
         }
 
-        this.Physical(index as u8)
+        Some(this.Physical(index as u8))
     }
 
-    fn AssemblyImmediate(&mut this, line: &String, text: &String) -> *LIROperand {
+    fn AssemblyImmediate(&mut this, line: &String, text: &String) -> Option<&LIROperand> {
         let mut value: u32 = 0;
 
         if !this.AssemblyNumber(text, &mut value) {
             this.AssemblyError(line, "Expected an integer, found '" + text + "'");
-            return null;
+            return None;
         }
 
-        this.Immediate(value as i32 as HostSigned)
+        Some(this.Immediate(value as i32 as HostSigned))
     }
 
-    fn AssemblySymbol(&mut this, line: &String, text: &String) -> *LIROperand {
+    fn AssemblySymbol(&mut this, line: &String, text: &String) -> Option<&LIROperand> {
         let mut valid = !text.Empty() && !(text[0] >= '0' && text[0] <= '9');
 
         for character in text {
@@ -1853,19 +1808,19 @@ class LIRLowerer {
 
         if !valid {
             this.AssemblyError(line, "Expected a symbol, found '" + text + "'");
-            return null;
+            return None;
         }
 
-        this.builder.SymbolOperand(text.Copy())
+        Some(this.builder.SymbolOperand(text.Copy()))
     }
 
-    fn AssemblyValue(&mut this, line: &String, text: &String) -> *LIROperand {
+    fn AssemblyValue(&mut this, line: &String, text: &String) -> Option<&LIROperand> {
         let mut value: u32 = 0;
-        if this.AssemblyNumber(text, &mut value) { return this.Immediate(value as i32 as HostSigned); }
+        if this.AssemblyNumber(text, &mut value) { return Some(this.Immediate(value as i32 as HostSigned)); }
         this.AssemblySymbol(line, text)
     }
 
-    fn AssemblyMemory(&mut this, line: &String, text: &String) -> *LIROperand {
+    fn AssemblyMemory(&mut this, line: &String, text: &String) -> Option<&LIROperand> {
         let mut open = text.Length();
 
         for i in 0..text.Length() {
@@ -1877,7 +1832,7 @@ class LIRLowerer {
 
         if open == text.Length() || !text.EndsWith(')') {
             this.AssemblyError(line, "Expected 'offset(register)', found '" + text + "'");
-            return null;
+            return None;
         }
 
         let base = this.AssemblyRegister(line, text.SubString(open + 1, text.Length() - open - 2).Strip());
@@ -1886,31 +1841,30 @@ class LIRLowerer {
 
         if !offset_text.Empty() && !this.AssemblyNumber(&offset_text, &mut offset) {
             this.AssemblyError(line, "Expected an integer offset, found '" + offset_text + "'");
-            return null;
+            return None;
         }
 
-        if base == null { return null; }
-        this.builder.MemoryOperand(base, offset as i32)
+        Some(this.builder.MemoryOperand(base?, offset as i32))
     }
 
-    fn AssemblyCSR(&mut this, line: &String, text: &String) -> *LIROperand {
+    fn AssemblyCSR(&mut this, line: &String, text: &String) -> Option<&LIROperand> {
         let number = LIRCSRIndex(text);
-        if number >= 0 { return this.Immediate(number as HostSigned); }
+        if number >= 0 { return Some(this.Immediate(number as HostSigned)); }
         this.AssemblyImmediate(line, text)
     }
 
-    fn AssemblyCSRImmediate(&mut this, line: &String, text: &String) -> *LIROperand {
-        let operand = this.AssemblyImmediate(line, text);
+    fn AssemblyCSRImmediate(&mut this, line: &String, text: &String) -> Option<&LIROperand> {
+        let operand = this.AssemblyImmediate(line, text)?;
 
-        if operand != null && (this.ImmediateValue(operand) < 0 || this.ImmediateValue(operand) > 31) {
+        if this.ImmediateValue(operand) < 0 || this.ImmediateValue(operand) > 31 {
             this.AssemblyError(line, "CSR immediate must be between 0 and 31".ToString());
-            return null;
+            return None;
         }
 
-        operand
+        Some(operand)
     }
 
-    fn AssemblyLine(&mut this, line: &String) -> *mut LIRInstruction {
+    fn AssemblyLine(&mut this, line: &String) -> Option<&mut LIRInstruction> {
         let mut split = line.Length();
 
         for i in 0..line.Length() {
@@ -1937,101 +1891,103 @@ class LIRLowerer {
 
         if kind == LIRAssemblyKind::Unknown {
             this.AssemblyError(line, "Unknown mnemonic '" + name + "'");
-            return null;
+            return None;
         }
 
         if kind == LIRAssemblyKind::Branch {
             this.AssemblyError(line, "Branches are not supported".ToString());
-            return null;
+            return None;
         }
 
         if operands.Length() != count {
             this.AssemblyError(line, "Expected " + String::FromInteger(count as HostUnsigned) + " operands for '" + name + "'");
-            return null;
+            return None;
         }
 
-        let mut defines = Vector<*LIROperand>();
-        let mut uses = Vector<*LIROperand>();
+        let mut defines = Vector<&LIROperand>();
+        let mut uses = Vector<&LIROperand>();
 
         match kind {
             LIRAssemblyKind::Register => {
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
-                uses.PushBack(this.AssemblyRegister(line, &operands[1]));
-                uses.PushBack(this.AssemblyRegister(line, &operands[2]));
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
+                uses.PushBack(this.AssemblyRegister(line, &operands[1])?);
+                uses.PushBack(this.AssemblyRegister(line, &operands[2])?);
             },
             LIRAssemblyKind::Immediate => {
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
-                uses.PushBack(this.AssemblyRegister(line, &operands[1]));
-                uses.PushBack(this.AssemblyImmediate(line, &operands[2]));
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
+                uses.PushBack(this.AssemblyRegister(line, &operands[1])?);
+                uses.PushBack(this.AssemblyImmediate(line, &operands[2])?);
             },
             LIRAssemblyKind::Load => {
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
-                uses.PushBack(this.AssemblyMemory(line, &operands[1]));
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
+                uses.PushBack(this.AssemblyMemory(line, &operands[1])?);
             },
             LIRAssemblyKind::Store => {
-                uses.PushBack(this.AssemblyRegister(line, &operands[0]));
-                uses.PushBack(this.AssemblyMemory(line, &operands[1]));
+                uses.PushBack(this.AssemblyRegister(line, &operands[0])?);
+                uses.PushBack(this.AssemblyMemory(line, &operands[1])?);
             },
             LIRAssemblyKind::Upper => {
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
-                uses.PushBack(this.AssemblyImmediate(line, &operands[1]));
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
+                uses.PushBack(this.AssemblyImmediate(line, &operands[1])?);
             },
             LIRAssemblyKind::Jump => {
-                uses.PushBack(this.AssemblyRegister(line, &operands[0]));
+                uses.PushBack(this.AssemblyRegister(line, &operands[0])?);
             },
             LIRAssemblyKind::LoadImmediate => {
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
-                uses.PushBack(this.AssemblyValue(line, &operands[1]));
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
+                uses.PushBack(this.AssemblyValue(line, &operands[1])?);
             },
             LIRAssemblyKind::LoadAddress => {
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
-                uses.PushBack(this.AssemblySymbol(line, &operands[1]));
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
+                uses.PushBack(this.AssemblySymbol(line, &operands[1])?);
             },
             LIRAssemblyKind::Move | LIRAssemblyKind::Not | LIRAssemblyKind::SetZero => {
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
-                uses.PushBack(this.AssemblyRegister(line, &operands[1]));
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
+                uses.PushBack(this.AssemblyRegister(line, &operands[1])?);
                 let immediate: HostSigned = if kind == LIRAssemblyKind::Not { -1 } else if kind == LIRAssemblyKind::SetZero { 1 } else { 0 };
                 uses.PushBack(this.Immediate(immediate));
             },
             LIRAssemblyKind::ZeroLeft => {
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
                 uses.PushBack(this.Zero());
-                uses.PushBack(this.AssemblyRegister(line, &operands[1]));
+                uses.PushBack(this.AssemblyRegister(line, &operands[1])?);
             },
             LIRAssemblyKind::ZeroRight => {
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
-                uses.PushBack(this.AssemblyRegister(line, &operands[1]));
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
+                uses.PushBack(this.AssemblyRegister(line, &operands[1])?);
                 uses.PushBack(this.Zero());
             },
             LIRAssemblyKind::CSR => {
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
-                uses.PushBack(this.AssemblyCSR(line, &operands[1]));
-                uses.PushBack(if opcode >= LIROpcode::Csrrwi { this.AssemblyCSRImmediate(line, &operands[2]) } else { this.AssemblyRegister(line, &operands[2]) });
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
+                uses.PushBack(this.AssemblyCSR(line, &operands[1])?);
+                let source = if opcode >= LIROpcode::Csrrwi { this.AssemblyCSRImmediate(line, &operands[2]) } else { this.AssemblyRegister(line, &operands[2]) };
+                uses.PushBack(source?);
             },
             LIRAssemblyKind::CSRRead => {
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
-                uses.PushBack(this.AssemblyCSR(line, &operands[1]));
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
+                uses.PushBack(this.AssemblyCSR(line, &operands[1])?);
                 uses.PushBack(this.Zero());
             },
             LIRAssemblyKind::CSRWrite => {
                 defines.PushBack(this.Zero());
-                uses.PushBack(this.AssemblyCSR(line, &operands[0]));
-                uses.PushBack(if opcode >= LIROpcode::Csrrwi { this.AssemblyCSRImmediate(line, &operands[1]) } else { this.AssemblyRegister(line, &operands[1]) });
+                uses.PushBack(this.AssemblyCSR(line, &operands[0])?);
+                let source = if opcode >= LIROpcode::Csrrwi { this.AssemblyCSRImmediate(line, &operands[1]) } else { this.AssemblyRegister(line, &operands[1]) };
+                uses.PushBack(source?);
             },
             LIRAssemblyKind::Counter => {
                 let csr: HostSigned = if name == "rdcycle" { 16 } else if name == "rdtime" { 18 } else { 17 };
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
                 uses.PushBack(this.Immediate(csr));
                 uses.PushBack(this.Zero());
             },
             LIRAssemblyKind::Atomic => {
-                defines.PushBack(this.AssemblyRegister(line, &operands[0]));
-                if opcode != LIROpcode::LrW { uses.PushBack(this.AssemblyRegister(line, &operands[1])); }
-                let memory = this.AssemblyMemory(line, &operands[count - 1]);
+                defines.PushBack(this.AssemblyRegister(line, &operands[0])?);
+                if opcode != LIROpcode::LrW { uses.PushBack(this.AssemblyRegister(line, &operands[1])?); }
+                let memory = this.AssemblyMemory(line, &operands[count - 1])?;
 
-                if memory != null && (memory as *LIRMemoryOperand)->offset != 0 {
+                if (memory as &LIRMemoryOperand).offset != 0 {
                     this.AssemblyError(line, "Atomic instructions do not take an offset".ToString());
-                    return null;
+                    return None;
                 }
 
                 uses.PushBack(memory);
@@ -2039,19 +1995,11 @@ class LIRLowerer {
             _ => {}
         }
 
-        for operand in defines {
-            if operand == null { return null; }
-        }
-
-        for operand in uses {
-            if operand == null { return null; }
-        }
-
-        this.context.arena.New<LIRInstruction>(opcode, defines, uses)
+        Some(this.context.New<LIRInstruction>(opcode, defines, uses))
     }
 
-    fn ParseAssembly(&mut this, text: &String) -> Vector<*mut LIRInstruction> {
-        let mut body = Vector<*mut LIRInstruction>();
+    fn ParseAssembly(&mut this, text: &String) -> Vector<&mut LIRInstruction> {
+        let mut body = Vector<&mut LIRInstruction>();
 
         for raw in text.Split('\n') {
             let mut end = raw.Length();
@@ -2071,121 +2019,120 @@ class LIRLowerer {
                 continue;
             }
 
-            let instruction = this.AssemblyLine(&line);
-            if instruction != null { body.PushBack(instruction); }
+            if let Some(instruction) = this.AssemblyLine(&line) { body.PushBack(instruction); }
         }
 
         body
     }
 
-    fn LowerAssemblyInstruction(&mut this, assembly: *MIRAssemblyInstruction) -> *LIROperand {
-        let mut inputs = Vector<*LIROperand>();
-        let mut outputs = Vector<*LIROperand>();
+    fn LowerAssemblyInstruction(&mut this, assembly: &MIRAssemblyInstruction) -> Option<&LIROperand> {
+        let mut inputs = Vector<&LIROperand>();
+        let mut outputs = Vector<&LIROperand>();
 
-        for input in assembly->inputs {
-            let register = this.PhysicalRegisterByName(&input->name);
-            let value = this.EnsureRegister(this.LowerValue(input->value));
-            if register == null { continue; }
-            this.EmitMove(register, value);
-            inputs.PushBack(register);
+        for input in assembly.inputs {
+            let register = this.PhysicalRegisterByName(&input.name);
+            let value = this.EnsureRegister(this.LowerValue(input.value));
+
+            if let Some(register) = register {
+                this.EmitMove(register, value);
+                inputs.PushBack(register);
+            }
         }
 
-        for output in assembly->outputs {
-            let register = this.PhysicalRegisterByName(&output->name);
-            if register != null { outputs.PushBack(register); }
+        for output in assembly.outputs {
+            if let Some(register) = this.PhysicalRegisterByName(&output.name) { outputs.PushBack(register); }
         }
 
         let mut defines = outputs.Copy();
 
-        for clobber in assembly->clobbers {
+        for clobber in assembly.clobbers {
             let index = LIRRegisterIndex(clobber);
             if index >= 0 { defines.PushBack(this.Physical(index as u8)); }
         }
 
-        let instruction = this.Emit(LIROpcode::Asm, null, null, null);
-        instruction->body = this.ParseAssembly(&assembly->text);
-        instruction->implicit_uses = inputs;
-        instruction->implicit_defines = defines;
+        let instruction = this.Emit(LIROpcode::Asm, None, &[]);
+        instruction.body = this.ParseAssembly(&assembly.text);
+        instruction.implicit_uses = inputs;
+        instruction.implicit_defines = defines;
 
-        for i in 0..assembly->outputs.Length() {
+        for i in 0..assembly.outputs.Length() {
             if i >= outputs.Length() { break; }
-            let output = assembly->outputs[i];
-            let pointer = this.LowerValue(output->value);
-            if pointer == null { continue; }
+            let output = assembly.outputs[i];
+            let pointer = this.LowerValue(output.value);
             let result = this.builder.VirtualRegister();
             this.EmitMove(result, outputs[i]);
-            let size = this.SizeOf((output->value->_type as *MIRPointerType)->pointee);
-            this.Emit(this.StoreOpcode(size), null, result, this.LegalMemory(this.EnsureMemory(pointer), size));
+            let size = this.SizeOf((output.value._type as &MIRPointerType).pointee);
+            this.Emit(this.StoreOpcode(size), None, &[result, this.LegalMemory(this.EnsureMemory(pointer), size)]);
         }
 
-        null
+        None
     }
 
-    fn LowerTerminator(&mut this, terminator: *MIRTerminator) {
-        match terminator->kind {
+    fn LowerTerminator(&mut this, terminator: &MIRTerminator) {
+        match terminator.kind {
             MIRTerminatorKind::Return => {
-                this.LowerReturnInstruction(terminator as *MIRReturnInstruction);
+                this.LowerReturnInstruction(terminator as &MIRReturnInstruction);
             },
             MIRTerminatorKind::Branch => {
-                this.EmitBranch(this.EdgeTarget((terminator as *MIRBranchInstruction)->target, false));
+                this.EmitBranch(this.EdgeTarget((terminator as &MIRBranchInstruction).target, false));
             },
             MIRTerminatorKind::ConditionalBranch => {
-                this.LowerConditionalBranchInstruction(terminator as *MIRConditionalBranchInstruction);
+                this.LowerConditionalBranchInstruction(terminator as &MIRConditionalBranchInstruction);
             },
             MIRTerminatorKind::Switch => {
-                this.LowerSwitchInstruction(terminator as *MIRSwitchInstruction);
+                this.LowerSwitchInstruction(terminator as &MIRSwitchInstruction);
             },
             MIRTerminatorKind::Unreachable => {
-                this.Emit(LIROpcode::Hlt, null, null, null);
+                this.Emit(LIROpcode::Hlt, None, &[]);
             }
         }
     }
 
-    fn LowerReturnInstruction(&mut this, _return: *MIRReturnInstruction) {
-        let mut uses = Vector<*LIROperand>();
+    fn LowerReturnInstruction(&mut this, _return: &MIRReturnInstruction) {
+        let mut uses = Vector<&LIROperand>();
 
-        if _return->value != null {
-            let _type = _return->value->_type;
+        if _return.value.IsSome() {
+            let _type = _return.value.Unwrap()._type;
 
             if this.Words(_type) == 2 {
-                let memory = this.LegalMemory(this.EnsureMemory(this.LowerValue(_return->value)), 8);
-                let low = this.EmitValue(LIROpcode::Lw, memory, null);
-                let high = this.EmitValue(LIROpcode::Lw, this.builder.MemoryOperand(memory->base, memory->offset + 4), null);
+                let memory = this.LegalMemory(this.EnsureMemory(this.LowerValue(_return.value.Unwrap())), 8);
+                let low = this.EmitValue(LIROpcode::Lw, &[memory]);
+                let high = this.EmitValue(LIROpcode::Lw, &[this.builder.MemoryOperand(memory.base, memory.offset + 4)]);
                 let (first, second) = (this.Physical(LIR_A0), this.Physical(LIR_A0 + 1));
                 this.EmitMove(first, low);
                 this.EmitMove(second, high);
                 uses.PushBack(first);
                 uses.PushBack(second);
             } else if !this.IsScalar(_type) {
-                this.Unsupported(if _type->kind == MIRTypeKind::Float { "Floating point" } else { "Returning this type by value" });
+                this.Unsupported(if _type.kind == MIRTypeKind::Float { "Floating point" } else { "Returning this type by value" });
             } else {
-                let mut value = this.LowerValue(_return->value);
-                if this.function != null { value = this.Extend(value, _type, this.function->return_attributes.extension); }
+                let mut value = this.LowerValue(_return.value.Unwrap());
+                if let Some(function) = this.function { value = this.Extend(value, _type, function.return_attributes.extension); }
                 let register = this.Physical(LIR_A0);
                 this.EmitMove(register, this.EnsureRegister(value));
                 uses.PushBack(register);
             }
         }
 
-        let instruction = this.Emit(LIROpcode::Ret, null, null, null);
-        instruction->implicit_uses = uses;
+        let instruction = this.Emit(LIROpcode::Ret, None, &[]);
+        instruction.implicit_uses = uses;
     }
 
-    fn EmitCompareBranch(&mut this, opcode: LIROpcode, left: *LIROperand, right: *LIROperand, target: *LIRBlock) {
-        let defines = Vector<*LIROperand>();
-        let mut uses = Vector<*LIROperand>();
+    fn EmitCompareBranch(&mut this, opcode: LIROpcode, left: &LIROperand, right: &LIROperand, target: &LIRBlock) {
+        let defines = Vector<&LIROperand>();
+        let mut uses = Vector<&LIROperand>();
         uses.PushBack(left);
         uses.PushBack(right);
         uses.PushBack(this.builder.BlockOperand(target));
         this.builder.BuildInstruction(opcode, defines, uses);
     }
 
-    fn CaseConstant(&mut this, value: HostUnsigned) -> *LIROperand {
+    fn CaseConstant(&mut this, value: HostUnsigned) -> &LIROperand {
         if value == 0 { return this.Zero(); }
         this.EnsureRegister(this.Immediate(value as HostSigned))
     }
 
-    fn EmitSwitchSearch(&mut this, value: *LIROperand, values: &Vector<HostUnsigned>, targets: &Vector<*LIRBlock>, first: usize, last: usize, default_target: *LIRBlock) {
+    fn EmitSwitchSearch(&mut this, value: &LIROperand, values: &Vector<HostUnsigned>, targets: &Vector<&LIRBlock>, first: usize, last: usize, default_target: &LIRBlock) {
         if last - first <= 4 {
             for i in first..last {
                 this.EmitCompareBranch(LIROpcode::Beq, value, this.CaseConstant(values[i]), targets[i]);
@@ -2196,29 +2143,28 @@ class LIRLowerer {
         }
 
         let middle = (first + last) / 2;
-        let upper = this.builder.BuildBlock(this.block->name + ".switch");
+        let upper = this.builder.BuildBlock(this.block.Unwrap().name + ".switch");
         this.EmitCompareBranch(LIROpcode::Bgeu, value, this.CaseConstant(values[middle]), upper);
         this.EmitSwitchSearch(value, values, targets, first, middle, default_target);
         this.builder.SetCurrentBlock(upper);
         this.EmitSwitchSearch(value, values, targets, middle, last, default_target);
     }
 
-    fn LowerSwitchInstruction(&mut this, switch: *MIRSwitchInstruction) {
-        let width = this.IntegerWidth(switch->value->_type);
+    fn LowerSwitchInstruction(&mut this, switch: &MIRSwitchInstruction) {
+        let width = this.IntegerWidth(switch.value._type);
 
         if width == 0 || width > 32 {
             this.Unsupported("64-bit integer arithmetic");
             return;
         }
 
-        let lowered = this.LowerValue(switch->value);
-        if lowered == null { return; }
+        let lowered = this.LowerValue(switch.value);
 
         if this.IsImmediate(lowered) {
             let constant = this.TruncateValue(this.ImmediateValue(lowered), width) as HostUnsigned;
-            let mut target = switch->default_target;
+            let mut target = switch.default_target;
 
-            for case in switch->cases {
+            for case in switch.cases {
                 if case.value == constant {
                     target = case.target;
                     break;
@@ -2230,13 +2176,13 @@ class LIRLowerer {
         }
 
         let value = this.EnsureRegister(this.ZeroExtend(lowered, width));
-        let mut edges = Map<*MIRBlock, *LIRBlock>();
-        let default_target = this.EdgeTarget(switch->default_target, true);
-        edges[switch->default_target] = default_target;
+        let mut edges = Map<*MIRBlock, &LIRBlock>();
+        let default_target = this.EdgeTarget(switch.default_target, true);
+        edges[switch.default_target] = default_target;
         let mut values = Vector<HostUnsigned>();
-        let mut targets = Vector<*LIRBlock>();
+        let mut targets = Vector<&LIRBlock>();
 
-        for case in switch->cases {
+        for case in switch.cases {
             if !edges.Contains(&case.target) { edges[case.target] = this.EdgeTarget(case.target, true); }
             let mut position = values.Length();
 
@@ -2260,7 +2206,7 @@ class LIRLowerer {
         if count >= 4 && range <= 3 * count as HostUnsigned && range <= 4096 {
             let index = this.EnsureRegister(this.EmitAddImmediate(value, -(values[0] as HostSigned)));
             this.EmitCompareBranch(LIROpcode::Bgeu, index, this.EnsureRegister(this.Immediate(range as HostSigned)), default_target);
-            let mut uses = Vector<*LIROperand>();
+            let mut uses = Vector<&LIROperand>();
             uses.PushBack(index);
             let mut next: usize = 0;
 
@@ -2273,26 +2219,25 @@ class LIRLowerer {
                 }
             }
 
-            this.builder.BuildInstruction(LIROpcode::Jt, Vector<*LIROperand>(), uses);
+            this.builder.BuildInstruction(LIROpcode::Jt, Vector<&LIROperand>(), uses);
             return;
         }
 
         this.EmitSwitchSearch(value, &values, &targets, 0, count, default_target);
     }
 
-    fn LowerConditionalBranchInstruction(&mut this, branch: *MIRConditionalBranchInstruction) {
-        let condition = this.LowerCondition(branch->condition);
-        if condition == null { return; }
+    fn LowerConditionalBranchInstruction(&mut this, branch: &MIRConditionalBranchInstruction) {
+        let condition = this.LowerCondition(branch.condition);
 
         if this.IsImmediate(condition) {
-            this.EmitBranch(this.EdgeTarget(if this.ImmediateValue(condition) != 0 { branch->then_target } else { branch->else_target }, false));
+            this.EmitBranch(this.EdgeTarget(if this.ImmediateValue(condition) != 0 { branch.then_target } else { branch.else_target }, false));
             return;
         }
 
-        let then_target = this.EdgeTarget(branch->then_target, true);
-        let else_target = this.EdgeTarget(branch->else_target, true);
-        let defines = Vector<*LIROperand>();
-        let mut uses = Vector<*LIROperand>();
+        let then_target = this.EdgeTarget(branch.then_target, true);
+        let else_target = this.EdgeTarget(branch.else_target, true);
+        let defines = Vector<&LIROperand>();
+        let mut uses = Vector<&LIROperand>();
         uses.PushBack(condition);
         uses.PushBack(this.Zero());
         uses.PushBack(this.builder.BlockOperand(then_target));

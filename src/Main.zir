@@ -618,7 +618,6 @@ fn Main(args: &mut Vector<String>) -> i32 {
                 Logger::Log("Compiling: '" + input_file + "'.", LogSeverity::Info);
             }
 
-            let mut lexer = Lexer();
             let mut preprocessor = Preprocessor();
             preprocessor.include_paths = include_paths.Copy();
             preprocessor.defines = defines.Copy();
@@ -638,6 +637,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
                 entry_included = true;
             }
 
+            let mut lexer = Lexer();
             let mut tokens = preprocessor.Process(lexer.Lex(&source, input_file), input_file);
 
             let mut parser = Parser();
@@ -648,20 +648,20 @@ fn Main(args: &mut Vector<String>) -> i32 {
 
             let mut hir_lowerer = HIRLowerer(target.Info());
             let hir_start = Instant::Now();
-            let mut hir_module: *HIRModule = null;
+            let mut hir_module: Option<&HIRModule> = None;
 
             if !Logger::HasError() {
-                hir_module = hir_lowerer.Lower(ast_module);
+                hir_module = Some(hir_lowerer.Lower(ast_module.Unwrap()));
             }
 
-            if !check && !Logger::HasError() && hir_module != null {
+            if !check && !Logger::HasError() && hir_module.IsSome() {
                 WriteLine("HIR module lowered in " + FormatElapsedSeconds(&hir_start) + " seconds.");
-                if emit_hir { WriteOutput(name + ".hir", hir_module->ToString()); }
+                if emit_hir { WriteOutput(name + ".hir", hir_module.Unwrap().ToString()); }
                 parser.arena.Clear();
 
                 let mut mir_lowerer = MIRLowerer(target.Info());
                 let mir_start = Instant::Now();
-                let mir_module = mir_lowerer.Lower(hir_module);
+                let mir_module = mir_lowerer.Lower(hir_module.Unwrap());
                 hir_lowerer.context.arena.Reset();
                 WriteLine("MIR module lowered in " + FormatElapsedSeconds(&mir_start) + " seconds.");
 
@@ -676,25 +676,25 @@ fn Main(args: &mut Vector<String>) -> i32 {
                     pass_manager.Add(MIRPassKind::RemoveDeadCode);
                     pass_manager.Add(MIRPassKind::ReorderBlocks);
                     let passes_start = Instant::Now();
-                    pass_manager.Run(mir_module);
+                    pass_manager.Run(mir_module.Unwrap());
                     WriteLine("MIR passes ran in " + FormatElapsedSeconds(&passes_start) + " seconds.");
                 }
 
-                if emit_mir { WriteOutput(name + ".mir", mir_module->ToString()); }
+                if emit_mir { WriteOutput(name + ".mir", mir_module.Unwrap().ToString()); }
 
                 if target.backend == TargetBackend::Svarog {
                     let mut lir_lowerer = LIRLowerer();
                     let lir_start = Instant::Now();
-                    let lir_module = lir_lowerer.Lower(mir_module);
+                    let lir_module = lir_lowerer.Lower(mir_module.Unwrap());
                     mir_lowerer.context.arena.Reset();
                     WriteLine("LIR module lowered in " + FormatElapsedSeconds(&lir_start) + " seconds.");
-                    if emit_lir { WriteOutput(name + ".virtual.lir", lir_module->ToString()); }
+                    if emit_lir { WriteOutput(name + ".virtual.lir", lir_module.ToString()); }
 
                     let mut allocator = LIRAllocator(&mut lir_lowerer.context);
                     let allocator_start = Instant::Now();
                     allocator.Allocate(lir_module);
                     WriteLine("LIR module allocated in " + FormatElapsedSeconds(&allocator_start) + " seconds.");
-                    if emit_lir { WriteOutput(name + ".physical.lir", lir_module->ToString()); }
+                    if emit_lir { WriteOutput(name + ".physical.lir", lir_module.ToString()); }
 
                     if !Logger::HasError() {
                         if emit_asm {
@@ -720,7 +720,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
 
                             let mut emitter = SvarogEmitter();
 
-                            if !lir_module->assembly.Empty() {
+                            if !lir_module.assembly.Empty() {
                                 WriteOutput(&asm_input, emitter.Emit(lir_module));
                             } else {
                                 let emit_start = Instant::Now();
@@ -740,7 +740,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
 #[if !SVAROG]
                 } else {
                     let llvm_start = Instant::Now();
-                    module = llvm_lowerer.Lower(mir_module);
+                    module = llvm_lowerer.Lower(mir_module.Unwrap());
                     WriteLine("LLVM module lowered in " + FormatElapsedSeconds(&llvm_start) + " seconds.");
 #[endif]
                 }

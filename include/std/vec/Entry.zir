@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#[include "std/cmp", "std/hash", "std/iter", "std/slice", "std/opt", "std/mem", "std/str" : *]
+#[include "std/cmp", "std/hash", "std/iter", "std/slice", "std/opt", "std/mem", "std/panic", "std/str" : *]
 
 class Vector<T>: Comparable, Hashable, Display {
     data: *mut T = null,
@@ -28,8 +28,10 @@ class Vector<T>: Comparable, Hashable, Display {
         this.Reserve(values.Length());
 
         for i in 0..values.Length() {
-            construct(this.data + i, values[i].Copy());
-        } this.size = values.Length();
+            unsafe { construct(this.data + i, values[i].Copy()); }
+        }
+
+        this.size = values.Length();
     }
 
     ~Vector(&mut this) {
@@ -37,8 +39,8 @@ class Vector<T>: Comparable, Hashable, Display {
     }
 
     pub fn Data(&this) -> *T { this.data }
-    pub fn AsSlice(&this) -> &[T] { slice(this.data, this.size) }
-    pub fn AsSlice(&mut this) -> &mut [T] { slice(this.data, this.size) }
+    pub fn AsSlice(&this) -> &[T] { unsafe { slice(this.data, this.size) } }
+    pub fn AsSlice(&mut this) -> &mut [T] { unsafe { slice(this.data, this.size) } }
 
     pub fn Data(&mut this) -> *mut T { this.data }
 
@@ -48,11 +50,11 @@ class Vector<T>: Comparable, Hashable, Display {
     fn Release(&mut this) {
         if this.data == null { return; }
 
-        for i in 0..this.size {
-            destruct(this.data + i);
+        unsafe {
+            for i in 0..this.size { destruct(this.data + i); }
+            free(this.data);
         }
 
-        unsafe { free(this.data); }
         (this.data, this.capacity, this.size) = (null, 0, 0);
     }
 
@@ -86,17 +88,22 @@ class Vector<T>: Comparable, Hashable, Display {
     }
 
     pub fn Resize(&mut this, size: usize) {
-        if size > this.size {
-            this.Grow(size);
+        if size <= this.size { return this.Truncate(size); }
+        this.Grow(size);
 
-            for i in this.size..size {
-                construct(this.data + i);
-            }
-        } else {
-            for i in size..this.size {
-                destruct(this.data + i);
-            }
-        } this.size = size;
+        for i in this.size..size {
+            unsafe { construct(this.data + i); }
+        }
+
+        this.size = size;
+    }
+
+    pub fn Truncate(&mut this, size: usize) {
+        for i in size..this.size {
+            unsafe { destruct(this.data + i); }
+        }
+
+        if size < this.size { this.size = size; }
     }
 
     pub fn Shrink(&mut this) {
@@ -120,7 +127,7 @@ class Vector<T>: Comparable, Hashable, Display {
         result.Reserve(this.size);
 
         for i in 0..this.size {
-            result.PushBack((i, this.data[i].Copy()));
+            result.PushBack((i, this[i].Copy()));
         }
 
         result
@@ -131,7 +138,7 @@ class Vector<T>: Comparable, Hashable, Display {
         result.Reserve(this.size);
 
         for i in 0..this.size {
-            construct(result.data + i, this.data[this.size - 1 - i].Copy());
+            unsafe { construct(result.data + i, this[this.size - 1 - i].Copy()); }
         }
 
         result.size = this.size;
@@ -140,45 +147,49 @@ class Vector<T>: Comparable, Hashable, Display {
 
     pub fn Front(&this) -> Option<&T> {
         if this.size == 0 { return Option<&T>::None; }
-        Option<&T>::Some(&this.data[0])
+        Option<&T>::Some(&this[0])
     }
 
     pub fn Front(&mut this) -> Option<&mut T> {
         if this.size == 0 { return Option<&mut T>::None; }
-        Option<&mut T>::Some(&mut this.data[0])
+        Option<&mut T>::Some(&mut this[0])
     }
 
     pub fn Back(&this) -> Option<&T> {
         if this.size == 0 { return Option<&T>::None; }
-        Option<&T>::Some(&this.data[this.size - 1])
+        Option<&T>::Some(&this[this.size - 1])
     }
 
     pub fn Back(&mut this) -> Option<&mut T> {
         if this.size == 0 { return Option<&mut T>::None; }
-        Option<&mut T>::Some(&mut this.data[this.size - 1])
+        Option<&mut T>::Some(&mut this[this.size - 1])
     }
 
     pub fn PushBack(&mut this, value: T) {
         this.Grow(this.size + 1);
-        construct(this.data + this.size, value);
+        unsafe { construct(this.data + this.size, value); }
         this.size += 1;
     }
 
     pub fn PopBack(&mut this) -> Option<T> {
         if this.size == 0 { return Option<T>::None; }
         this.size -= 1;
-        Option<T>::Some(take(this.data + this.size))
+        Option<T>::Some(unsafe { take(this.data + this.size) })
     }
 
+    @track_caller
     pub fn Insert(&mut this, index: usize, value: T) {
+        if index > this.size { PanicIndex(index, this.size); }
         this.Grow(this.size + 1);
         unsafe { memmove(this.data + index + 1, this.data + index, (this.size - index) * size_of<T>()); }
-        construct(this.data + index, value);
+        unsafe { construct(this.data + index, value); }
         this.size += 1;
     }
 
+    @track_caller
     pub fn RemoveAt(&mut this, index: usize) -> T {
-        let result = take(this.data + index);
+        if index >= this.size { PanicIndex(index, this.size); }
+        let result = unsafe { take(this.data + index) };
         unsafe { memmove(this.data + index, this.data + index + 1, (this.size - index - 1) * size_of<T>()); }
         this.size -= 1;
         result
@@ -188,12 +199,12 @@ class Vector<T>: Comparable, Hashable, Display {
         let mut write_index: usize = 0;
 
         for read_index in 0..this.size {
-            if this.data[read_index] != value {
+            if this[read_index] != value {
                 if read_index != write_index {
                     unsafe { memcpy(this.data + write_index, this.data + read_index, size_of<T>()); }
                 } write_index += 1;
             } else {
-                destruct(this.data + read_index);
+                unsafe { destruct(this.data + read_index); }
             }
         }
 
@@ -215,11 +226,11 @@ class Vector<T>: Comparable, Hashable, Display {
         result.Reserve(this.size + other.size);
 
         for i in 0..this.size {
-            construct(result.data + i, this.data[i].Copy());
+            unsafe { construct(result.data + i, this[i].Copy()); }
         }
 
         for i in 0..other.size {
-            construct(result.data + this.size + i, other.data[i].Copy());
+            unsafe { construct(result.data + this.size + i, other[i].Copy()); }
         }
 
         result.size = this.size + other.size;
@@ -231,7 +242,7 @@ class Vector<T>: Comparable, Hashable, Display {
         this.Grow(this.size + count);
 
         for i in 0..count {
-            construct(this.data + this.size + i, other.data[i].Copy());
+            unsafe { construct(this.data + this.size + i, other[i].Copy()); }
         }
 
         this.size += count;
@@ -244,7 +255,7 @@ class Vector<T>: Comparable, Hashable, Display {
         result.Reserve(this.size);
 
         for i in 0..this.size {
-            construct(result.data + i, this.data[i].Copy());
+            unsafe { construct(result.data + i, this[i].Copy()); }
         }
 
         result.size = this.size;
@@ -275,7 +286,7 @@ class Vector<T>: Comparable, Hashable, Display {
         if this.size != other.size { return false; }
 
         for i in 0..this.size {
-            if this.data[i] != other.data[i] { return false; }
+            if this[i] != other[i] { return false; }
         }
 
         true
@@ -285,7 +296,7 @@ class Vector<T>: Comparable, Hashable, Display {
         let count = if this.size < other.size { this.size } else { other.size };
 
         for i in 0..count {
-            if this.data[i] != other.data[i] { return this.data[i] < other.data[i]; }
+            if this[i] != other[i] { return this[i] < other[i]; }
         }
 
         this.size < other.size
@@ -295,7 +306,7 @@ class Vector<T>: Comparable, Hashable, Display {
         hasher.Write(this.size as HostUnsigned);
 
         for i in 0..this.size {
-            this.data[i].Hash(hasher);
+            this[i].Hash(hasher);
         }
     }
 
@@ -304,19 +315,23 @@ class Vector<T>: Comparable, Hashable, Display {
 
         for i in 0..this.size {
             if i > 0 { result += ", "; }
-            result += this.data[i].ToString();
+            result += this[i].ToString();
         }
 
         result += "]";
         result
     }
 
+    @track_caller
     pub fn operator[](&this, index: usize) -> &T {
-        &this.data[index]
+        if index >= this.size { PanicIndex(index, this.size); }
+        unsafe { &this.data[index] }
     }
 
+    @track_caller
     pub fn operator[](&mut this, index: usize) -> &mut T {
-        &mut this.data[index]
+        if index >= this.size { PanicIndex(index, this.size); }
+        unsafe { &mut this.data[index] }
     }
 
     pub fn Iter(&this) -> SliceIterator<T> {

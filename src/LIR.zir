@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/arena" : *]
+#[include "std/str", "std/vec", "std/opt", "std/arena" : *]
 
 enum LIROperandKind: u8 {
     Register, Immediate, Memory, Block, Symbol
@@ -168,27 +168,27 @@ class LIRImmediateOperand: LIROperand {
 }
 
 class LIRMemoryOperand: LIROperand {
-    pub base: *LIROperand,
+    pub base: &LIROperand,
     pub offset: i32;
 
-    LIRMemoryOperand(&mut this, base: *LIROperand, offset: i32): LIROperand(LIROperandKind::Memory) {
+    LIRMemoryOperand(&mut this, base: &LIROperand, offset: i32): LIROperand(LIROperandKind::Memory) {
         (this.base, this.offset) = (base, offset);
     }
 
     pub override fn ToString(&this) -> String {
-        String::FromInteger(this.offset as HostSigned) + '(' + this.base->ToString() + ')'
+        String::FromInteger(this.offset as HostSigned) + '(' + this.base.ToString() + ')'
     }
 }
 
 class LIRBlockOperand: LIROperand {
-    pub block: *LIRBlock;
+    pub block: &LIRBlock;
 
-    LIRBlockOperand(&mut this, block: *LIRBlock): LIROperand(LIROperandKind::Block) {
+    LIRBlockOperand(&mut this, block: &LIRBlock): LIROperand(LIROperandKind::Block) {
         this.block = block;
     }
 
     pub override fn ToString(&this) -> String {
-        this.block->ToString()
+        this.block.ToString()
     }
 }
 
@@ -306,13 +306,13 @@ enum LIROpcode: u16 {
 
 class LIRInstruction {
     pub opcode: LIROpcode,
-    pub defines: Vector<*LIROperand>,
-    pub uses: Vector<*LIROperand>,
-    pub implicit_defines = Vector<*LIROperand>(),
-    pub implicit_uses = Vector<*LIROperand>(),
-    pub body = Vector<*mut LIRInstruction>();
+    pub defines: Vector<&LIROperand>,
+    pub uses: Vector<&LIROperand>,
+    pub implicit_defines = Vector<&LIROperand>(),
+    pub implicit_uses = Vector<&LIROperand>(),
+    pub body = Vector<&mut LIRInstruction>();
 
-    LIRInstruction(&mut this, opcode: LIROpcode, defines: Vector<*LIROperand>, uses: Vector<*LIROperand>) {
+    LIRInstruction(&mut this, opcode: LIROpcode, defines: Vector<&LIROperand>, uses: Vector<&LIROperand>) {
         (this.opcode, this.defines, this.uses) = (opcode, defines, uses);
     }
 
@@ -322,7 +322,7 @@ class LIRInstruction {
         if !this.defines.Empty() {
             for i in 0..this.defines.Length() {
                 if i > 0 { result += ", "; }
-                result += this.defines[i]->ToString();
+                result += this.defines[i].ToString();
             } result += " = ";
         }
 
@@ -332,7 +332,7 @@ class LIRInstruction {
             result += " {";
 
             for i in 0..this.body.Length() {
-                result += (if i > 0 { "; " } else { " " }) + this.body[i]->ToString();
+                result += (if i > 0 { "; " } else { " " }) + this.body[i].ToString();
             } result += " }";
         }
 
@@ -341,7 +341,7 @@ class LIRInstruction {
 
             for i in 0..this.uses.Length() {
                 if i > 0 { result += ", "; }
-                result += this.uses[i]->ToString();
+                result += this.uses[i].ToString();
             }
         }
 
@@ -350,7 +350,7 @@ class LIRInstruction {
 
             for i in 0..this.implicit_uses.Length() {
                 if i > 0 { result += ", "; }
-                result += this.implicit_uses[i]->ToString();
+                result += this.implicit_uses[i].ToString();
             } result += ']';
         }
 
@@ -361,19 +361,27 @@ class LIRInstruction {
 class LIRBlock {
     pub name: String,
     pub index: u32 = 0,
-    pub instructions = Vector<*mut LIRInstruction>(),
-    pub predecessors = Vector<*LIRBlock>(),
-    pub successors = Vector<*LIRBlock>();
+    pub instructions = Vector<&mut LIRInstruction>(),
+    pub predecessors = Vector<&LIRBlock>(),
+    pub successors = Vector<&LIRBlock>();
 
     LIRBlock(&mut this, name: String) {
         this.name = name;
+    }
+
+    pub fn IndexOf(&this, instruction: &LIRInstruction) -> Option<usize> {
+        for i in 0..this.instructions.Length() {
+            if SameObject(this.instructions[i], instruction) { return Some(i); }
+        }
+
+        None
     }
 
     pub fn ToDefinitionString(&this) -> String {
         let mut result = this.name + ':';
 
         for instruction in this.instructions {
-            result += "\n  " + instruction->ToString();
+            result += "\n  " + instruction.ToString();
         }
 
         result
@@ -386,7 +394,7 @@ class LIRBlock {
 
 class LIRFunction {
     pub name: String,
-    pub blocks = Vector<*mut LIRBlock>(),
+    pub blocks = Vector<&mut LIRBlock>(),
     pub global = true,
     pub has_calls = false,
     pub register_index: u32 = 0,
@@ -406,7 +414,7 @@ class LIRFunction {
 
             for i in 0..this.blocks.Length() {
                 if i != 0 { result += '\n'; }
-                result += this.blocks[i]->ToDefinitionString() + '\n';
+                result += this.blocks[i].ToDefinitionString() + '\n';
             } result += '}';
         }
 
@@ -455,16 +463,16 @@ class LIRGlobal {
 }
 
 class LIRModule {
-    pub functions = Vector<*mut LIRFunction>(),
-    pub globals = Vector<*mut LIRGlobal>(),
+    pub functions = Vector<&mut LIRFunction>(),
+    pub globals = Vector<&mut LIRGlobal>(),
     pub assembly = Vector<String>();
 
     pub fn ToString(&this) -> String {
         let mut result = String();
-        let mut previous: *LIRFunction = null;
+        let mut previous: Option<&LIRFunction> = None;
 
         for global in this.globals {
-            result += global->ToString() + '\n';
+            result += global.ToString() + '\n';
         }
 
         if !this.globals.Empty() && !this.functions.Empty() {
@@ -472,16 +480,16 @@ class LIRModule {
         }
 
         for function in this.functions {
-            if previous != null {
+            if let Some(last) = previous {
                 result += '\n';
 
-                if !function->blocks.Empty() || !previous->blocks.Empty() {
+                if !function.blocks.Empty() || !last.blocks.Empty() {
                     result += '\n';
                 }
             }
 
-            result += function->ToString();
-            previous = function;
+            result += function.ToString();
+            previous = Some(function);
         }
 
         result
@@ -489,86 +497,98 @@ class LIRModule {
 }
 
 class LIRContext {
-    pub arena = Arena()
+    pub arena = Arena();
+
+    pub fn New<T>(&mut this, args...) -> &mut T {
+        this.arena.New<T>(args...)
+    }
 }
 
 class LIRBuilder {
-    context: *mut LIRContext,
-    module: *mut LIRModule,
-    function: *mut LIRFunction = null,
-    block: *mut LIRBlock = null;
+    context: &mut LIRContext,
+    module: &mut LIRModule,
+    function: Option<&mut LIRFunction> = None,
+    block: Option<&mut LIRBlock> = None;
 
-    LIRBuilder(&mut this, context: *mut LIRContext, module: *mut LIRModule) {
+    LIRBuilder(&mut this, context: &mut LIRContext, module: &mut LIRModule) {
         (this.context, this.module) = (context, module);
     }
 
-    pub fn VirtualRegister(&mut this) -> *mut LIRVirtualRegister {
-        let register = this.context->arena.New<LIRVirtualRegister>(this.function->register_index);
-        this.function->register_index += 1;
+    pub fn VirtualRegister(&mut this) -> &mut LIRVirtualRegister {
+        let register = this.context.New<LIRVirtualRegister>(this.function.Unwrap().register_index);
+        this.function.Unwrap().register_index += 1;
         register
     }
 
-    pub fn PhysicalRegister(&mut this, index: u8, name: String) -> *mut LIRPhysicalRegister {
-        this.context->arena.New<LIRPhysicalRegister>(index, name)
+    pub fn PhysicalRegister(&mut this, index: u8, name: String) -> &mut LIRPhysicalRegister {
+        this.context.New<LIRPhysicalRegister>(index, name)
     }
 
-    pub fn PhysicalRegister(&mut this, index: u8) -> *mut LIRPhysicalRegister {
-        this.context->arena.New<LIRPhysicalRegister>(index, LIRRegisterName(index))
+    pub fn PhysicalRegister(&mut this, index: u8) -> &mut LIRPhysicalRegister {
+        this.context.New<LIRPhysicalRegister>(index, LIRRegisterName(index))
     }
 
-    pub fn ImmediateOperand(&mut this, value: HostSigned) -> *mut LIRImmediateOperand {
-        this.context->arena.New<LIRImmediateOperand>(value)
+    pub fn ImmediateOperand(&mut this, value: HostSigned) -> &mut LIRImmediateOperand {
+        this.context.New<LIRImmediateOperand>(value)
     }
 
-    pub fn MemoryOperand(&mut this, base: *LIROperand, offset: i32) -> *mut LIRMemoryOperand {
-        this.context->arena.New<LIRMemoryOperand>(base, offset)
+    pub fn MemoryOperand(&mut this, base: &LIROperand, offset: i32) -> &mut LIRMemoryOperand {
+        this.context.New<LIRMemoryOperand>(base, offset)
     }
 
-    pub fn BlockOperand(&mut this, block: *LIRBlock) -> *mut LIRBlockOperand {
-        this.context->arena.New<LIRBlockOperand>(block)
+    pub fn BlockOperand(&mut this, block: &LIRBlock) -> &mut LIRBlockOperand {
+        this.context.New<LIRBlockOperand>(block)
     }
 
-    pub fn SymbolOperand(&mut this, name: String) -> *mut LIRSymbolOperand {
-        this.context->arena.New<LIRSymbolOperand>(name)
+    pub fn SymbolOperand(&mut this, name: String) -> &mut LIRSymbolOperand {
+        this.context.New<LIRSymbolOperand>(name)
     }
 
-    pub fn BuildInstruction(&mut this, opcode: LIROpcode, defines: Vector<*LIROperand>, uses: Vector<*LIROperand>) -> *mut LIRInstruction {
-        let instruction = this.context->arena.New<LIRInstruction>(opcode, defines, uses);
-        this.block->instructions.PushBack(instruction);
+    pub fn BuildInstruction(&mut this, opcode: LIROpcode, defines: Vector<&LIROperand>, uses: Vector<&LIROperand>) -> &mut LIRInstruction {
+        let instruction = this.context.New<LIRInstruction>(opcode, defines, uses);
+        this.block.Unwrap().instructions.PushBack(instruction);
         instruction
     }
 
-    pub fn BuildBlock(&mut this, name: String) -> *mut LIRBlock {
-        let block = this.context->arena.New<LIRBlock>(name);
-        this.function->blocks.PushBack(block);
+    pub fn BuildBlock(&mut this, name: String) -> &mut LIRBlock {
+        let block = this.context.New<LIRBlock>(name);
+        this.function.Unwrap().blocks.PushBack(block);
         block
     }
 
-    pub fn SetCurrentBlock(&mut this, block: *mut LIRBlock) {
-        this.block = block;
+    pub fn SetCurrentBlock(&mut this, block: &mut LIRBlock) {
+        this.block = Some(block);
     }
 
-    pub fn GetCurrentBlock(&mut this) -> *mut LIRBlock {
-        this.block
+    pub fn GetCurrentBlock(&mut this) -> &mut LIRBlock {
+        this.block.Unwrap()
     }
 
-    pub fn BuildGlobal(&mut this, name: String, global: bool, alignment: u32, size: u32) -> *mut LIRGlobal {
-        let lowered = this.context->arena.New<LIRGlobal>(name, global, alignment, size);
-        this.module->globals.PushBack(lowered);
+    pub fn BuildGlobal(&mut this, name: String, global: bool, alignment: u32, size: u32) -> &mut LIRGlobal {
+        let lowered = this.context.New<LIRGlobal>(name, global, alignment, size);
+        this.module.globals.PushBack(lowered);
         lowered
     }
 
-    pub fn BuildFunction(&mut this, name: String) -> *mut LIRFunction {
-        let function = this.context->arena.New<LIRFunction>(name);
-        this.module->functions.PushBack(function);
+    pub fn BuildFunction(&mut this, name: String) -> &mut LIRFunction {
+        let function = this.context.New<LIRFunction>(name);
+        this.module.functions.PushBack(function);
         function
     }
 
-    pub fn SetCurrentFunction(&mut this, function: *mut LIRFunction) {
-        this.function = function;
+    pub fn SetCurrentFunction(&mut this, function: &mut LIRFunction) {
+        this.function = Some(function);
     }
 
-    pub fn GetCurrentFunction(&mut this) -> *mut LIRFunction {
-        this.function
+    pub fn GetCurrentFunction(&mut this) -> &mut LIRFunction {
+        this.function.Unwrap()
+    }
+
+    pub fn LeaveFunction(&mut this) {
+        this.function = None;
+    }
+
+    pub fn InFunction(&this) -> bool {
+        this.function.IsSome()
     }
 }

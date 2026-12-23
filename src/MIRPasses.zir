@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/map", "src/MIR.zir", "src/MIRAnalysis.zir" : *]
+#[include "std/opt", "std/str", "std/vec", "std/map", "src/MIR.zir", "src/MIRAnalysis.zir" : *]
 
 const MIR_INLINE_LIMIT: usize = 10;
 const MIR_INLINE_BUDGET: usize = 96;
@@ -36,10 +36,10 @@ enum MIRPassKind: u8, Equatable {
 }
 
 class MIRPassManager {
-    context: *mut MIRContext,
+    context: &mut MIRContext,
     passes = Vector<MIRPassKind>();
 
-    MIRPassManager(&mut this, context: *mut MIRContext) {
+    MIRPassManager(&mut this, context: &mut MIRContext) {
         this.context = context;
     }
 
@@ -47,16 +47,16 @@ class MIRPassManager {
         this.passes.PushBack(kind);
     }
 
-    pub fn Run(&mut this, module: *MIRModule) {
+    pub fn Run(&mut this, module: &MIRModule) {
         if this.passes.Contains(MIRPassKind::InlineFunctions) {
             let mut pass = MIRInlineFunctions(this.context);
             pass.Run(module);
         }
 
-        for declaration in module->declarations {
-            if declaration->kind != MIRDeclarationKind::Function { continue; }
-            let function = declaration as *mut MIRFunctionDeclaration;
-            if function->blocks.Empty() { continue; }
+        for declaration in module.declarations {
+            if declaration.kind != MIRDeclarationKind::Function { continue; }
+            let function = declaration as &mut MIRFunctionDeclaration;
+            if function.blocks.Empty() { continue; }
 
             for pass in this.passes {
                 if pass != MIRPassKind::InlineFunctions {
@@ -66,7 +66,7 @@ class MIRPassManager {
         }
     }
 
-    fn RunPass(&mut this, kind: MIRPassKind, function: *mut MIRFunctionDeclaration) -> bool {
+    fn RunPass(&mut this, kind: MIRPassKind, function: &mut MIRFunctionDeclaration) -> bool {
         match kind {
             MIRPassKind::ReorderBlocks => {
                 let mut pass = MIRReorderBlocks();
@@ -98,13 +98,13 @@ class MIRPassManager {
 }
 
 class MIRReorderBlocks {
-    pub fn Run(&mut this, function: *mut MIRFunctionDeclaration) -> bool {
-        let count = function->blocks.Length();
+    pub fn Run(&mut this, function: &mut MIRFunctionDeclaration) -> bool {
+        let count = function.blocks.Length();
         let mut indices = Map<*MIRBlock, usize>();
         let mut visited = Vector<bool>();
 
         for i in 0..count {
-            indices[function->blocks[i]] = i;
+            indices[function.blocks[i]] = i;
             visited.PushBack(false);
         }
 
@@ -117,7 +117,7 @@ class MIRReorderBlocks {
 
         while !stack.Empty() {
             let top = stack[stack.Length() - 1];
-            let successors = MIRSuccessors(function->blocks[top]);
+            let successors = MIRSuccessors(function.blocks[top]);
             let k = next[next.Length() - 1];
 
             if k < successors.Length() {
@@ -136,23 +136,23 @@ class MIRReorderBlocks {
             }
         }
 
-        let mut blocks = Vector<*mut MIRBlock>();
+        let mut blocks = Vector<&mut MIRBlock>();
         let mut changed = postorder.Length() != count;
 
         for i in 0..postorder.Length() {
             let index = postorder[postorder.Length() - 1 - i];
             if index != i { changed = true; }
-            blocks.PushBack(function->blocks[index]);
+            blocks.PushBack(function.blocks[index]);
         }
 
         if postorder.Length() != count {
             for block in blocks {
-                for instruction in block->instructions {
-                    if instruction->kind != MIRInstructionKind::Phi { continue; }
-                    let phi = instruction as *mut MIRPhiInstruction;
+                for instruction in block.instructions {
+                    if instruction.kind != MIRInstructionKind::Phi { continue; }
+                    let phi = instruction as &mut MIRPhiInstruction;
                     let mut incomings = Vector<MIRPhiIncoming>();
 
-                    for incoming in phi->incomings {
+                    for incoming in phi.incomings {
                         let index = indices.Get(&incoming.block, MIR_NO_BLOCK);
 
                         if index != MIR_NO_BLOCK && visited[index] {
@@ -160,36 +160,36 @@ class MIRReorderBlocks {
                         }
                     }
 
-                    phi->incomings = incomings;
+                    phi.incomings = incomings;
                 }
             }
         }
 
-        function->blocks = blocks;
+        function.blocks = blocks;
         changed
     }
 }
 
 class MIRPromoteAllocas {
-    context: *mut MIRContext,
-    function: *mut MIRFunctionDeclaration = null,
+    context: &mut MIRContext,
+    function: Option<&mut MIRFunctionDeclaration> = None,
     control_flow = MIRControlFlow(),
-    allocas = Vector<*mut MIRAllocaInstruction>(),
+    allocas = Vector<&mut MIRAllocaInstruction>(),
     slots = Map<*MIRValue, usize>(),
-    phis = Vector<*mut MIRPhiInstruction>(),
+    phis = Vector<&mut MIRPhiInstruction>(),
     phi_slots = Vector<usize>(),
     phi_blocks = Vector<usize>(),
-    current = Vector<*MIRValue>(),
+    current = Vector<&MIRValue>(),
     undo_slots = Vector<usize>(),
-    undo_values = Vector<*MIRValue>(),
-    replacements = Map<*MIRValue, *MIRValue>();
+    undo_values = Vector<&MIRValue>(),
+    replacements = Map<*MIRValue, &MIRValue>();
 
-    MIRPromoteAllocas(&mut this, context: *mut MIRContext) {
+    MIRPromoteAllocas(&mut this, context: &mut MIRContext) {
         this.context = context;
     }
 
-    pub fn Run(&mut this, function: *mut MIRFunctionDeclaration) -> bool {
-        this.function = function;
+    pub fn Run(&mut this, function: &mut MIRFunctionDeclaration) -> bool {
+        this.function = Some(function);
         this.FindPromotableAllocas();
         if this.allocas.Empty() { return false; }
         this.control_flow.Compute(function);
@@ -197,7 +197,7 @@ class MIRPromoteAllocas {
         this.PlacePhis();
 
         for alloca in this.allocas {
-            this.current.PushBack(this.context->arena.New<MIRConstantUndef>(alloca->_type));
+            this.current.PushBack(this.context.New<MIRConstantUndef>(alloca._type));
         }
 
         this.Rename(0);
@@ -207,34 +207,34 @@ class MIRPromoteAllocas {
         true
     }
 
-    fn IsScalar(&this, _type: *MIRType) -> bool {
-        _type->kind == MIRTypeKind::Integer || _type->kind == MIRTypeKind::Pointer || _type->kind == MIRTypeKind::Float
+    fn IsScalar(&this, _type: &MIRType) -> bool {
+        _type.kind == MIRTypeKind::Integer || _type.kind == MIRTypeKind::Pointer || _type.kind == MIRTypeKind::Float
     }
 
-    fn SameType(&this, first: *MIRType, second: *MIRType) -> bool {
-        if first->kind != second->kind {
+    fn SameType(&this, first: &MIRType, second: &MIRType) -> bool {
+        if first.kind != second.kind {
             false
         } else {
-            match first->kind {
-                MIRTypeKind::Integer => (first as *MIRIntegerType)->width == (second as *MIRIntegerType)->width,
-                MIRTypeKind::Float => (first as *MIRFloatType)->width == (second as *MIRFloatType)->width,
+            match first.kind {
+                MIRTypeKind::Integer => (first as &MIRIntegerType).width == (second as &MIRIntegerType).width,
+                MIRTypeKind::Float => (first as &MIRFloatType).width == (second as &MIRFloatType).width,
                 _ => true
             }
         }
     }
 
-    fn Slot(&this, value: *MIRValue) -> usize {
+    fn Slot(&this, value: &MIRValue) -> usize {
         this.slots.Get(&value, MIR_NO_BLOCK)
     }
 
     fn FindPromotableAllocas(&mut this) {
-        let mut candidates = Vector<*mut MIRAllocaInstruction>();
+        let mut candidates = Vector<&mut MIRAllocaInstruction>();
         let mut candidate_slots = Map<*MIRValue, usize>();
 
-        for instruction in this.function->blocks[0]->instructions {
-            if instruction->kind != MIRInstructionKind::Alloca { continue; }
-            let alloca = instruction as *mut MIRAllocaInstruction;
-            if !this.IsScalar(alloca->_type) { continue; }
+        for instruction in this.function.Unwrap().blocks[0].instructions {
+            if instruction.kind != MIRInstructionKind::Alloca { continue; }
+            let alloca = instruction as &mut MIRAllocaInstruction;
+            if !this.IsScalar(alloca._type) { continue; }
             candidate_slots[alloca] = candidates.Length();
             candidates.PushBack(alloca);
         }
@@ -246,26 +246,25 @@ class MIRPromoteAllocas {
             promotable.PushBack(true);
         }
 
-        for block in this.function->blocks {
-            for k in 0..(block->instructions.Length() + 1) {
-                let mut instruction: *MIRInstruction = block->terminator;
-                if k < block->instructions.Length() { instruction = block->instructions[k]; }
-                if instruction == null { continue; }
+        for block in this.function.Unwrap().blocks {
+            for k in 0..(block.instructions.Length() + 1) {
+                let current: Option<&MIRInstruction> = if k < block.instructions.Length() { Some(block.instructions[k]) } else if let Some(terminator) = block.terminator { Some(terminator) } else { None };
+                let Some(instruction) = current else { continue; };
 
                 for operand in MIROperands(instruction) {
                     let slot = candidate_slots.Get(operand, MIR_NO_BLOCK);
                     if slot == MIR_NO_BLOCK { continue; }
-                    let _type = candidates[slot]->_type;
+                    let _type = candidates[slot]._type;
                     let mut allowed = false;
 
-                    match instruction->kind {
+                    match instruction.kind {
                         MIRInstructionKind::Load => {
-                            let load = instruction as *MIRLoadInstruction;
-                            allowed = !load->_volatile && this.SameType(load->_type, _type);
+                            let load = instruction as &MIRLoadInstruction;
+                            allowed = !load._volatile && this.SameType(load._type, _type);
                         },
                         MIRInstructionKind::Store => {
-                            let store = instruction as *MIRStoreInstruction;
-                            allowed = !store->_volatile && store->pointer == operand && store->value != operand && this.SameType(store->value->_type, _type);
+                            let store = instruction as &MIRStoreInstruction;
+                            allowed = !store._volatile && SameObject(store.pointer, operand) && !SameObject(store.value, operand) && this.SameType(store.value._type, _type);
                         },
                         _ => {}
                     }
@@ -286,10 +285,10 @@ class MIRPromoteAllocas {
         let mut store_slots = Vector<usize>();
         let mut store_blocks = Vector<usize>();
 
-        for b in 0..this.function->blocks.Length() {
-            for instruction in this.function->blocks[b]->instructions {
-                if instruction->kind != MIRInstructionKind::Store { continue; }
-                let slot = this.Slot((instruction as *MIRStoreInstruction)->pointer);
+        for b in 0..this.function.Unwrap().blocks.Length() {
+            for instruction in this.function.Unwrap().blocks[b].instructions {
+                if instruction.kind != MIRInstructionKind::Store { continue; }
+                let slot = this.Slot((instruction as &MIRStoreInstruction).pointer);
                 if slot == MIR_NO_BLOCK { continue; }
                 store_slots.PushBack(slot);
                 store_blocks.PushBack(b);
@@ -301,7 +300,7 @@ class MIRPromoteAllocas {
             let mut has_phi = Vector<bool>();
             let mut queued = Vector<bool>();
 
-            for _ in 0..this.function->blocks.Length() {
+            for _ in 0..this.function.Unwrap().blocks.Length() {
                 has_phi.PushBack(false);
                 queued.PushBack(false);
             }
@@ -319,8 +318,8 @@ class MIRPromoteAllocas {
                     let target = this.control_flow.frontier[k];
                     if has_phi[target] { continue; }
                     has_phi[target] = true;
-                    let phi = this.context->arena.New<MIRPhiInstruction>(this.function->GetUniqueName(&alloca->name), alloca->_type);
-                    this.function->blocks[target]->instructions.Insert(0, phi);
+                    let phi = this.context.New<MIRPhiInstruction>(this.function.Unwrap().GetUniqueName(&alloca.name), alloca._type);
+                    this.function.Unwrap().blocks[target].instructions.Insert(0, phi);
                     this.phis.PushBack(phi);
                     this.phi_slots.PushBack(slot);
                     this.phi_blocks.PushBack(target);
@@ -334,14 +333,14 @@ class MIRPromoteAllocas {
         }
     }
 
-    fn Define(&mut this, slot: usize, value: *MIRValue) {
+    fn Define(&mut this, slot: usize, value: &MIRValue) {
         this.undo_slots.PushBack(slot);
         this.undo_values.PushBack(this.current[slot]);
         this.current[slot] = value;
     }
 
     fn Rename(&mut this, index: usize) {
-        let block = this.function->blocks[index];
+        let block = this.function.Unwrap().blocks[index];
         let saved = this.undo_slots.Length();
 
         for i in 0..this.phis.Length() {
@@ -350,16 +349,16 @@ class MIRPromoteAllocas {
             }
         }
 
-        let mut kept = Vector<*mut MIRInstruction>();
+        let mut kept = Vector<&mut MIRInstruction>();
 
-        for instruction in block->instructions {
-            match instruction->kind {
+        for instruction in block.instructions {
+            match instruction.kind {
                 MIRInstructionKind::Alloca if this.Slot(instruction) != MIR_NO_BLOCK => {
                     continue;
                 },
                 MIRInstructionKind::Load => {
-                    let load = instruction as *MIRLoadInstruction;
-                    let slot = this.Slot(load->pointer);
+                    let load = instruction as &MIRLoadInstruction;
+                    let slot = this.Slot(load.pointer);
 
                     if slot != MIR_NO_BLOCK {
                         this.replacements[load] = this.current[slot];
@@ -367,11 +366,11 @@ class MIRPromoteAllocas {
                     }
                 },
                 MIRInstructionKind::Store => {
-                    let store = instruction as *MIRStoreInstruction;
-                    let slot = this.Slot(store->pointer);
+                    let store = instruction as &MIRStoreInstruction;
+                    let slot = this.Slot(store.pointer);
 
                     if slot != MIR_NO_BLOCK {
-                        this.Define(slot, store->value);
+                        this.Define(slot, store.value);
                         continue;
                     }
                 },
@@ -381,14 +380,14 @@ class MIRPromoteAllocas {
             kept.PushBack(instruction);
         }
 
-        block->instructions = kept;
+        block.instructions = kept;
 
         for k in this.control_flow.successor_offsets[index]..this.control_flow.successor_offsets[index + 1] {
             let successor = this.control_flow.successors[k];
 
             for i in 0..this.phis.Length() {
                 if this.phi_blocks[i] == successor {
-                    this.phis[i]->AddIncoming(this.current[this.phi_slots[i]], block);
+                    this.phis[i].AddIncoming(this.current[this.phi_slots[i]], block);
                 }
             }
         }
@@ -403,12 +402,8 @@ class MIRPromoteAllocas {
         }
     }
 
-    fn Resolve(&this, mut value: *MIRValue) -> *MIRValue {
-        while value != null && this.replacements.Contains(&value) {
-            value = this.replacements.Get(&value, null);
-        }
-
-        value
+    fn Resolve(&this, mut value: &MIRValue) -> &MIRValue {
+        MIRResolveValue(&this.replacements, value)
     }
 
     fn SimplifyPhis(&mut this) {
@@ -418,111 +413,114 @@ class MIRPromoteAllocas {
             changed = false;
 
             for phi in this.phis {
-                if this.replacements.Contains(&phi) { continue; }
-                let mut unique: *MIRValue = null;
+                if this.replacements.Contains(&(phi as *MIRValue)) { continue; }
+                let mut unique: Option<&MIRValue> = None;
                 let mut trivial = true;
 
-                for incoming in phi->incomings {
+                for incoming in phi.incomings {
                     let value = this.Resolve(incoming.value);
-                    if value == phi as *MIRValue || value == unique { continue; }
+                    if SameObject(value, phi as &MIRValue) { continue; }
 
-                    if unique != null {
+                    if let Some(first) = unique {
+                        if SameObject(value, first) { continue; }
                         trivial = false;
                         break;
-                    } unique = value;
+                    }
+
+                    unique = Some(value);
                 }
 
-                if trivial && unique != null {
-                    this.replacements[phi] = unique;
+                if trivial && unique.IsSome() {
+                    this.replacements[phi] = unique.Unwrap();
                     changed = true;
                 }
             }
         }
     }
 
-    fn ResolveOperands(&mut this, instruction: *mut MIRInstruction) {
-        let kind = instruction->kind;
+    fn ResolveOperands(&mut this, instruction: &mut MIRInstruction) {
+        let kind = instruction.kind;
 
         match kind {
             MIRInstructionKind::Load => {
-                let load = instruction as *mut MIRLoadInstruction;
-                load->pointer = this.Resolve(load->pointer);
+                let load = instruction as &mut MIRLoadInstruction;
+                load.pointer = this.Resolve(load.pointer);
             },
             MIRInstructionKind::Store => {
-                let store = instruction as *mut MIRStoreInstruction;
-                (store->value, store->pointer) = (this.Resolve(store->value), this.Resolve(store->pointer));
+                let store = instruction as &mut MIRStoreInstruction;
+                (store.value, store.pointer) = (this.Resolve(store.value), this.Resolve(store.pointer));
             },
             MIRInstructionKind::ArrayGEP => {
-                let gep = instruction as *mut MIRArrayGEPInstruction;
-                (gep->pointer, gep->index) = (this.Resolve(gep->pointer), this.Resolve(gep->index));
+                let gep = instruction as &mut MIRArrayGEPInstruction;
+                (gep.pointer, gep.index) = (this.Resolve(gep.pointer), this.Resolve(gep.index));
             },
             MIRInstructionKind::StructGEP => {
-                let gep = instruction as *mut MIRStructGEPInstruction;
-                gep->pointer = this.Resolve(gep->pointer);
+                let gep = instruction as &mut MIRStructGEPInstruction;
+                gep.pointer = this.Resolve(gep.pointer);
             },
             MIRInstructionKind::Unary => {
-                let unary = instruction as *mut MIRUnaryInstruction;
-                unary->operand = this.Resolve(unary->operand);
+                let unary = instruction as &mut MIRUnaryInstruction;
+                unary.operand = this.Resolve(unary.operand);
             },
             MIRInstructionKind::Binary => {
-                let binary = instruction as *mut MIRBinaryInstruction;
-                (binary->left, binary->right) = (this.Resolve(binary->left), this.Resolve(binary->right));
+                let binary = instruction as &mut MIRBinaryInstruction;
+                (binary.left, binary.right) = (this.Resolve(binary.left), this.Resolve(binary.right));
             },
             MIRInstructionKind::Call => {
-                let call = instruction as *mut MIRCallInstruction;
-                call->callee = this.Resolve(call->callee);
+                let call = instruction as &mut MIRCallInstruction;
+                call.callee = this.Resolve(call.callee);
 
-                for i in 0..call->arguments.Length() {
-                    call->arguments[i] = this.Resolve(call->arguments[i]);
+                for i in 0..call.arguments.Length() {
+                    call.arguments[i] = this.Resolve(call.arguments[i]);
                 }
             },
             MIRInstructionKind::Cast => {
-                let cast = instruction as *mut MIRCastInstruction;
-                cast->value = this.Resolve(cast->value);
+                let cast = instruction as &mut MIRCastInstruction;
+                cast.value = this.Resolve(cast.value);
             },
             MIRInstructionKind::Select => {
-                let select = instruction as *mut MIRSelectInstruction;
-                select->condition = this.Resolve(select->condition);
-                select->then_value = this.Resolve(select->then_value);
-                select->else_value = this.Resolve(select->else_value);
+                let select = instruction as &mut MIRSelectInstruction;
+                select.condition = this.Resolve(select.condition);
+                select.then_value = this.Resolve(select.then_value);
+                select.else_value = this.Resolve(select.else_value);
             },
             MIRInstructionKind::Phi => {
-                let phi = instruction as *mut MIRPhiInstruction;
+                let phi = instruction as &mut MIRPhiInstruction;
 
-                for i in 0..phi->incomings.Length() {
-                    phi->incomings[i].value = this.Resolve(phi->incomings[i].value);
+                for i in 0..phi.incomings.Length() {
+                    phi.incomings[i].value = this.Resolve(phi.incomings[i].value);
                 }
             },
             MIRInstructionKind::Assembly => {
-                let assembly = instruction as *mut MIRAssemblyInstruction;
+                let assembly = instruction as &mut MIRAssemblyInstruction;
 
-                for i in 0..assembly->inputs.Length() {
-                    let operand = assembly->inputs[i];
-                    let value = this.Resolve(operand->value);
-                    if value != operand->value { assembly->inputs[i] = this.context->arena.New<MIRAssemblyOperand>(operand->name.Copy(), value); }
+                for i in 0..assembly.inputs.Length() {
+                    let operand = assembly.inputs[i];
+                    let value = this.Resolve(operand.value);
+                    if !SameObject(value, operand.value) { assembly.inputs[i] = this.context.New<MIRAssemblyOperand>(operand.name.Copy(), value); }
                 }
 
-                for i in 0..assembly->outputs.Length() {
-                    let operand = assembly->outputs[i];
-                    let value = this.Resolve(operand->value);
-                    if value != operand->value { assembly->outputs[i] = this.context->arena.New<MIRAssemblyOperand>(operand->name.Copy(), value); }
+                for i in 0..assembly.outputs.Length() {
+                    let operand = assembly.outputs[i];
+                    let value = this.Resolve(operand.value);
+                    if !SameObject(value, operand.value) { assembly.outputs[i] = this.context.New<MIRAssemblyOperand>(operand.name.Copy(), value); }
                 }
             },
             MIRInstructionKind::Terminator => {
-                let terminator = instruction as *mut MIRTerminator;
+                let terminator = instruction as &mut MIRTerminator;
 
-                match terminator->kind {
+                match terminator.kind {
                     MIRTerminatorKind::Return => {
-                        let _return = terminator as *mut MIRReturnInstruction;
-                        _return->value = this.Resolve(_return->value);
+                        let _return = terminator as &mut MIRReturnInstruction;
+                        if let Some(value) = _return.value { _return.value = Some(this.Resolve(value)); }
                     },
                     MIRTerminatorKind::ConditionalBranch => {
-                        let branch = terminator as *mut MIRConditionalBranchInstruction;
-                        branch->condition = this.Resolve(branch->condition);
+                        let branch = terminator as &mut MIRConditionalBranchInstruction;
+                        branch.condition = this.Resolve(branch.condition);
                     },
                     MIRTerminatorKind::Switch => {
-                        let switch = terminator as *mut MIRSwitchInstruction;
-                        switch->value = this.Resolve(switch->value);
+                        let switch = terminator as &mut MIRSwitchInstruction;
+                        switch.value = this.Resolve(switch.value);
                     },
                     _ => {}
                 }
@@ -532,13 +530,13 @@ class MIRPromoteAllocas {
     }
 
     fn ResolveAll(&mut this) {
-        for block in this.function->blocks {
-            for instruction in block->instructions {
+        for block in this.function.Unwrap().blocks {
+            for instruction in block.instructions {
                 this.ResolveOperands(instruction);
             }
 
-            if block->terminator != null {
-                this.ResolveOperands(block->terminator);
+            if let Some(terminator) = block.terminator {
+                this.ResolveOperands(terminator);
             }
         }
     }
@@ -554,15 +552,14 @@ class MIRPromoteAllocas {
             dead.PushBack(false);
         }
 
-        for block in this.function->blocks {
-            for k in 0..(block->instructions.Length() + 1) {
-                let mut instruction: *MIRInstruction = block->terminator;
-                if k < block->instructions.Length() { instruction = block->instructions[k]; }
-                if instruction == null { continue; }
+        for block in this.function.Unwrap().blocks {
+            for k in 0..(block.instructions.Length() + 1) {
+                let current: Option<&MIRInstruction> = if k < block.instructions.Length() { Some(block.instructions[k]) } else if let Some(terminator) = block.terminator { Some(terminator) } else { None };
+                let Some(instruction) = current else { continue; };
 
                 for operand in MIROperands(instruction) {
                     let index = indices.Get(operand, MIR_NO_BLOCK);
-                    if index != MIR_NO_BLOCK && operand != instruction as *MIRValue { uses[index] += 1; }
+                    if index != MIR_NO_BLOCK && !SameObject(operand, instruction as &MIRValue) { uses[index] += 1; }
                 }
             }
         }
@@ -579,9 +576,9 @@ class MIRPromoteAllocas {
         while let Option<usize>::Some(index) = worklist.PopBack() {
             let phi = this.phis[index];
 
-            for incoming in phi->incomings {
+            for incoming in phi.incomings {
                 let index = indices.Get(&incoming.value, MIR_NO_BLOCK);
-                if index == MIR_NO_BLOCK || dead[index] || incoming.value == phi as *MIRValue { continue; }
+                if index == MIR_NO_BLOCK || dead[index] || SameObject(incoming.value, phi as &MIRValue) { continue; }
                 uses[index] -= 1;
 
                 if uses[index] == 0 {
@@ -591,123 +588,123 @@ class MIRPromoteAllocas {
             }
         }
 
-        for block in this.function->blocks {
-            let mut kept = Vector<*mut MIRInstruction>();
+        for block in this.function.Unwrap().blocks {
+            let mut kept = Vector<&mut MIRInstruction>();
 
-            for instruction in block->instructions {
-                let index = if instruction->kind == MIRInstructionKind::Phi { indices.Get(&instruction, MIR_NO_BLOCK) } else { MIR_NO_BLOCK };
+            for instruction in block.instructions {
+                let index = if instruction.kind == MIRInstructionKind::Phi { indices.Get(&(instruction as *MIRValue), MIR_NO_BLOCK) } else { MIR_NO_BLOCK };
                 if index == MIR_NO_BLOCK || !dead[index] { kept.PushBack(instruction); }
             }
 
-            block->instructions = kept;
+            block.instructions = kept;
         }
     }
 }
 
-fn MIRResolveValue(map: &Map<*MIRValue, *MIRValue>, mut value: *MIRValue) -> *MIRValue {
-    while value != null && map.Contains(&value) {
-        value = map.Get(&value, null);
-    }
-
+fn MIRResolveValue(map: &Map<*MIRValue, &MIRValue>, mut value: &MIRValue) -> &MIRValue {
+    while let Some(replacement) = map.Lookup(&(value as *MIRValue)) { value = replacement; }
     value
 }
 
-fn MIRResolveBlock(map: &Map<*MIRBlock, *mut MIRBlock>, block: *MIRBlock) -> *MIRBlock {
-    if block != null && map.Contains(&block) { map.Get(&block, null) } else { block }
+fn MIRResolveBlock(map: &Map<*MIRBlock, &mut MIRBlock>, block: &MIRBlock) -> &MIRBlock {
+    match map.Lookup(&(block as *MIRBlock)) {
+        Some(replacement) => replacement,
+        None => block
+    }
 }
 
-fn MIRRemapOperands(context: *mut MIRContext, instruction: *mut MIRInstruction, values: &Map<*MIRValue, *MIRValue>, blocks: &Map<*MIRBlock, *mut MIRBlock>) {
-    match instruction->kind {
+fn MIRRemapOperands(context: &mut MIRContext, instruction: &mut MIRInstruction, values: &Map<*MIRValue, &MIRValue>, blocks: &Map<*MIRBlock, &mut MIRBlock>) {
+    match instruction.kind {
         MIRInstructionKind::Load => {
-            let load = instruction as *mut MIRLoadInstruction;
-            load->pointer = MIRResolveValue(values, load->pointer);
+            let load = instruction as &mut MIRLoadInstruction;
+            load.pointer = MIRResolveValue(values, load.pointer);
         },
         MIRInstructionKind::Store => {
-            let store = instruction as *mut MIRStoreInstruction;
-            (store->value, store->pointer) = (MIRResolveValue(values, store->value), MIRResolveValue(values, store->pointer));
+            let store = instruction as &mut MIRStoreInstruction;
+            (store.value, store.pointer) = (MIRResolveValue(values, store.value), MIRResolveValue(values, store.pointer));
         },
         MIRInstructionKind::ArrayGEP => {
-            let gep = instruction as *mut MIRArrayGEPInstruction;
-            (gep->pointer, gep->index) = (MIRResolveValue(values, gep->pointer), MIRResolveValue(values, gep->index));
+            let gep = instruction as &mut MIRArrayGEPInstruction;
+            (gep.pointer, gep.index) = (MIRResolveValue(values, gep.pointer), MIRResolveValue(values, gep.index));
         },
         MIRInstructionKind::StructGEP => {
-            let gep = instruction as *mut MIRStructGEPInstruction;
-            gep->pointer = MIRResolveValue(values, gep->pointer);
+            let gep = instruction as &mut MIRStructGEPInstruction;
+            gep.pointer = MIRResolveValue(values, gep.pointer);
         },
         MIRInstructionKind::Unary => {
-            let unary = instruction as *mut MIRUnaryInstruction;
-            unary->operand = MIRResolveValue(values, unary->operand);
+            let unary = instruction as &mut MIRUnaryInstruction;
+            unary.operand = MIRResolveValue(values, unary.operand);
         },
         MIRInstructionKind::Binary => {
-            let binary = instruction as *mut MIRBinaryInstruction;
-            (binary->left, binary->right) = (MIRResolveValue(values, binary->left), MIRResolveValue(values, binary->right));
+            let binary = instruction as &mut MIRBinaryInstruction;
+            (binary.left, binary.right) = (MIRResolveValue(values, binary.left), MIRResolveValue(values, binary.right));
         },
         MIRInstructionKind::Call => {
-            let call = instruction as *mut MIRCallInstruction;
-            call->callee = MIRResolveValue(values, call->callee);
+            let call = instruction as &mut MIRCallInstruction;
+            call.callee = MIRResolveValue(values, call.callee);
 
-            for i in 0..call->arguments.Length() {
-                call->arguments[i] = MIRResolveValue(values, call->arguments[i]);
+            for i in 0..call.arguments.Length() {
+                call.arguments[i] = MIRResolveValue(values, call.arguments[i]);
             }
         },
         MIRInstructionKind::Cast => {
-            let cast = instruction as *mut MIRCastInstruction;
-            cast->value = MIRResolveValue(values, cast->value);
+            let cast = instruction as &mut MIRCastInstruction;
+            cast.value = MIRResolveValue(values, cast.value);
         },
         MIRInstructionKind::Select => {
-            let select = instruction as *mut MIRSelectInstruction;
-            select->condition = MIRResolveValue(values, select->condition);
-            select->then_value = MIRResolveValue(values, select->then_value);
-            select->else_value = MIRResolveValue(values, select->else_value);
+            let select = instruction as &mut MIRSelectInstruction;
+            select.condition = MIRResolveValue(values, select.condition);
+            select.then_value = MIRResolveValue(values, select.then_value);
+            select.else_value = MIRResolveValue(values, select.else_value);
         },
         MIRInstructionKind::Phi => {
-            let phi = instruction as *mut MIRPhiInstruction;
+            let phi = instruction as &mut MIRPhiInstruction;
 
-            for i in 0..phi->incomings.Length() {
-                phi->incomings[i].value = MIRResolveValue(values, phi->incomings[i].value);
-                phi->incomings[i].block = MIRResolveBlock(blocks, phi->incomings[i].block);
+            for i in 0..phi.incomings.Length() {
+                phi.incomings[i].value = MIRResolveValue(values, phi.incomings[i].value);
+                phi.incomings[i].block = MIRResolveBlock(blocks, phi.incomings[i].block);
             }
         },
         MIRInstructionKind::Assembly => {
-            let assembly = instruction as *mut MIRAssemblyInstruction;
+            let assembly = instruction as &mut MIRAssemblyInstruction;
 
-            for i in 0..assembly->inputs.Length() {
-                let operand = assembly->inputs[i];
-                let value = MIRResolveValue(values, operand->value);
-                if value != operand->value { assembly->inputs[i] = context->arena.New<MIRAssemblyOperand>(operand->name.Copy(), value); }
+            for i in 0..assembly.inputs.Length() {
+                let operand = assembly.inputs[i];
+                let value = MIRResolveValue(values, operand.value);
+                if !SameObject(value, operand.value) { assembly.inputs[i] = context.New<MIRAssemblyOperand>(operand.name.Copy(), value); }
             }
 
-            for i in 0..assembly->outputs.Length() {
-                let operand = assembly->outputs[i];
-                let value = MIRResolveValue(values, operand->value);
-                if value != operand->value { assembly->outputs[i] = context->arena.New<MIRAssemblyOperand>(operand->name.Copy(), value); }
+            for i in 0..assembly.outputs.Length() {
+                let operand = assembly.outputs[i];
+                let value = MIRResolveValue(values, operand.value);
+                if !SameObject(value, operand.value) { assembly.outputs[i] = context.New<MIRAssemblyOperand>(operand.name.Copy(), value); }
             }
         },
         MIRInstructionKind::Terminator => {
-            let terminator = instruction as *mut MIRTerminator;
+            let terminator = instruction as &mut MIRTerminator;
 
-            match terminator->kind {
+            match terminator.kind {
                 MIRTerminatorKind::Return => {
-                    let _return = terminator as *mut MIRReturnInstruction;
-                    _return->value = MIRResolveValue(values, _return->value);
+                    let _return = terminator as &mut MIRReturnInstruction;
+                    if let Some(value) = _return.value { _return.value = Some(MIRResolveValue(values, value)); }
                 },
                 MIRTerminatorKind::Branch => {
-                    let branch = terminator as *mut MIRBranchInstruction;
-                    branch->target = MIRResolveBlock(blocks, branch->target);
+                    let branch = terminator as &mut MIRBranchInstruction;
+                    branch.target = MIRResolveBlock(blocks, branch.target);
                 },
                 MIRTerminatorKind::ConditionalBranch => {
-                    let branch = terminator as *mut MIRConditionalBranchInstruction;
-                    branch->condition = MIRResolveValue(values, branch->condition);
-                    branch->then_target = MIRResolveBlock(blocks, branch->then_target);
-                    branch->else_target = MIRResolveBlock(blocks, branch->else_target);
+                    let branch = terminator as &mut MIRConditionalBranchInstruction;
+                    branch.condition = MIRResolveValue(values, branch.condition);
+                    branch.then_target = MIRResolveBlock(blocks, branch.then_target);
+                    branch.else_target = MIRResolveBlock(blocks, branch.else_target);
                 },
                 MIRTerminatorKind::Switch => {
-                    let switch = terminator as *mut MIRSwitchInstruction;
-                    switch->value = MIRResolveValue(values, switch->value);
-                    switch->default_target = MIRResolveBlock(blocks, switch->default_target);
+                    let switch = terminator as &mut MIRSwitchInstruction;
+                    switch.value = MIRResolveValue(values, switch.value);
+                    switch.default_target = MIRResolveBlock(blocks, switch.default_target);
 
-                    for i in 0..switch->cases.Length() {
-                        switch->cases[i].target = MIRResolveBlock(blocks, switch->cases[i].target);
+                    for i in 0..switch.cases.Length() {
+                        switch.cases[i].target = MIRResolveBlock(blocks, switch.cases[i].target);
                     }
                 },
                 _ => {}
@@ -717,16 +714,16 @@ fn MIRRemapOperands(context: *mut MIRContext, instruction: *mut MIRInstruction, 
     }
 }
 
-fn MIRRemapFunction(context: *mut MIRContext, function: *mut MIRFunctionDeclaration, values: &Map<*MIRValue, *MIRValue>) {
-    let blocks = Map<*MIRBlock, *mut MIRBlock>();
+fn MIRRemapFunction(context: &mut MIRContext, function: &mut MIRFunctionDeclaration, values: &Map<*MIRValue, &MIRValue>) {
+    let blocks = Map<*MIRBlock, &mut MIRBlock>();
 
-    for block in function->blocks {
-        for instruction in block->instructions {
+    for block in function.blocks {
+        for instruction in block.instructions {
             MIRRemapOperands(context, instruction, values, &blocks);
         }
 
-        if block->terminator != null {
-            MIRRemapOperands(context, block->terminator as *mut MIRInstruction, values, &blocks);
+        if let Some(terminator) = block.terminator {
+            MIRRemapOperands(context, terminator as &mut MIRInstruction, values, &blocks);
         }
     }
 }
@@ -773,73 +770,71 @@ class MIRValueCounts {
         slot
     }
 
-    pub fn Add(&mut this, key: *MIRValue, amount: i32) {
-        if key == null { return; }
+    pub fn Add(&mut this, key: &MIRValue, amount: i32) {
         if (this.used + 1) * 2 > this.keys.Length() { this.Resize(this.keys.Length() * 2); }
         let slot = this.Slot(key);
         let count = this.counts[slot] as i32 + amount;
         this.counts[slot] = if count < 0 { 0 } else { count as u32 };
     }
 
-    pub fn Get(&mut this, key: *MIRValue) -> u32 {
-        if key == null { return 1; }
+    pub fn Get(&mut this, key: &MIRValue) -> u32 {
         if (this.used + 1) * 2 > this.keys.Length() { this.Resize(this.keys.Length() * 2); }
         this.counts[this.Slot(key)]
     }
 }
 
 class MIRInlineFunctions {
-    context: *mut MIRContext;
+    context: &mut MIRContext;
 
-    MIRInlineFunctions(&mut this, context: *mut MIRContext) {
+    MIRInlineFunctions(&mut this, context: &mut MIRContext) {
         this.context = context;
     }
 
-    pub fn Run(&mut this, module: *MIRModule) -> bool {
+    pub fn Run(&mut this, module: &MIRModule) -> bool {
         let mut changed = false;
 
-        for declaration in module->declarations {
-            if declaration->kind != MIRDeclarationKind::Function { continue; }
-            let function = declaration as *mut MIRFunctionDeclaration;
-            function->inline_size = if this.IsCandidate(function) { this.Size(function) } else { MIR_INLINE_LIMIT + 1 };
+        for declaration in module.declarations {
+            if declaration.kind != MIRDeclarationKind::Function { continue; }
+            let function = declaration as &mut MIRFunctionDeclaration;
+            function.inline_size = if this.IsCandidate(function) { this.Size(function) } else { MIR_INLINE_LIMIT + 1 };
         }
 
-        for declaration in module->declarations {
-            if declaration->kind != MIRDeclarationKind::Function { continue; }
-            let function = declaration as *mut MIRFunctionDeclaration;
-            if function->blocks.Empty() { continue; }
+        for declaration in module.declarations {
+            if declaration.kind != MIRDeclarationKind::Function { continue; }
+            let function = declaration as &mut MIRFunctionDeclaration;
+            if function.blocks.Empty() { continue; }
             if !this.InlineCalls(function) { continue; }
             changed = true;
-            if function->inline_size <= MIR_INLINE_LIMIT { function->inline_size = this.Size(function); }
+            if function.inline_size <= MIR_INLINE_LIMIT { function.inline_size = this.Size(function); }
         }
 
         changed
     }
 
-    fn IsCandidate(&this, callee: *MIRFunctionDeclaration) -> bool {
-        if callee->blocks.Empty() || this.Size(callee) > MIR_INLINE_LIMIT { return false; }
-        if callee->_type->kind != MIRTypeKind::Function || (callee->_type as *MIRFunctionType)->var_arg { return false; }
-        if callee->return_attributes.sret != null { return false; }
+    fn IsCandidate(&this, callee: &MIRFunctionDeclaration) -> bool {
+        if callee.blocks.Empty() || this.Size(callee) > MIR_INLINE_LIMIT { return false; }
+        if callee._type.kind != MIRTypeKind::Function || (callee._type as &MIRFunctionType).var_arg { return false; }
+        if callee.return_attributes.sret.IsSome() { return false; }
 
-        for parameter in callee->parameters {
-            if parameter->attributes.sret != null || parameter->attributes.byval != null || parameter->attributes.stack_align != 0 { return false; }
+        for parameter in callee.parameters {
+            if parameter.attributes.sret.IsSome() || parameter.attributes.byval.IsSome() || parameter.attributes.stack_align != 0 { return false; }
         }
 
-        for block in callee->blocks {
-            for instruction in block->instructions {
-                if instruction->kind == MIRInstructionKind::Assembly && (instruction as *MIRAssemblyInstruction)->text.Contains(':') { return false; }
+        for block in callee.blocks {
+            for instruction in block.instructions {
+                if instruction.kind == MIRInstructionKind::Assembly && (instruction as &MIRAssemblyInstruction).text.Contains(':') { return false; }
             }
         }
 
         true
     }
 
-    fn Size(&this, function: *MIRFunctionDeclaration) -> usize {
+    fn Size(&this, function: &MIRFunctionDeclaration) -> usize {
         let mut size: usize = 0;
 
-        for block in function->blocks {
-            for instruction in block->instructions {
-                if instruction->kind != MIRInstructionKind::Alloca { size += 1; }
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if instruction.kind != MIRInstructionKind::Alloca { size += 1; }
             }
 
             size += 1;
@@ -848,27 +843,27 @@ class MIRInlineFunctions {
         size
     }
 
-    fn Callee(&this, call: *MIRCallInstruction) -> *mut MIRFunctionDeclaration {
-        let callee = call->callee;
-        if callee->kind != MIRValueKind::DeclarationReference { return null; }
-        let declaration = (callee as *MIRDeclarationReference)->declaration;
-        if declaration->kind != MIRDeclarationKind::Function { return null; }
-        declaration as *mut MIRFunctionDeclaration
+    fn Callee(&this, call: &MIRCallInstruction) -> Option<&mut MIRFunctionDeclaration> {
+        let callee = call.callee;
+        if callee.kind != MIRValueKind::DeclarationReference { return None; }
+        let declaration = (callee as &MIRDeclarationReference).declaration;
+        if declaration.kind != MIRDeclarationKind::Function { return None; }
+        Some(declaration as &mut MIRFunctionDeclaration)
     }
 
-    fn IsInlinable(&this, caller: *MIRFunctionDeclaration, call: *MIRCallInstruction, callee: *MIRFunctionDeclaration) -> bool {
-        if callee == caller || callee->inline_size > MIR_INLINE_LIMIT { return false; }
-        if callee->parameters.Length() != call->arguments.Length() || call->return_attributes.sret != null { return false; }
+    fn IsInlinable(&this, caller: &MIRFunctionDeclaration, call: &MIRCallInstruction, callee: &MIRFunctionDeclaration) -> bool {
+        if SameObject(callee, caller) || callee.inline_size > MIR_INLINE_LIMIT { return false; }
+        if callee.parameters.Length() != call.arguments.Length() || call.return_attributes.sret.IsSome() { return false; }
 
-        for attributes in call->attributes {
-            if attributes.sret != null || attributes.byval != null || attributes.stack_align != 0 { return false; }
+        for attributes in call.attributes {
+            if attributes.sret.IsSome() || attributes.byval.IsSome() || attributes.stack_align != 0 { return false; }
         }
 
-        for block in callee->blocks {
-            for instruction in block->instructions {
-                if instruction->kind == MIRInstructionKind::Call {
-                    let inner = this.Callee(instruction as *MIRCallInstruction);
-                    if inner == callee || inner == caller { return false; }
+        for block in callee.blocks {
+            for instruction in block.instructions {
+                if instruction.kind == MIRInstructionKind::Call {
+                    let inner = this.Callee(instruction as &MIRCallInstruction);
+                    if let Some(target) = inner { if SameObject(target, callee) || SameObject(target, caller) { return false; } }
                 }
             }
         }
@@ -876,29 +871,29 @@ class MIRInlineFunctions {
         true
     }
 
-    fn InlineCalls(&mut this, function: *mut MIRFunctionDeclaration) -> bool {
-        let mut replacements = Map<*MIRValue, *MIRValue>();
+    fn InlineCalls(&mut this, function: &mut MIRFunctionDeclaration) -> bool {
+        let mut replacements = Map<*MIRValue, &MIRValue>();
         let mut budget = MIR_INLINE_BUDGET;
         let mut changed = false;
         let mut b: usize = 0;
 
-        while b < function->blocks.Length() {
-            let block = function->blocks[b];
+        while b < function.blocks.Length() {
+            let block = function.blocks[b];
             let mut i: usize = 0;
 
-            while i < block->instructions.Length() {
-                let instruction = block->instructions[i];
+            while i < block.instructions.Length() {
+                let instruction = block.instructions[i];
 
-                if instruction->kind == MIRInstructionKind::Call {
-                    let call = instruction as *mut MIRCallInstruction;
+                if instruction.kind == MIRInstructionKind::Call {
+                    let call = instruction as &mut MIRCallInstruction;
                     let callee = this.Callee(call);
 
-                    if callee != null && this.IsInlinable(function, call, callee) {
-                        let size = callee->inline_size;
+                    if callee.IsSome() && this.IsInlinable(function, call, callee.Unwrap()) {
+                        let size = callee.Unwrap().inline_size;
 
                         if size <= budget {
                             budget -= size;
-                            this.InlineCall(function, block, i, call, callee, &mut replacements);
+                            this.InlineCall(function, block, i, call, callee.Unwrap(), &mut replacements);
                             changed = true;
                             break;
                         }
@@ -918,188 +913,187 @@ class MIRInlineFunctions {
         changed
     }
 
-    fn Clone(&mut this, instruction: *MIRInstruction) -> *mut MIRInstruction {
-        let arena = &mut this.context->arena;
+    fn Clone(&mut this, instruction: &MIRInstruction) -> &mut MIRInstruction {
+        let context = &mut this.context;
 
-        match instruction->kind {
+        match instruction.kind {
             MIRInstructionKind::Alloca => {
-                let alloca = instruction as *MIRAllocaInstruction;
-                arena.New<MIRAllocaInstruction>(instruction->name.Copy(), alloca->_type, (instruction as *MIRValue)->_type) as *mut MIRInstruction
+                let alloca = instruction as &MIRAllocaInstruction;
+                context.New<MIRAllocaInstruction>(instruction.name.Copy(), alloca._type, (instruction as &MIRValue)._type) as &mut MIRInstruction
             },
             MIRInstructionKind::Load => {
-                let load = instruction as *MIRLoadInstruction;
-                let clone = arena.New<MIRLoadInstruction>(instruction->name.Copy(), load->pointer, (instruction as *MIRValue)->_type, load->_volatile);
-                clone->alignment = load->alignment;
-                clone as *mut MIRInstruction
+                let load = instruction as &MIRLoadInstruction;
+                let clone = context.New<MIRLoadInstruction>(instruction.name.Copy(), load.pointer, (instruction as &MIRValue)._type, load._volatile);
+                clone.alignment = load.alignment;
+                clone as &mut MIRInstruction
             },
             MIRInstructionKind::Store => {
-                let store = instruction as *MIRStoreInstruction;
-                let clone = arena.New<MIRStoreInstruction>(store->value, store->pointer, (instruction as *MIRValue)->_type, store->_volatile);
-                clone->alignment = store->alignment;
-                clone as *mut MIRInstruction
+                let store = instruction as &MIRStoreInstruction;
+                let clone = context.New<MIRStoreInstruction>(store.value, store.pointer, (instruction as &MIRValue)._type, store._volatile);
+                clone.alignment = store.alignment;
+                clone as &mut MIRInstruction
             },
             MIRInstructionKind::ArrayGEP => {
-                let gep = instruction as *MIRArrayGEPInstruction;
-                arena.New<MIRArrayGEPInstruction>(instruction->name.Copy(), gep->pointer, gep->index, (instruction as *MIRValue)->_type) as *mut MIRInstruction
+                let gep = instruction as &MIRArrayGEPInstruction;
+                context.New<MIRArrayGEPInstruction>(instruction.name.Copy(), gep.pointer, gep.index, (instruction as &MIRValue)._type) as &mut MIRInstruction
             },
             MIRInstructionKind::StructGEP => {
-                let gep = instruction as *MIRStructGEPInstruction;
-                arena.New<MIRStructGEPInstruction>(instruction->name.Copy(), gep->pointer, gep->index, (instruction as *MIRValue)->_type) as *mut MIRInstruction
+                let gep = instruction as &MIRStructGEPInstruction;
+                context.New<MIRStructGEPInstruction>(instruction.name.Copy(), gep.pointer, gep.index, (instruction as &MIRValue)._type) as &mut MIRInstruction
             },
             MIRInstructionKind::Unary => {
-                let unary = instruction as *MIRUnaryInstruction;
-                arena.New<MIRUnaryInstruction>(instruction->name.Copy(), unary->kind, unary->operand, (instruction as *MIRValue)->_type) as *mut MIRInstruction
+                let unary = instruction as &MIRUnaryInstruction;
+                context.New<MIRUnaryInstruction>(instruction.name.Copy(), unary.kind, unary.operand, (instruction as &MIRValue)._type) as &mut MIRInstruction
             },
             MIRInstructionKind::Binary => {
-                let binary = instruction as *MIRBinaryInstruction;
-                arena.New<MIRBinaryInstruction>(instruction->name.Copy(), binary->kind, binary->left, binary->right, (instruction as *MIRValue)->_type) as *mut MIRInstruction
+                let binary = instruction as &MIRBinaryInstruction;
+                context.New<MIRBinaryInstruction>(instruction.name.Copy(), binary.kind, binary.left, binary.right, (instruction as &MIRValue)._type) as &mut MIRInstruction
             },
             MIRInstructionKind::Call => {
-                let call = instruction as *MIRCallInstruction;
-                let clone = arena.New<MIRCallInstruction>(instruction->name.Copy(), call->callee, call->arguments.Copy(), (instruction as *MIRValue)->_type);
-                clone->attributes = call->attributes.Copy();
-                clone->return_attributes = call->return_attributes;
-                clone as *mut MIRInstruction
+                let call = instruction as &MIRCallInstruction;
+                let clone = context.New<MIRCallInstruction>(instruction.name.Copy(), call.callee, call.arguments.Copy(), (instruction as &MIRValue)._type);
+                clone.attributes = call.attributes.Copy();
+                clone.return_attributes = call.return_attributes;
+                clone as &mut MIRInstruction
             },
             MIRInstructionKind::Cast => {
-                let cast = instruction as *MIRCastInstruction;
-                arena.New<MIRCastInstruction>(instruction->name.Copy(), cast->kind, cast->value, (instruction as *MIRValue)->_type) as *mut MIRInstruction
+                let cast = instruction as &MIRCastInstruction;
+                context.New<MIRCastInstruction>(instruction.name.Copy(), cast.kind, cast.value, (instruction as &MIRValue)._type) as &mut MIRInstruction
             },
             MIRInstructionKind::Select => {
-                let select = instruction as *MIRSelectInstruction;
-                arena.New<MIRSelectInstruction>(instruction->name.Copy(), select->condition, select->then_value, select->else_value, (instruction as *MIRValue)->_type) as *mut MIRInstruction
+                let select = instruction as &MIRSelectInstruction;
+                context.New<MIRSelectInstruction>(instruction.name.Copy(), select.condition, select.then_value, select.else_value, (instruction as &MIRValue)._type) as &mut MIRInstruction
             },
             MIRInstructionKind::Phi => {
-                let phi = instruction as *MIRPhiInstruction;
-                let clone = arena.New<MIRPhiInstruction>(instruction->name.Copy(), (instruction as *MIRValue)->_type);
-                clone->incomings = phi->incomings.Copy();
-                clone as *mut MIRInstruction
+                let phi = instruction as &MIRPhiInstruction;
+                let clone = context.New<MIRPhiInstruction>(instruction.name.Copy(), (instruction as &MIRValue)._type);
+                clone.incomings = phi.incomings.Copy();
+                clone as &mut MIRInstruction
             },
             MIRInstructionKind::Assembly => {
-                let assembly = instruction as *MIRAssemblyInstruction;
-                arena.New<MIRAssemblyInstruction>(assembly->_volatile, assembly->text.Copy(), assembly->inputs.Copy(), assembly->outputs.Copy(), assembly->clobbers.Copy(), (instruction as *MIRValue)->_type) as *mut MIRInstruction
+                let assembly = instruction as &MIRAssemblyInstruction;
+                context.New<MIRAssemblyInstruction>(assembly._volatile, assembly.text.Copy(), assembly.inputs.Copy(), assembly.outputs.Copy(), assembly.clobbers.Copy(), (instruction as &MIRValue)._type) as &mut MIRInstruction
             },
             MIRInstructionKind::Terminator => {
-                let terminator = instruction as *MIRTerminator;
-                let _type = (instruction as *MIRValue)->_type;
+                let terminator = instruction as &MIRTerminator;
+                let _type = (instruction as &MIRValue)._type;
 
-                match terminator->kind {
-                    MIRTerminatorKind::Return => arena.New<MIRReturnInstruction>((terminator as *MIRReturnInstruction)->value, _type) as *mut MIRInstruction,
-                    MIRTerminatorKind::Branch => arena.New<MIRBranchInstruction>((terminator as *MIRBranchInstruction)->target, _type) as *mut MIRInstruction,
+                match terminator.kind {
+                    MIRTerminatorKind::Return => context.New<MIRReturnInstruction>((terminator as &MIRReturnInstruction).value, _type) as &mut MIRInstruction,
+                    MIRTerminatorKind::Branch => context.New<MIRBranchInstruction>((terminator as &MIRBranchInstruction).target, _type) as &mut MIRInstruction,
                     MIRTerminatorKind::ConditionalBranch => {
-                        let branch = terminator as *MIRConditionalBranchInstruction;
-                        arena.New<MIRConditionalBranchInstruction>(branch->condition, branch->then_target, branch->else_target, _type) as *mut MIRInstruction
+                        let branch = terminator as &MIRConditionalBranchInstruction;
+                        context.New<MIRConditionalBranchInstruction>(branch.condition, branch.then_target, branch.else_target, _type) as &mut MIRInstruction
                     },
                     MIRTerminatorKind::Switch => {
-                        let switch = terminator as *MIRSwitchInstruction;
-                        let clone = arena.New<MIRSwitchInstruction>(switch->value, switch->default_target, _type);
-                        clone->cases = switch->cases.Copy();
-                        clone as *mut MIRInstruction
+                        let switch = terminator as &MIRSwitchInstruction;
+                        let clone = context.New<MIRSwitchInstruction>(switch.value, switch.default_target, _type);
+                        clone.cases = switch.cases.Copy();
+                        clone as &mut MIRInstruction
                     },
-                    MIRTerminatorKind::Unreachable => arena.New<MIRUnreachableInstruction>(_type) as *mut MIRInstruction
+                    MIRTerminatorKind::Unreachable => context.New<MIRUnreachableInstruction>(_type) as &mut MIRInstruction
                 }
             }
         }
     }
 
-    fn InlineCall(&mut this, function: *mut MIRFunctionDeclaration, block: *mut MIRBlock, index: usize, call: *mut MIRCallInstruction, callee: *mut MIRFunctionDeclaration, replacements: &mut Map<*MIRValue, *MIRValue>) {
-        let void_type = this.context->VoidType();
-        let continuation = this.context->arena.New<MIRBlock>(block->name + ".after");
-        function->AddBlock(continuation);
-        let mut before = Vector<*mut MIRInstruction>();
-        let mut after = Vector<*mut MIRInstruction>();
+    fn InlineCall(&mut this, function: &mut MIRFunctionDeclaration, block: &mut MIRBlock, index: usize, call: &mut MIRCallInstruction, callee: &mut MIRFunctionDeclaration, replacements: &mut Map<*MIRValue, &MIRValue>) {
+        let void_type = this.context.VoidType();
+        let continuation = this.context.New<MIRBlock>(block.name + ".after");
+        function.AddBlock(continuation);
+        let mut before = Vector<&mut MIRInstruction>();
+        let mut after = Vector<&mut MIRInstruction>();
 
-        for j in 0..block->instructions.Length() {
-            if j < index { before.PushBack(block->instructions[j]); }
-            else if j > index { after.PushBack(block->instructions[j]); }
+        for j in 0..block.instructions.Length() {
+            if j < index { before.PushBack(block.instructions[j]); }
+            else if j > index { after.PushBack(block.instructions[j]); }
         }
 
-        block->instructions = before;
-        continuation->instructions = after;
-        continuation->terminator = block->terminator;
-        block->terminator = null;
+        block.instructions = before;
+        continuation.instructions = after;
+        continuation.terminator = block.terminator;
+        block.terminator = None;
 
         for successor in MIRSuccessors(continuation) {
-            for instruction in successor->instructions {
-                if instruction->kind != MIRInstructionKind::Phi { continue; }
-                let phi = instruction as *mut MIRPhiInstruction;
+            for instruction in successor.instructions {
+                if instruction.kind != MIRInstructionKind::Phi { continue; }
+                let phi = instruction as &mut MIRPhiInstruction;
 
-                for k in 0..phi->incomings.Length() {
-                    if phi->incomings[k].block == block as *MIRBlock { phi->incomings[k].block = continuation; }
+                for k in 0..phi.incomings.Length() {
+                    if SameObject(phi.incomings[k].block, block as &MIRBlock) { phi.incomings[k].block = continuation; }
                 }
             }
         }
 
-        let mut values = Map<*MIRValue, *MIRValue>();
-        let mut blocks = Map<*MIRBlock, *mut MIRBlock>();
+        let mut values = Map<*MIRValue, &MIRValue>();
+        let mut blocks = Map<*MIRBlock, &mut MIRBlock>();
 
-        for p in 0..callee->parameters.Length() {
-            values[callee->parameters[p] as *MIRValue] = call->arguments[p];
+        for p in 0..callee.parameters.Length() {
+            values[callee.parameters[p] as &MIRValue] = call.arguments[p];
         }
 
         let mut returns: usize = 0;
 
-        for source in callee->blocks {
-            let target = this.context->arena.New<MIRBlock>(source->name.Copy());
-            function->AddBlock(target);
+        for source in callee.blocks {
+            let target = this.context.New<MIRBlock>(source.name.Copy());
+            function.AddBlock(target);
             blocks[source] = target;
 
-            if source->terminator != null && source->terminator->kind == MIRTerminatorKind::Return {
+            if source.terminator.IsSome() && source.terminator.Unwrap().kind == MIRTerminatorKind::Return {
                 returns += 1;
             }
         }
 
-        let result_type = (call as *MIRValue)->_type;
-        let has_result = result_type->kind != MIRTypeKind::Void;
-        let mut slot: *mut MIRAllocaInstruction = null;
-        let mut single: *MIRValue = null;
+        let result_type = (call as &MIRValue)._type;
+        let has_result = result_type.kind != MIRTypeKind::Void;
+        let mut slot: Option<&mut MIRAllocaInstruction> = None;
+        let mut single: Option<&MIRValue> = None;
 
         if has_result && returns > 1 {
-            slot = this.context->arena.New<MIRAllocaInstruction>("inline.result".ToString(), result_type, this.context->PointerType(result_type));
-            function->AddAllocaInstruction(slot);
-            let load = this.context->arena.New<MIRLoadInstruction>(function->GetUniqueName("inline.value".ToString()), slot as *MIRValue, result_type, false);
-            continuation->instructions.Insert(0, load as *mut MIRInstruction);
-            replacements[call as *MIRValue] = load as *MIRValue;
+            slot = Some(this.context.New<MIRAllocaInstruction>("inline.result".ToString(), result_type, this.context.PointerType(result_type)));
+            function.AddAllocaInstruction(slot.Unwrap());
+            let load = this.context.New<MIRLoadInstruction>(function.GetUniqueName("inline.value".ToString()), slot.Unwrap() as &MIRValue, result_type, false);
+            continuation.instructions.Insert(0, load as &mut MIRInstruction);
+            replacements[call as &MIRValue] = load as &MIRValue;
         }
 
-        let mut clones = Vector<*mut MIRInstruction>();
+        let mut clones = Vector<&mut MIRInstruction>();
 
-        for source in callee->blocks {
+        for source in callee.blocks {
             let target = blocks[source];
 
-            for instruction in source->instructions {
+            for instruction in source.instructions {
                 let clone = this.Clone(instruction);
-                values[instruction as *MIRValue] = clone as *MIRValue;
+                values[instruction as &MIRValue] = clone as &MIRValue;
                 clones.PushBack(clone);
 
-                if instruction->kind == MIRInstructionKind::Alloca {
-                    function->AddAllocaInstruction(clone as *mut MIRAllocaInstruction);
+                if instruction.kind == MIRInstructionKind::Alloca {
+                    function.AddAllocaInstruction(clone as &mut MIRAllocaInstruction);
                 } else {
-                    target->AddInstruction(clone);
+                    target.AddInstruction(clone);
                 }
             }
 
-            let terminator = source->terminator;
-            if terminator == null { continue; }
+            let Some(terminator) = source.terminator else { continue; };
 
-            if terminator->kind == MIRTerminatorKind::Return {
-                let value = (terminator as *MIRReturnInstruction)->value;
+            if terminator.kind == MIRTerminatorKind::Return {
+                let value = (terminator as &MIRReturnInstruction).value;
 
-                if has_result && value != null {
-                    if slot != null {
-                        let store = this.context->arena.New<MIRStoreInstruction>(value, slot as *MIRValue, void_type, false);
-                        target->AddInstruction(store as *mut MIRInstruction);
-                        clones.PushBack(store as *mut MIRInstruction);
+                if let (true, Some(returned)) = (has_result, value) {
+                    if let Some(result_slot) = slot {
+                        let store = this.context.New<MIRStoreInstruction>(returned, result_slot as &MIRValue, void_type, false);
+                        target.AddInstruction(store as &mut MIRInstruction);
+                        clones.PushBack(store as &mut MIRInstruction);
                     } else {
                         single = value;
                     }
                 }
 
-                target->SetTerminator(this.context->arena.New<MIRBranchInstruction>(continuation, void_type));
+                target.SetTerminator(this.context.New<MIRBranchInstruction>(continuation, void_type));
             } else {
-                let clone = this.Clone(terminator) as *mut MIRTerminator;
-                target->SetTerminator(clone);
-                clones.PushBack(clone as *mut MIRInstruction);
+                let clone = this.Clone(terminator) as &mut MIRTerminator;
+                target.SetTerminator(clone);
+                clones.PushBack(clone as &mut MIRInstruction);
             }
         }
 
@@ -1107,32 +1101,32 @@ class MIRInlineFunctions {
             MIRRemapOperands(this.context, clone, &values, &blocks);
         }
 
-        if has_result && slot == null {
-            replacements[call as *MIRValue] = if single != null { MIRResolveValue(&values, single) } else { this.context->arena.New<MIRConstantUndef>(result_type) as *MIRValue };
+        if has_result && slot.IsNone() {
+            replacements[call as &MIRValue] = if let Some(single) = single { MIRResolveValue(&values, single) } else { this.context.New<MIRConstantUndef>(result_type) as &MIRValue };
         }
 
-        block->SetTerminator(this.context->arena.New<MIRBranchInstruction>(blocks[callee->blocks[0]], void_type));
+        block.SetTerminator(this.context.New<MIRBranchInstruction>(blocks[callee.blocks[0]], void_type));
     }
 }
 
 class MIRFoldConstants {
-    context: *mut MIRContext,
-    replacements = Map<*MIRValue, *MIRValue>();
+    context: &mut MIRContext,
+    replacements = Map<*MIRValue, &MIRValue>();
 
-    MIRFoldConstants(&mut this, context: *mut MIRContext) {
+    MIRFoldConstants(&mut this, context: &mut MIRContext) {
         this.context = context;
     }
 
-    fn ConstantValue(&this, value: *MIRValue, constant: &mut HostUnsigned) -> bool {
-        if value == null || value->kind != MIRValueKind::Constant { return false; }
-        let kind = (value as *MIRConstant)->kind;
+    fn ConstantValue(&this, value: &MIRValue, constant: &mut HostUnsigned) -> bool {
+        if value.kind != MIRValueKind::Constant { return false; }
+        let kind = (value as &MIRConstant).kind;
 
         if kind == MIRConstantKind::Integer {
-            *constant = (value as *MIRConstantInteger)->value;
+            *constant = (value as &MIRConstantInteger).value;
             return true;
         }
 
-        if kind == MIRConstantKind::Null && value->_type->kind == MIRTypeKind::Integer {
+        if kind == MIRConstantKind::Null && value._type.kind == MIRTypeKind::Integer {
             *constant = 0;
             return true;
         }
@@ -1140,8 +1134,8 @@ class MIRFoldConstants {
         false
     }
 
-    fn Width(&this, _type: *MIRType) -> u32 {
-        if _type->kind == MIRTypeKind::Integer { (_type as *MIRIntegerType)->width } else { 0 }
+    fn Width(&this, _type: &MIRType) -> u32 {
+        if _type.kind == MIRTypeKind::Integer { (_type as &MIRIntegerType).width } else { 0 }
     }
 
     fn Mask(&this, value: HostUnsigned, width: u32) -> HostUnsigned {
@@ -1154,17 +1148,17 @@ class MIRFoldConstants {
         if (masked & sign) != 0 { (masked as HostSigned) - ((sign as HostSigned) * 2) } else { masked as HostSigned }
     }
 
-    fn FoldBinary(&mut this, binary: *MIRBinaryInstruction) -> *MIRValue {
-        let width = this.Width(binary->left->_type);
-        if width == 0 || width > 32 { return null; }
+    fn FoldBinary(&mut this, binary: &MIRBinaryInstruction) -> Option<&MIRValue> {
+        let width = this.Width(binary.left._type);
+        if width == 0 || width > 32 { return None; }
         let (mut a, mut b) = (0 as HostUnsigned, 0 as HostUnsigned);
-        if !this.ConstantValue(binary->left, &mut a) || !this.ConstantValue(binary->right, &mut b) { return null; }
+        if !this.ConstantValue(binary.left, &mut a) || !this.ConstantValue(binary.right, &mut b) { return None; }
         let (ua, ub) = (this.Mask(a, width), this.Mask(b, width));
         let (sa, sb) = (this.Signed(a, width), this.Signed(b, width));
         let mut result: HostUnsigned = 0;
         let mut boolean = false;
 
-        match binary->kind {
+        match binary.kind {
             MIRBinaryKind::Add => { result = ua + ub; },
             MIRBinaryKind::Sub => { result = ua - ub; },
             MIRBinaryKind::Mul => { result = ua * ub; },
@@ -1190,136 +1184,136 @@ class MIRFoldConstants {
             MIRBinaryKind::ICmpSle => { (result, boolean) = (if sa <= sb { 1 } else { 0 }, true); },
             MIRBinaryKind::ICmpSgt => { (result, boolean) = (if sa > sb { 1 } else { 0 }, true); },
             MIRBinaryKind::ICmpSge => { (result, boolean) = (if sa >= sb { 1 } else { 0 }, true); },
-            _ => { return null; }
+            _ => { return None; }
         }
 
-        let _type = (binary as *MIRValue)->_type;
+        let _type = (binary as &MIRValue)._type;
         let result_width = this.Width(_type);
-        if result_width == 0 { return null; }
+        if result_width == 0 { return None; }
         if !boolean { result = this.Mask(result, result_width); }
-        this.context->arena.New<MIRConstantInteger>(result, _type)
+        Some(this.context.New<MIRConstantInteger>(result, _type))
     }
 
-    fn FoldCast(&mut this, cast: *MIRCastInstruction) -> *MIRValue {
-        let (source_width, target_width) = (this.Width(cast->value->_type), this.Width((cast as *MIRValue)->_type));
-        if source_width == 0 || target_width == 0 || source_width > 32 || target_width > 32 { return null; }
+    fn FoldCast(&mut this, cast: &MIRCastInstruction) -> Option<&MIRValue> {
+        let (source_width, target_width) = (this.Width(cast.value._type), this.Width((cast as &MIRValue)._type));
+        if source_width == 0 || target_width == 0 || source_width > 32 || target_width > 32 { return None; }
         let mut value = 0 as HostUnsigned;
-        if !this.ConstantValue(cast->value, &mut value) { return null; }
+        if !this.ConstantValue(cast.value, &mut value) { return None; }
 
-        let result = match cast->kind {
+        let result = match cast.kind {
             MIRCastKind::Trunc | MIRCastKind::ZExt | MIRCastKind::Bitcast => this.Mask(value, if source_width < target_width { source_width } else { target_width }),
             MIRCastKind::SExt => this.Mask(this.Signed(value, source_width) as HostUnsigned, target_width),
-            _ => return null
+            _ => return None
         };
 
-        this.context->arena.New<MIRConstantInteger>(result, (cast as *MIRValue)->_type)
+        Some(this.context.New<MIRConstantInteger>(result, (cast as &MIRValue)._type))
     }
 
-    fn Fold(&mut this, instruction: *MIRInstruction) -> *MIRValue {
-        match instruction->kind {
-            MIRInstructionKind::Binary => this.FoldBinary(instruction as *MIRBinaryInstruction),
-            MIRInstructionKind::Cast => this.FoldCast(instruction as *MIRCastInstruction),
+    fn Fold(&mut this, instruction: &MIRInstruction) -> Option<&MIRValue> {
+        match instruction.kind {
+            MIRInstructionKind::Binary => this.FoldBinary(instruction as &MIRBinaryInstruction),
+            MIRInstructionKind::Cast => this.FoldCast(instruction as &MIRCastInstruction),
             MIRInstructionKind::Select => {
-                let select = instruction as *MIRSelectInstruction;
+                let select = instruction as &MIRSelectInstruction;
                 let mut condition = 0 as HostUnsigned;
-                if !this.ConstantValue(select->condition, &mut condition) { return null; }
-                if condition != 0 { select->then_value } else { select->else_value }
+                if !this.ConstantValue(select.condition, &mut condition) { return None; }
+                if condition != 0 { Some(select.then_value) } else { Some(select.else_value) }
             },
             MIRInstructionKind::Phi => {
-                let phi = instruction as *MIRPhiInstruction;
-                let mut unique: *MIRValue = null;
+                let phi = instruction as &MIRPhiInstruction;
+                let mut unique: Option<&MIRValue> = None;
 
-                for incoming in phi->incomings {
+                for incoming in phi.incomings {
                     let value = MIRResolveValue(&this.replacements, incoming.value);
-                    if value == phi as *MIRValue { continue; }
-                    if unique != null && unique != value { return null; }
-                    unique = value;
+                    if SameObject(value, phi as &MIRValue) { continue; }
+                    if let Some(first) = unique { if !SameObject(first, value) { return None; } }
+                    unique = Some(value);
                 }
 
                 unique
             },
-            _ => null
+            _ => None
         }
     }
 
-    fn RemoveIncoming(&this, target: *MIRBlock, from: *MIRBlock) {
-        for instruction in target->instructions {
-            if instruction->kind != MIRInstructionKind::Phi { continue; }
-            let phi = instruction as *mut MIRPhiInstruction;
+    fn RemoveIncoming(&this, target: &MIRBlock, from: &MIRBlock) {
+        for instruction in target.instructions {
+            if instruction.kind != MIRInstructionKind::Phi { continue; }
+            let phi = instruction as &mut MIRPhiInstruction;
             let mut incomings = Vector<MIRPhiIncoming>();
 
-            for incoming in phi->incomings {
-                if incoming.block != from { incomings.PushBack(incoming); }
+            for incoming in phi.incomings {
+                if !SameObject(incoming.block, from) { incomings.PushBack(incoming); }
             }
 
-            phi->incomings = incomings;
+            phi.incomings = incomings;
         }
     }
 
-    fn FoldTerminator(&mut this, block: *mut MIRBlock) -> bool {
-        let terminator = block->terminator;
-        if terminator == null { return false; }
-        let void_type = this.context->VoidType();
+    fn FoldTerminator(&mut this, block: &mut MIRBlock) -> bool {
+        let Some(terminator) = block.terminator else { return false; };
+        let void_type = this.context.VoidType();
 
-        if terminator->kind == MIRTerminatorKind::ConditionalBranch {
-            let branch = terminator as *MIRConditionalBranchInstruction;
+        if terminator.kind == MIRTerminatorKind::ConditionalBranch {
+            let branch = terminator as &MIRConditionalBranchInstruction;
             let mut condition = 0 as HostUnsigned;
-            if !this.ConstantValue(MIRResolveValue(&this.replacements, branch->condition), &mut condition) { return false; }
-            let (taken, dropped) = if condition != 0 { (branch->then_target, branch->else_target) } else { (branch->else_target, branch->then_target) };
-            if dropped != taken { this.RemoveIncoming(dropped, block); }
-            block->terminator = this.context->arena.New<MIRBranchInstruction>(taken, void_type);
+            if !this.ConstantValue(MIRResolveValue(&this.replacements, branch.condition), &mut condition) { return false; }
+            let (taken, dropped) = if condition != 0 { (branch.then_target, branch.else_target) } else { (branch.else_target, branch.then_target) };
+            if !SameObject(dropped, taken) { this.RemoveIncoming(dropped, block); }
+            block.terminator = Some(this.context.New<MIRBranchInstruction>(taken, void_type));
             return true;
         }
 
-        if terminator->kind == MIRTerminatorKind::Switch {
-            let switch = terminator as *MIRSwitchInstruction;
+        if terminator.kind == MIRTerminatorKind::Switch {
+            let switch = terminator as &MIRSwitchInstruction;
             let mut value = 0 as HostUnsigned;
-            let resolved = MIRResolveValue(&this.replacements, switch->value);
+            let resolved = MIRResolveValue(&this.replacements, switch.value);
             if !this.ConstantValue(resolved, &mut value) { return false; }
-            value = this.Mask(value, this.Width(resolved->_type));
-            let mut taken = switch->default_target;
+            value = this.Mask(value, this.Width(resolved._type));
+            let mut taken = switch.default_target;
 
-            for case in switch->cases {
+            for case in switch.cases {
                 if case.value == value { taken = case.target; break; }
             }
 
             for target in MIRSuccessors(block) {
-                if target != taken { this.RemoveIncoming(target, block); }
+                if !SameObject(target, taken) { this.RemoveIncoming(target, block); }
             }
 
-            block->terminator = this.context->arena.New<MIRBranchInstruction>(taken, void_type);
+            block.terminator = Some(this.context.New<MIRBranchInstruction>(taken, void_type));
             return true;
         }
 
         false
     }
 
-    pub fn Run(&mut this, function: *mut MIRFunctionDeclaration) -> bool {
+    pub fn Run(&mut this, function: &mut MIRFunctionDeclaration) -> bool {
         let mut changed = false;
         let mut progress = true;
-        let no_blocks = Map<*MIRBlock, *mut MIRBlock>();
+        let no_blocks = Map<*MIRBlock, &mut MIRBlock>();
 
         while progress {
             progress = false;
             this.replacements.Clear();
 
-            for block in function->blocks {
-                let mut kept = Vector<*mut MIRInstruction>();
+            for block in function.blocks {
+                let mut kept = Vector<&mut MIRInstruction>();
 
-                for instruction in block->instructions {
+                for instruction in block.instructions {
                     MIRRemapOperands(this.context, instruction, &this.replacements, &no_blocks);
-                    let folded = this.Fold(instruction);
 
-                    if folded != null && folded != instruction as *MIRValue {
-                        this.replacements[instruction as *MIRValue] = folded;
-                        progress = true;
-                        continue;
+                    if let Some(folded) = this.Fold(instruction) {
+                        if !SameObject(folded, instruction as &MIRValue) {
+                            this.replacements.Insert(instruction, folded);
+                            progress = true;
+                            continue;
+                        }
                     }
 
                     kept.PushBack(instruction);
                 }
 
-                block->instructions = kept;
+                block.instructions = kept;
                 if this.FoldTerminator(block) { progress = true; }
             }
 
@@ -1334,32 +1328,32 @@ class MIRFoldConstants {
 }
 
 class MIRRemoveDeadCode {
-    fn IsRemovable(&this, instruction: *MIRInstruction) -> bool {
-        match instruction->kind {
+    fn IsRemovable(&this, instruction: &MIRInstruction) -> bool {
+        match instruction.kind {
             MIRInstructionKind::ArrayGEP | MIRInstructionKind::StructGEP | MIRInstructionKind::Unary | MIRInstructionKind::Binary
                 | MIRInstructionKind::Cast | MIRInstructionKind::Select | MIRInstructionKind::Phi => true,
-            MIRInstructionKind::Load => !(instruction as *MIRLoadInstruction)->_volatile,
+            MIRInstructionKind::Load => !(instruction as &MIRLoadInstruction)._volatile,
             _ => false
         }
     }
 
-    fn Mark(&this, live: &mut MIRValueCounts, worklist: &mut Vector<*MIRValue>, value: *MIRValue) {
-        if value == null || value->kind != MIRValueKind::Instruction || live.Get(value) != 0 { return; }
+    fn Mark(&this, live: &mut MIRValueCounts, worklist: &mut Vector<&MIRValue>, value: &MIRValue) {
+        if value.kind != MIRValueKind::Instruction || live.Get(value) != 0 { return; }
         live.Add(value, 1);
         worklist.PushBack(value);
     }
 
-    pub fn Run(&mut this, function: *mut MIRFunctionDeclaration) -> bool {
+    pub fn Run(&mut this, function: &mut MIRFunctionDeclaration) -> bool {
         let mut live = MIRValueCounts();
-        let mut worklist = Vector<*MIRValue>();
+        let mut worklist = Vector<&MIRValue>();
 
-        for block in function->blocks {
-            for instruction in block->instructions {
-                if !this.IsRemovable(instruction) { this.Mark(&mut live, &mut worklist, instruction as *MIRValue); }
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if !this.IsRemovable(instruction) { this.Mark(&mut live, &mut worklist, instruction as &MIRValue); }
             }
 
-            if block->terminator != null {
-                for operand in MIROperands(block->terminator as *MIRInstruction) {
+            if let Some(terminator) = block.terminator {
+                for operand in MIROperands(terminator as &MIRInstruction) {
                     this.Mark(&mut live, &mut worklist, operand);
                 }
             }
@@ -1369,18 +1363,18 @@ class MIRRemoveDeadCode {
             let value = worklist.Back().Unwrap();
             worklist.PopBack();
 
-            for operand in MIROperands(value as *MIRInstruction) {
+            for operand in MIROperands(value as &MIRInstruction) {
                 this.Mark(&mut live, &mut worklist, operand);
             }
         }
 
         let mut changed = false;
 
-        for block in function->blocks {
-            let mut kept = Vector<*mut MIRInstruction>();
+        for block in function.blocks {
+            let mut kept = Vector<&mut MIRInstruction>();
 
-            for instruction in block->instructions {
-                if this.IsRemovable(instruction) && live.Get(instruction as *MIRValue) == 0 {
+            for instruction in block.instructions {
+                if this.IsRemovable(instruction) && live.Get(instruction as &MIRValue) == 0 {
                     changed = true;
                     continue;
                 }
@@ -1388,34 +1382,34 @@ class MIRRemoveDeadCode {
                 kept.PushBack(instruction);
             }
 
-            block->instructions = kept;
+            block.instructions = kept;
         }
 
         changed
     }
 }
 
-fn MIRSameType(first: *MIRType, second: *MIRType, depth: u32) -> bool {
-    if first == second { return true; }
-    if first->kind != second->kind || depth > 4 { return false; }
+fn MIRSameType(first: &MIRType, second: &MIRType, depth: u32) -> bool {
+    if SameObject(first, second) { return true; }
+    if first.kind != second.kind || depth > 4 { return false; }
 
-    match first->kind {
+    match first.kind {
         MIRTypeKind::Void => true,
-        MIRTypeKind::Integer => (first as *MIRIntegerType)->width == (second as *MIRIntegerType)->width,
-        MIRTypeKind::Float => (first as *MIRFloatType)->width == (second as *MIRFloatType)->width,
-        MIRTypeKind::Pointer => MIRSameType((first as *MIRPointerType)->pointee, (second as *MIRPointerType)->pointee, depth + 1),
+        MIRTypeKind::Integer => (first as &MIRIntegerType).width == (second as &MIRIntegerType).width,
+        MIRTypeKind::Float => (first as &MIRFloatType).width == (second as &MIRFloatType).width,
+        MIRTypeKind::Pointer => MIRSameType((first as &MIRPointerType).pointee, (second as &MIRPointerType).pointee, depth + 1),
         MIRTypeKind::Array => {
-            let (a, b) = (first as *MIRArrayType, second as *MIRArrayType);
-            a->length == b->length && MIRSameType(a->element, b->element, depth + 1)
+            let (a, b) = (first as &MIRArrayType, second as &MIRArrayType);
+            a.length == b.length && MIRSameType(a.element, b.element, depth + 1)
         },
         MIRTypeKind::Structure => {
-            let (a, b) = (first as *MIRStructureType, second as *MIRStructureType);
-            if a->packed != b->packed { return false; }
-            if !a->name.Empty() || !b->name.Empty() { return a->name == b->name; }
-            if a->fields.Length() != b->fields.Length() { return false; }
+            let (a, b) = (first as &MIRStructureType, second as &MIRStructureType);
+            if a.packed != b.packed { return false; }
+            if !a.name.Empty() || !b.name.Empty() { return a.name == b.name; }
+            if a.fields.Length() != b.fields.Length() { return false; }
 
-            for i in 0..a->fields.Length() {
-                if !MIRSameType(a->fields[i], b->fields[i], depth + 1) { return false; }
+            for i in 0..a.fields.Length() {
+                if !MIRSameType(a.fields[i], b.fields[i], depth + 1) { return false; }
             }
 
             true
@@ -1425,58 +1419,58 @@ fn MIRSameType(first: *MIRType, second: *MIRType, depth: u32) -> bool {
 }
 
 class MIRAvailableValues {
-    pub pointers = Vector<*MIRValue>(),
-    pub values = Vector<*MIRValue>(),
-    pub expressions = Vector<*MIRInstruction>()
+    pub pointers = Vector<&MIRValue>(),
+    pub values = Vector<&MIRValue>(),
+    pub expressions = Vector<&MIRInstruction>()
 }
 
 class MIRRemoveRedundantLoads {
-    context: *mut MIRContext,
-    replacements = Map<*MIRValue, *MIRValue>();
+    context: &mut MIRContext,
+    replacements = Map<*MIRValue, &MIRValue>();
 
-    MIRRemoveRedundantLoads(&mut this, context: *mut MIRContext) {
+    MIRRemoveRedundantLoads(&mut this, context: &mut MIRContext) {
         this.context = context;
     }
 
-    fn SameValue(&this, first: *MIRValue, second: *MIRValue) -> bool {
-        if first == second { return true; }
-        if first->kind != MIRValueKind::Constant || second->kind != MIRValueKind::Constant { return false; }
-        if (first as *MIRConstant)->kind != MIRConstantKind::Integer || (second as *MIRConstant)->kind != MIRConstantKind::Integer { return false; }
-        (first as *MIRConstantInteger)->value == (second as *MIRConstantInteger)->value && MIRSameType(first->_type, second->_type, 0)
+    fn SameValue(&this, first: &MIRValue, second: &MIRValue) -> bool {
+        if SameObject(first, second) { return true; }
+        if first.kind != MIRValueKind::Constant || second.kind != MIRValueKind::Constant { return false; }
+        if (first as &MIRConstant).kind != MIRConstantKind::Integer || (second as &MIRConstant).kind != MIRConstantKind::Integer { return false; }
+        (first as &MIRConstantInteger).value == (second as &MIRConstantInteger).value && MIRSameType(first._type, second._type, 0)
     }
 
-    fn SameExpression(&this, first: *MIRInstruction, second: *MIRInstruction) -> bool {
-        if first->kind != second->kind || !MIRSameType((first as *MIRValue)->_type, (second as *MIRValue)->_type, 0) { return false; }
+    fn SameExpression(&this, first: &MIRInstruction, second: &MIRInstruction) -> bool {
+        if first.kind != second.kind || !MIRSameType((first as &MIRValue)._type, (second as &MIRValue)._type, 0) { return false; }
 
-        match first->kind {
+        match first.kind {
             MIRInstructionKind::StructGEP => {
-                let (a, b) = (first as *MIRStructGEPInstruction, second as *MIRStructGEPInstruction);
-                a->pointer == b->pointer && a->index == b->index
+                let (a, b) = (first as &MIRStructGEPInstruction, second as &MIRStructGEPInstruction);
+                SameObject(a.pointer, b.pointer) && a.index == b.index
             },
             MIRInstructionKind::ArrayGEP => {
-                let (a, b) = (first as *MIRArrayGEPInstruction, second as *MIRArrayGEPInstruction);
-                a->pointer == b->pointer && this.SameValue(a->index, b->index)
+                let (a, b) = (first as &MIRArrayGEPInstruction, second as &MIRArrayGEPInstruction);
+                SameObject(a.pointer, b.pointer) && this.SameValue(a.index, b.index)
             },
             MIRInstructionKind::Cast => {
-                let (a, b) = (first as *MIRCastInstruction, second as *MIRCastInstruction);
-                a->kind == b->kind && a->value == b->value
+                let (a, b) = (first as &MIRCastInstruction, second as &MIRCastInstruction);
+                a.kind == b.kind && SameObject(a.value, b.value)
             },
             _ => false
         }
     }
 
-    fn Find(&this, available: &MIRAvailableValues, pointer: *MIRValue, _type: *MIRType) -> *MIRValue {
+    fn Find(&this, available: &MIRAvailableValues, pointer: &MIRValue, _type: &MIRType) -> Option<&MIRValue> {
         for i in 0..available.pointers.Length() {
-            if available.pointers[i] == pointer && MIRSameType(available.values[i]->_type, _type, 0) {
-                return available.values[i];
+            if SameObject(available.pointers[i], pointer) && MIRSameType(available.values[i]._type, _type, 0) {
+                return Some(available.values[i]);
             }
         }
 
-        null
+        None
     }
 
-    fn Remember(&this, available: &mut MIRAvailableValues, pointer: *MIRValue, value: *MIRValue) {
-        let kind = value->_type->kind;
+    fn Remember(&this, available: &mut MIRAvailableValues, pointer: &MIRValue, value: &MIRValue) {
+        let kind = value._type.kind;
         if kind != MIRTypeKind::Integer && kind != MIRTypeKind::Pointer { return; }
 
         if available.pointers.Length() >= 32 {
@@ -1493,23 +1487,23 @@ class MIRRemoveRedundantLoads {
         available.values.Clear();
     }
 
-    pub fn Run(&mut this, function: *mut MIRFunctionDeclaration) -> bool {
-        let count = function->blocks.Length();
+    pub fn Run(&mut this, function: &mut MIRFunctionDeclaration) -> bool {
+        let count = function.blocks.Length();
         let mut indices = Map<*MIRBlock, usize>();
         let mut predecessors = Vector<u32>();
         let mut predecessor = Vector<usize>();
         let mut states = Vector<MIRAvailableValues>();
-        let no_blocks = Map<*MIRBlock, *mut MIRBlock>();
+        let no_blocks = Map<*MIRBlock, &mut MIRBlock>();
 
         for i in 0..count {
-            indices[function->blocks[i]] = i;
+            indices[function.blocks[i]] = i;
             predecessors.PushBack(0);
             predecessor.PushBack(MIR_NO_BLOCK);
             states.PushBack(MIRAvailableValues());
         }
 
         for i in 0..count {
-            for successor in MIRSuccessors(function->blocks[i]) {
+            for successor in MIRSuccessors(function.blocks[i]) {
                 let index = indices.Get(successor, MIR_NO_BLOCK);
                 if index == MIR_NO_BLOCK { continue; }
                 predecessors[index] += 1;
@@ -1520,29 +1514,29 @@ class MIRRemoveRedundantLoads {
         let mut changed = false;
 
         for i in 0..count {
-            let block = function->blocks[i];
+            let block = function.blocks[i];
             let mut available = if i > 0 && predecessors[i] == 1 && predecessor[i] < i { states[predecessor[i]].Copy() } else { MIRAvailableValues() };
-            let mut kept = Vector<*mut MIRInstruction>();
+            let mut kept = Vector<&mut MIRInstruction>();
 
-            for instruction in block->instructions {
+            for instruction in block.instructions {
                 MIRRemapOperands(this.context, instruction, &this.replacements, &no_blocks);
-                let mut replacement: *MIRValue = null;
+                let mut replacement: Option<&MIRValue> = None;
 
-                match instruction->kind {
+                match instruction.kind {
                     MIRInstructionKind::Load => {
-                        let load = instruction as *MIRLoadInstruction;
+                        let load = instruction as &MIRLoadInstruction;
 
-                        if load->_volatile {
+                        if load._volatile {
                             this.Forget(&mut available);
                         } else {
-                            replacement = this.Find(&available, load->pointer, (load as *MIRValue)->_type);
-                            if replacement == null { this.Remember(&mut available, load->pointer, load as *MIRValue); }
+                            replacement = this.Find(&available, load.pointer, (load as &MIRValue)._type);
+                            if replacement.IsNone() { this.Remember(&mut available, load.pointer, load as &MIRValue); }
                         }
                     },
                     MIRInstructionKind::Store => {
-                        let store = instruction as *MIRStoreInstruction;
+                        let store = instruction as &MIRStoreInstruction;
                         this.Forget(&mut available);
-                        if !store->_volatile { this.Remember(&mut available, store->pointer, store->value); }
+                        if !store._volatile { this.Remember(&mut available, store.pointer, store.value); }
                     },
                     MIRInstructionKind::Call | MIRInstructionKind::Assembly => {
                         this.Forget(&mut available);
@@ -1550,18 +1544,18 @@ class MIRRemoveRedundantLoads {
                     MIRInstructionKind::StructGEP | MIRInstructionKind::ArrayGEP | MIRInstructionKind::Cast => {
                         for expression in available.expressions {
                             if this.SameExpression(expression, instruction) {
-                                replacement = expression as *MIRValue;
+                                replacement = Some(expression as &MIRValue);
                                 break;
                             }
                         }
 
-                        if replacement == null && available.expressions.Length() < 64 { available.expressions.PushBack(instruction); }
+                        if replacement.IsNone() && available.expressions.Length() < 64 { available.expressions.PushBack(instruction); }
                     },
                     _ => {}
                 }
 
-                if replacement != null {
-                    this.replacements[instruction as *MIRValue] = replacement;
+                if let Some(replacement) = replacement {
+                    this.replacements[instruction as &MIRValue] = replacement;
                     changed = true;
                     continue;
                 }
@@ -1569,7 +1563,7 @@ class MIRRemoveRedundantLoads {
                 kept.PushBack(instruction);
             }
 
-            block->instructions = kept;
+            block.instructions = kept;
             states[i] = available;
         }
 
@@ -1579,43 +1573,43 @@ class MIRRemoveRedundantLoads {
 }
 
 class MIRThreadBranches {
-    context: *mut MIRContext;
+    context: &mut MIRContext;
 
-    MIRThreadBranches(&mut this, context: *mut MIRContext) {
+    MIRThreadBranches(&mut this, context: &mut MIRContext) {
         this.context = context;
     }
 
-    fn HasPhis(&this, block: *MIRBlock) -> bool {
-        !block->instructions.Empty() && block->instructions[0]->kind == MIRInstructionKind::Phi
+    fn HasPhis(&this, block: &MIRBlock) -> bool {
+        !block.instructions.Empty() && block.instructions[0].kind == MIRInstructionKind::Phi
     }
 
-    fn Branches(&this, block: *MIRBlock, target: *MIRBlock) -> bool {
+    fn Branches(&this, block: &MIRBlock, target: &MIRBlock) -> bool {
         for successor in MIRSuccessors(block) {
-            if successor == target { return true; }
+            if SameObject(successor, target) { return true; }
         }
 
         false
     }
 
-    fn OnlyBranchUse(&this, function: *MIRFunctionDeclaration, phi: *MIRValue, merge: *MIRBlock) -> bool {
-        for block in function->blocks {
-            for instruction in block->instructions {
-                if instruction->kind == MIRInstructionKind::Phi {
-                    for incoming in (instruction as *MIRPhiInstruction)->incomings {
-                        if incoming.value == phi && (incoming.block != merge || instruction as *MIRValue == phi) { return false; }
+    fn OnlyBranchUse(&this, function: &MIRFunctionDeclaration, phi: &MIRValue, merge: &MIRBlock) -> bool {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if instruction.kind == MIRInstructionKind::Phi {
+                    for incoming in (instruction as &MIRPhiInstruction).incomings {
+                        if SameObject(incoming.value, phi) && (!SameObject(incoming.block, merge) || SameObject(instruction as &MIRValue, phi)) { return false; }
                     }
 
                     continue;
                 }
 
                 for operand in MIROperands(instruction) {
-                    if operand == phi { return false; }
+                    if SameObject(operand, phi) { return false; }
                 }
             }
 
-            if block->terminator != null && block != merge {
-                for operand in MIROperands(block->terminator as *MIRInstruction) {
-                    if operand == phi { return false; }
+            if block.terminator.IsSome() && !SameObject(block, merge) {
+                for operand in MIROperands(block.terminator.Unwrap() as &MIRInstruction) {
+                    if SameObject(operand, phi) { return false; }
                 }
             }
         }
@@ -1623,94 +1617,94 @@ class MIRThreadBranches {
         true
     }
 
-    fn Known(&this, value: *MIRValue, predecessor: *MIRBlock, merge: *MIRBlock, result: &mut bool) -> bool {
-        if value->kind == MIRValueKind::Constant && (value as *MIRConstant)->kind == MIRConstantKind::Integer {
-            *result = (value as *MIRConstantInteger)->value != 0;
+    fn Known(&this, value: &MIRValue, predecessor: &MIRBlock, merge: &MIRBlock, result: &mut bool) -> bool {
+        if value.kind == MIRValueKind::Constant && (value as &MIRConstant).kind == MIRConstantKind::Integer {
+            *result = (value as &MIRConstantInteger).value != 0;
             return true;
         }
 
-        let terminator = predecessor->terminator;
-        if terminator == null || terminator->kind != MIRTerminatorKind::ConditionalBranch { return false; }
-        let branch = terminator as *MIRConditionalBranchInstruction;
-        if branch->condition != value || branch->then_target == branch->else_target { return false; }
-        if branch->then_target == merge { *result = true; return true; }
-        if branch->else_target == merge { *result = false; return true; }
+        let terminator = predecessor.terminator;
+        if terminator.IsNone() || terminator.Unwrap().kind != MIRTerminatorKind::ConditionalBranch { return false; }
+        let branch = terminator.Unwrap() as &MIRConditionalBranchInstruction;
+        if !SameObject(branch.condition, value) || SameObject(branch.then_target, branch.else_target) { return false; }
+        if SameObject(branch.then_target, merge) { *result = true; return true; }
+        if SameObject(branch.else_target, merge) { *result = false; return true; }
         false
     }
 
-    fn AddIncomings(&this, target: *MIRBlock, merge: *MIRBlock, predecessor: *MIRBlock, phi: *MIRValue, value: *MIRValue) {
-        for instruction in target->instructions {
-            if instruction->kind != MIRInstructionKind::Phi { continue; }
-            let other = instruction as *mut MIRPhiInstruction;
-            let mut incoming_value: *MIRValue = null;
+    fn AddIncomings(&this, target: &MIRBlock, merge: &MIRBlock, predecessor: &MIRBlock, phi: &MIRValue, value: &MIRValue) {
+        for instruction in target.instructions {
+            if instruction.kind != MIRInstructionKind::Phi { continue; }
+            let other = instruction as &mut MIRPhiInstruction;
+            let mut incoming_value: Option<&MIRValue> = None;
 
-            for incoming in other->incomings {
-                if incoming.block == merge { incoming_value = incoming.value; }
+            for incoming in other.incomings {
+                if SameObject(incoming.block, merge) { incoming_value = Some(incoming.value); }
             }
 
-            if incoming_value == null { continue; }
-            other->incomings.PushBack(MIRPhiIncoming(if incoming_value == phi { value } else { incoming_value }, predecessor));
+            let Some(incoming) = incoming_value else { continue; };
+            other.incomings.PushBack(MIRPhiIncoming(if SameObject(incoming, phi) { value } else { incoming }, predecessor));
         }
     }
 
-    fn Redirect(&this, predecessor: *mut MIRBlock, merge: *MIRBlock, target: *MIRBlock) {
-        let terminator = predecessor->terminator;
+    fn Redirect(&this, predecessor: &mut MIRBlock, merge: &MIRBlock, target: &MIRBlock) {
+        let terminator = predecessor.terminator.Unwrap();
 
-        if terminator->kind == MIRTerminatorKind::Branch {
-            (terminator as *mut MIRBranchInstruction)->target = target;
-        } else if terminator->kind == MIRTerminatorKind::ConditionalBranch {
-            let branch = terminator as *mut MIRConditionalBranchInstruction;
-            if branch->then_target == merge { branch->then_target = target; }
-            if branch->else_target == merge { branch->else_target = target; }
+        if terminator.kind == MIRTerminatorKind::Branch {
+            (terminator as &mut MIRBranchInstruction).target = target;
+        } else if terminator.kind == MIRTerminatorKind::ConditionalBranch {
+            let branch = terminator as &mut MIRConditionalBranchInstruction;
+            if SameObject(branch.then_target, merge) { branch.then_target = target; }
+            if SameObject(branch.else_target, merge) { branch.else_target = target; }
         }
     }
 
-    fn Mutable(&this, function: *MIRFunctionDeclaration, block: *MIRBlock) -> *mut MIRBlock {
-        for candidate in function->blocks {
-            if candidate as *MIRBlock == block { return candidate; }
+    fn Mutable(&this, function: &MIRFunctionDeclaration, block: &MIRBlock) -> Option<&mut MIRBlock> {
+        for candidate in function.blocks {
+            if SameObject(candidate as &MIRBlock, block) { return Some(candidate); }
         }
 
-        null
+        None
     }
 
-    fn ThreadBlock(&mut this, function: *MIRFunctionDeclaration, merge: *mut MIRBlock) -> bool {
-        if merge->instructions.Length() != 1 || merge->instructions[0]->kind != MIRInstructionKind::Phi { return false; }
-        let terminator = merge->terminator;
-        if terminator == null || terminator->kind != MIRTerminatorKind::ConditionalBranch { return false; }
-        let branch = terminator as *MIRConditionalBranchInstruction;
-        let phi = merge->instructions[0] as *mut MIRPhiInstruction;
-        let (then_target, else_target) = (branch->then_target, branch->else_target);
-        if branch->condition != phi as *MIRValue || then_target == else_target || then_target == merge as *MIRBlock || else_target == merge as *MIRBlock { return false; }
-        if !this.OnlyBranchUse(function, phi as *MIRValue, merge) { return false; }
+    fn ThreadBlock(&mut this, function: &MIRFunctionDeclaration, merge: &mut MIRBlock) -> bool {
+        if merge.instructions.Length() != 1 || merge.instructions[0].kind != MIRInstructionKind::Phi { return false; }
+        let terminator = merge.terminator;
+        if terminator.IsNone() || terminator.Unwrap().kind != MIRTerminatorKind::ConditionalBranch { return false; }
+        let branch = terminator.Unwrap() as &MIRConditionalBranchInstruction;
+        let phi = merge.instructions[0] as &mut MIRPhiInstruction;
+        let (then_target, else_target) = (branch.then_target, branch.else_target);
+        if !SameObject(branch.condition, phi as &MIRValue) || SameObject(then_target, else_target) || SameObject(then_target, merge as &MIRBlock) || SameObject(else_target, merge as &MIRBlock) { return false; }
+        if !this.OnlyBranchUse(function, phi as &MIRValue, merge) { return false; }
         let mut kept = Vector<MIRPhiIncoming>();
         let mut changed = false;
 
-        for incoming in phi->incomings {
+        for incoming in phi.incomings {
             let predecessor = this.Mutable(function, incoming.block);
             let mut known = false;
 
-            if predecessor == null {
+            if predecessor.IsNone() {
                 kept.PushBack(incoming);
                 continue;
             }
 
-            if predecessor->terminator != null && this.Known(incoming.value, predecessor, merge, &mut known) {
+            if predecessor.Unwrap().terminator.IsSome() && this.Known(incoming.value, predecessor.Unwrap(), merge, &mut known) {
                 let target = if known { then_target } else { else_target };
 
-                if !(this.HasPhis(target) && this.Branches(predecessor, target)) {
-                    let constant = this.context->arena.New<MIRConstantInteger>(if known { 1 as HostUnsigned } else { 0 as HostUnsigned }, (phi as *MIRValue)->_type);
-                    this.AddIncomings(target, merge, predecessor, phi as *MIRValue, constant as *MIRValue);
-                    this.Redirect(predecessor, merge, target);
+                if !(this.HasPhis(target) && this.Branches(predecessor.Unwrap(), target)) {
+                    let constant = this.context.New<MIRConstantInteger>(if known { 1 as HostUnsigned } else { 0 as HostUnsigned }, (phi as &MIRValue)._type);
+                    this.AddIncomings(target, merge, predecessor.Unwrap(), phi as &MIRValue, constant as &MIRValue);
+                    this.Redirect(predecessor.Unwrap(), merge, target);
                     changed = true;
                     continue;
                 }
-            } else if predecessor->terminator != null && predecessor->terminator->kind == MIRTerminatorKind::Branch {
-                let blocked = (this.HasPhis(then_target) && this.Branches(predecessor, then_target)) || (this.HasPhis(else_target) && this.Branches(predecessor, else_target));
+            } else if predecessor.Unwrap().terminator.IsSome() && predecessor.Unwrap().terminator.Unwrap().kind == MIRTerminatorKind::Branch {
+                let blocked = (this.HasPhis(then_target) && this.Branches(predecessor.Unwrap(), then_target)) || (this.HasPhis(else_target) && this.Branches(predecessor.Unwrap(), else_target));
 
                 if !blocked {
-                    this.AddIncomings(then_target, merge, predecessor, phi as *MIRValue, incoming.value);
-                    this.AddIncomings(else_target, merge, predecessor, phi as *MIRValue, incoming.value);
-                    predecessor->terminator = this.context->arena.New<MIRConditionalBranchInstruction>(incoming.value, then_target, else_target, this.context->VoidType());
+                    this.AddIncomings(then_target, merge, predecessor.Unwrap(), phi as &MIRValue, incoming.value);
+                    this.AddIncomings(else_target, merge, predecessor.Unwrap(), phi as &MIRValue, incoming.value);
+                    predecessor.Unwrap().terminator = Some(this.context.New<MIRConditionalBranchInstruction>(incoming.value, then_target, else_target, this.context.VoidType()));
                     changed = true;
                     continue;
                 }
@@ -1719,18 +1713,18 @@ class MIRThreadBranches {
             kept.PushBack(incoming);
         }
 
-        phi->incomings = kept;
+        phi.incomings = kept;
         changed
     }
 
-    pub fn Run(&mut this, function: *mut MIRFunctionDeclaration) -> bool {
+    pub fn Run(&mut this, function: &mut MIRFunctionDeclaration) -> bool {
         let mut changed = false;
         let mut progress = true;
 
         while progress {
             progress = false;
 
-            for block in function->blocks {
+            for block in function.blocks {
                 if this.ThreadBlock(function, block) { progress = true; }
             }
 
