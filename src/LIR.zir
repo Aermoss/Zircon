@@ -14,13 +14,14 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/opt", "std/arena" : *]
+use std::arena::Arena;
+use std::sys::{HostSigned, HostUnsigned, SameObject};
 
-enum LIROperandKind: u8 {
+pub enum LIROperandKind: u8 {
     Register, Immediate, Memory, Block, Symbol
 }
 
-class LIROperand {
+pub class LIROperand {
     pub kind: LIROperandKind;
 
     LIROperand(&mut this, kind: LIROperandKind) {
@@ -32,11 +33,11 @@ class LIROperand {
     pub virtual fn ToString(&this) -> String;
 }
 
-enum LIRRegisterKind: u8 {
+pub enum LIRRegisterKind: u8 {
     Virtual, Physical
 }
 
-class LIRRegisterOperand: LIROperand {
+pub class LIRRegisterOperand: LIROperand {
     pub kind: LIRRegisterKind;
 
     LIRRegisterOperand(&mut this, kind: LIRRegisterKind): LIROperand(LIROperandKind::Register) {
@@ -44,7 +45,7 @@ class LIRRegisterOperand: LIROperand {
     }
 }
 
-class LIRVirtualRegister: LIRRegisterOperand {
+pub class LIRVirtualRegister: LIRRegisterOperand {
     pub index: u32;
 
     LIRVirtualRegister(&mut this, index: u32): LIRRegisterOperand(LIRRegisterKind::Virtual) {
@@ -56,70 +57,70 @@ class LIRVirtualRegister: LIRRegisterOperand {
     }
 }
 
-const LIR_ZERO: u8 = 0;
-const LIR_RA: u8 = 1;
-const LIR_SP: u8 = 2;
-const LIR_FP: u8 = 5;
-const LIR_S1: u8 = 6;
-const LIR_S11: u8 = 16;
-const LIR_T0: u8 = 17;
-const LIR_T5: u8 = 22;
-const LIR_T6: u8 = 23;
-const LIR_A0: u8 = 24;
-const LIR_A7: u8 = 31;
-const LIR_ARGUMENT_COUNT: usize = 8;
+pub const LIR_ZERO: u8 = 0;
+pub const LIR_RA: u8 = 1;
+pub const LIR_SP: u8 = 2;
+pub const LIR_FP: u8 = 5;
+pub const LIR_S1: u8 = 6;
+pub const LIR_S11: u8 = 16;
+pub const LIR_T0: u8 = 17;
+pub const LIR_T5: u8 = 22;
+pub const LIR_T6: u8 = 23;
+pub const LIR_A0: u8 = 24;
+pub const LIR_A7: u8 = 31;
+pub const LIR_ARGUMENT_COUNT: usize = 8;
 
-fn LIRRegisterName(index: u8) -> String {
-    if index == 0 { "zero".ToString() }
-    else if index == 1 { "ra".ToString() }
-    else if index == 2 { "sp".ToString() }
-    else if index == 3 { "gp".ToString() }
-    else if index == 4 { "tp".ToString() }
-    else if index == 5 { "fp".ToString() }
-    else if index <= 16 { 's' + String::FromInteger((index - 5) as HostUnsigned) }
-    else if index <= 23 { 't' + String::FromInteger((index - 17) as HostUnsigned) }
-    else if index <= 31 { 'a' + String::FromInteger((index - 24) as HostUnsigned) }
-    else { "<invalid register>".ToString() }
-}
-
-fn LIRRegisterIndex(name: &String) -> i32 {
-    if name == "zero" { 0 }
-    else if name == "ra" { 1 }
-    else if name == "sp" { 2 }
-    else if name == "gp" { 3 }
-    else if name == "tp" { 4 }
-    else if name == "fp" { 5 }
-    else {
-        if name.Length() < 2 { return -1; }
-        let rest = name.SubString(1);
-
-        for character in rest {
-            if character < '0' || character > '9' {
-                return -1;
-            }
-        }
-
-        let index = match rest.ToUnsignedInteger(10) {
-            Option<HostUnsigned>::Some(index) if index <= 31 => index as i32,
-            _ => return -1
-        };
-
-        if name.StartsWith('x') && index <= 31 { index }
-        else if name.StartsWith('s') && index <= 11 { index + 5 }
-        else if name.StartsWith('t') && index <= 6 { index + 17 }
-        else if name.StartsWith('a') && index <= 7 { index + 24 }
-        else { -1 }
+pub fn LIRRegisterName(index: u8) -> String {
+    match index {
+        0 => "zero".ToString(),
+        1 => "ra".ToString(),
+        2 => "sp".ToString(),
+        3 => "gp".ToString(),
+        4 => "tp".ToString(),
+        5 => "fp".ToString(),
+        6..=16 => 's' + String::FromInteger((index - 5) as HostUnsigned),
+        17..=23 => 't' + String::FromInteger((index - 17) as HostUnsigned),
+        24..=31 => 'a' + String::FromInteger((index - 24) as HostUnsigned),
+        _ => "<invalid register>".ToString()
     }
 }
 
-const LIR_CSR_NAMES: *i8 = "status ienable ipending epc cause vector scratch badaddr ptbase asid tlbflush";
+pub fn LIRRegisterIndex(name: &String) -> i32 {
+    match name {
+        "zero" => 0,
+        "ra" => 1,
+        "sp" => 2,
+        "gp" => 3,
+        "tp" => 4,
+        "fp" => 5,
+        _ => {
+            if name.Length() < 2 { return -1; }
+            let rest = name.SubString(1);
 
-fn LIRCSRIndex(name: &String) -> i32 {
+            if !rest.AsBytes().Iter().All(|byte| byte.IsAsciiDigit()) { return -1; }
+
+            let index = match rest.ToUnsignedInteger(10) {
+                Some(index) if index <= 31 => index as i32,
+                _ => return -1
+            };
+
+            if name.StartsWith('x') && index <= 31 { index }
+            else if name.StartsWith('s') && index <= 11 { index + 5 }
+            else if name.StartsWith('t') && index <= 6 { index + 17 }
+            else if name.StartsWith('a') && index <= 7 { index + 24 }
+            else { -1 }
+        }
+    }
+}
+
+const LIR_CSR_NAMES: &str = "status ienable ipending epc cause vector scratch badaddr ptbase asid tlbflush";
+
+pub fn LIRCSRIndex(name: &String) -> i32 {
     if name == "cycle" { return 16; }
     if name == "instret" { return 17; }
     if name == "time" { return 18; }
     if name == "coreid" { return 19; }
-    let names = LIR_CSR_NAMES.ToString().Split(' ');
+    let names = LIR_CSR_NAMES.Split(' ');
 
     for i in 0..names.Length() {
         if names[i] == name { return i as i32; }
@@ -128,17 +129,17 @@ fn LIRCSRIndex(name: &String) -> i32 {
     -1
 }
 
-fn LIRCSRName(index: HostSigned) -> String {
+pub fn LIRCSRName(index: HostSigned) -> String {
     if index == 16 { return "cycle".ToString(); }
     if index == 17 { return "instret".ToString(); }
     if index == 18 { return "time".ToString(); }
     if index == 19 { return "coreid".ToString(); }
-    let names = LIR_CSR_NAMES.ToString().Split(' ');
+    let names = LIR_CSR_NAMES.Split(' ');
     if index >= 0 && (index as usize) < names.Length() { return names[index as usize].Copy(); }
     String::FromInteger(index)
 }
 
-class LIRPhysicalRegister: LIRRegisterOperand {
+pub class LIRPhysicalRegister: LIRRegisterOperand {
     pub index: u8,
     pub name: String;
 
@@ -155,7 +156,7 @@ class LIRPhysicalRegister: LIRRegisterOperand {
     }
 }
 
-class LIRImmediateOperand: LIROperand {
+pub class LIRImmediateOperand: LIROperand {
     pub value: HostSigned;
 
     LIRImmediateOperand(&mut this, value: HostSigned): LIROperand(LIROperandKind::Immediate) {
@@ -167,7 +168,7 @@ class LIRImmediateOperand: LIROperand {
     }
 }
 
-class LIRMemoryOperand: LIROperand {
+pub class LIRMemoryOperand: LIROperand {
     pub base: &LIROperand,
     pub offset: i32;
 
@@ -180,7 +181,7 @@ class LIRMemoryOperand: LIROperand {
     }
 }
 
-class LIRBlockOperand: LIROperand {
+pub class LIRBlockOperand: LIROperand {
     pub block: &LIRBlock;
 
     LIRBlockOperand(&mut this, block: &LIRBlock): LIROperand(LIROperandKind::Block) {
@@ -192,7 +193,7 @@ class LIRBlockOperand: LIROperand {
     }
 }
 
-class LIRSymbolOperand: LIROperand {
+pub class LIRSymbolOperand: LIROperand {
     pub name: String;
 
     LIRSymbolOperand(&mut this, name: String): LIROperand(LIROperandKind::Symbol) {
@@ -204,7 +205,7 @@ class LIRSymbolOperand: LIROperand {
     }
 }
 
-enum LIROpcode: u16 {
+pub enum LIROpcode: u16 {
     Nop,
     Lb, Lbu, Lh, Lhu, Lw, Lui, Auipc, Sb, Sh, Sw,
     B, Br, Bl, Blr, Beq, Bne, Blt, Bltu, Bge, Bgeu,
@@ -304,7 +305,7 @@ enum LIROpcode: u16 {
     }
 }
 
-class LIRInstruction {
+pub class LIRInstruction {
     pub opcode: LIROpcode,
     pub defines: Vector<&LIROperand>,
     pub uses: Vector<&LIROperand>,
@@ -358,7 +359,7 @@ class LIRInstruction {
     }
 }
 
-class LIRBlock {
+pub class LIRBlock {
     pub name: String,
     pub index: u32 = 0,
     pub instructions = Vector<&mut LIRInstruction>(),
@@ -392,7 +393,7 @@ class LIRBlock {
     }
 }
 
-class LIRFunction {
+pub class LIRFunction {
     pub name: String,
     pub blocks = Vector<&mut LIRBlock>(),
     pub global = true,
@@ -422,7 +423,7 @@ class LIRFunction {
     }
 }
 
-class LIRRelocation {
+pub class LIRRelocation {
     pub offset: u32,
     pub symbol: String;
 
@@ -431,7 +432,7 @@ class LIRRelocation {
     }
 }
 
-class LIRGlobal {
+pub class LIRGlobal {
     pub name: String,
     pub global: bool,
     pub alignment: u32,
@@ -462,7 +463,7 @@ class LIRGlobal {
     }
 }
 
-class LIRModule {
+pub class LIRModule {
     pub functions = Vector<&mut LIRFunction>(),
     pub globals = Vector<&mut LIRGlobal>(),
     pub assembly = Vector<String>();
@@ -496,7 +497,7 @@ class LIRModule {
     }
 }
 
-class LIRContext {
+pub class LIRContext {
     pub arena = Arena();
 
     pub fn New<T>(&mut this, args...) -> &mut T {
@@ -504,7 +505,7 @@ class LIRContext {
     }
 }
 
-class LIRBuilder {
+pub class LIRBuilder {
     context: &mut LIRContext,
     module: &mut LIRModule,
     function: Option<&mut LIRFunction> = None,

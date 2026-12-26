@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-#[include "std/mem", "std/opt", "std/panic" : *]
+use std::mem::{free, malloc};
+use std::panic::Panic;
 
 const ARENA_DEFAULT_ALIGNMENT: usize = 16;
 #[if SVAROG]
@@ -25,11 +26,11 @@ const ARENA_DEFAULT_CHUNK_SIZE: usize = 1048576;
 
 class ArenaChunk {
     pub next: Option<&mut ArenaChunk> = None,
-    pub data: *mut i8, pub capacity: usize,
+    pub data: *mut u8, pub capacity: usize,
     pub used: usize = 0;
 
     ArenaChunk(&mut this, capacity: usize) {
-        (this.data, this.capacity) = (unsafe { malloc(capacity) as *mut i8 }, capacity);
+        (this.data, this.capacity) = (unsafe { malloc(capacity) as *mut u8 }, capacity);
     }
 
     ~ArenaChunk(&mut this) {
@@ -50,7 +51,7 @@ class ArenaDestructor {
     }
 }
 
-class Arena {
+pub class Arena {
     head: Option<&mut ArenaChunk> = None,
     tail: Option<&mut ArenaChunk> = None,
     destructor: Option<&ArenaDestructor> = None;
@@ -68,18 +69,16 @@ class Arena {
     }
 
     pub fn AllocateAligned(&mut this, size: usize, align: usize) -> *mut void {
-        if size == 0 {
-            return null;
-        }
+        if size == 0 || align == 0 || size > !0usize - align { return null; }
 
         loop {
             if let Some(tail) = this.tail {
                 let base = tail.data as usize;
                 let aligned = (base + tail.used + align - 1) & !(align - 1);
-                let end = aligned - base + size;
+                let offset = aligned - base;
 
-                if end <= tail.capacity {
-                    tail.used = end;
+                if offset <= tail.capacity && size <= tail.capacity - offset {
+                    tail.used = offset + size;
                     return unsafe { aligned as *mut void };
                 }
 
@@ -96,7 +95,7 @@ class Arena {
     pub fn New<T>(&mut this, args...) -> &mut T {
         let size = (size_of<T>() + ARENA_DEFAULT_ALIGNMENT - 1) & !(ARENA_DEFAULT_ALIGNMENT - 1);
         let destructor_size = (size_of<ArenaDestructor>() + ARENA_DEFAULT_ALIGNMENT - 1) & !(ARENA_DEFAULT_ALIGNMENT - 1);
-        let pointer = unsafe { this.Allocate(size + destructor_size) as *mut i8 };
+        let pointer = unsafe { this.Allocate(size + destructor_size) as *mut u8 };
         if pointer == null { Panic("The arena is out of memory."); }
 
         unsafe {
@@ -171,12 +170,9 @@ class Arena {
     }
 
     fn InvokeDestructors(&mut this) {
-        let mut current = this.destructor;
-        this.destructor = None;
-
-        while let Some(entry) = current {
+        while let Some(entry) = this.destructor {
+            this.destructor = entry.next;
             (entry.destructor)(entry.instance);
-            current = entry.next;
         }
     }
 

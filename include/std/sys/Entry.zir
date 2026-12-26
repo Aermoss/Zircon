@@ -1,0 +1,163 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#[if TRIGLAV]
+use std::rand::SplitMix32;
+use std::time::TriglavUptimeMilliseconds;
+#[else]
+use std::panic::Panic;
+#[endif]
+
+#[if SVAROG]
+pub type HostUnsigned = u32;
+pub type HostSigned = i32;
+#[else]
+pub type HostUnsigned = u64;
+pub type HostSigned = i64;
+#[endif]
+
+pub fn SameObject<T>(left: &T, right: &T) -> bool {
+    (left as *T) == (right as *T)
+}
+
+extern "C" {
+#[if TRIGLAV]
+    fn TriglavExit(status: i32) -> ! {
+        unsafe {
+            volatile asm : a7(0), a0(status) -> {
+                ecall
+            } : memory;
+        }
+
+        loop {}
+    }
+
+    pub unsafe fn TriglavExecute(path: *i8, command_line: *i8, status: *mut i32) -> u32 {
+        let mut result: u32 = 0;
+
+        unsafe {
+            volatile asm : a7(25), a0(path), a1(command_line), a2(status) -> {
+                ecall
+            } -> a0(result) : memory;
+        }
+
+        result
+    }
+#[elif WINDOWS]
+    safe fn ExitProcess(uExitCode: u32) -> !;
+    fn rand_s(value: *mut u32) -> i32;
+#[else]
+    safe fn exit(status: i32) -> !;
+    fn getentropy(buffer: *mut void, length: usize) -> i32;
+#[endif]
+}
+
+pub fn Entropy() -> HostUnsigned {
+#[if TRIGLAV]
+    let mut state = TriglavUptimeMilliseconds();
+    state ^= &state as *u32 as u32;
+    SplitMix32(&mut state)
+#[elif WINDOWS]
+    let (mut low, mut high) = (0u32, 0u32);
+    if unsafe { rand_s(&mut low) != 0 || rand_s(&mut high) != 0 } { Panic("The system has no source of random numbers."); }
+    ((high as u64) << 32) | low as u64
+#[else]
+    let mut value: HostUnsigned = 0;
+    if unsafe { getentropy(&mut value as *mut HostUnsigned as *mut void, size_of(value)) } != 0 { Panic("The system has no source of random numbers."); }
+    value
+#[endif]
+}
+
+#[if WINDOWS]
+fn DecodeSequence(bytes: &[u8]) -> Option<(u32, usize)> {
+    let first = bytes[0] as u32;
+    if first < 0x80 { return Some((first, 1)); }
+    let (length, minimum, mut value) = if first >= 0xC0 && first < 0xE0 { (2usize, 0x80u32, first & 0x1F) } else if first >= 0xE0 && first < 0xF0 { (3usize, 0x800u32, first & 0x0F) } else if first >= 0xF0 && first < 0xF8 { (4usize, 0x10000u32, first & 0x07) } else { return None; };
+    if bytes.Length() < length { return None; }
+
+    for i in 1..length {
+        if (bytes[i] & 0xC0) != 0x80 { return None; }
+        value = (value << 6) | (bytes[i] & 0x3F) as u32;
+    }
+
+    if value < minimum || value > 0x10FFFF { return None; }
+    Some((value, length))
+}
+
+pub fn ToWide(text: &str) -> Option<Vector<u16>> {
+    let mut bytes = text as &[u8];
+    let mut result = Vector<u16>();
+    result.Reserve(bytes.Length() + 1);
+
+    while bytes.Length() > 0 {
+        let (value, length) = DecodeSequence(bytes)?;
+        if value == 0 { return None; }
+
+        if value < 0x10000 {
+            result.PushBack(value as u16);
+        } else {
+            result.PushBack((0xD800 + ((value - 0x10000) >> 10)) as u16);
+            result.PushBack((0xDC00 + ((value - 0x10000) & 0x3FF)) as u16);
+        }
+
+        bytes = bytes[length..];
+    }
+
+    result.PushBack(0);
+    Some(result)
+}
+
+pub fn FromWide(units: &[u16]) -> String {
+    let mut result = String();
+    let mut i: usize = 0;
+
+    while i < units.Length() {
+        let mut value = units[i] as u32;
+        i += 1;
+
+        if value >= 0xD800 && value < 0xDC00 && i < units.Length() && units[i] >= 0xDC00 && units[i] < 0xE000 {
+            value = 0x10000 + ((value - 0xD800) << 10) + (units[i] as u32 - 0xDC00);
+            i += 1;
+        }
+
+        if let Some(character) = char::FromCodePoint(value) {
+            result += character;
+        } else {
+            result.PushByte((0xE0 | (value >> 12)) as u8);
+            result.PushByte((0x80 | ((value >> 6) & 0x3F)) as u8);
+            result.PushByte((0x80 | (value & 0x3F)) as u8);
+        }
+    }
+
+    result
+}
+
+pub unsafe fn FromWideText(text: *u16) -> String {
+    let mut length: usize = 0;
+    while unsafe { text[length] } != 0 { length += 1; }
+    FromWide(unsafe { slice(text, length) })
+}
+#[endif]
+
+pub fn Exit(status: i32) -> ! {
+#[if TRIGLAV]
+    TriglavExit(status);
+#[elif WINDOWS]
+    ExitProcess(status as u32);
+#[else]
+    exit(status);
+#[endif]
+}

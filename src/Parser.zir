@@ -14,19 +14,66 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/map", "std/arena",
-    "src/Logger.zir", "src/Lexer.zir", "src/Preprocessor.zir", "src/AST.zir" : *]
+use std::arena::Arena;
+use std::sys::SameObject;
+use std::sys::HostUnsigned;
+use src::AST::*;
+use src::Lexer::Lexer;
+use src::Logger::{LogSeverity, Logger};
+use src::Source::{SourceSpan, Sources};
+use src::Token::{Token, TokenType};
 
-class Parser {
+const MAX_NESTING: usize = 4096;
+
+pub class Parser {
     pub arena = Arena(),
+    pub uses = Vector<&mut ASTUseDeclaration>(),
     tokens = Vector<Token>(),
     previous = SourceSpan { file: 0, start: 0, end: 0 },
     index: usize = 0,
     parameter_patterns: usize = 0,
     type_arguments: usize = 0,
+    block_operand: Option<&ASTExpression> = None,
     depth: usize = 0,
     restricted_depth: usize = 0,
+    nesting: usize = 0,
+    deepest: usize = 0,
+    too_deep = false,
     restricted = false;
+
+    fn Reach(&mut this, nesting: usize) -> bool {
+        if nesting > this.deepest { this.deepest = nesting; }
+        if nesting <= MAX_NESTING { return true; }
+
+        if !this.too_deep {
+            this.too_deep = true;
+            Logger::Log("The code is nested too deeply, the limit is " + MAX_NESTING.ToString() + " levels.", &this.Current(), LogSeverity::Error);
+        }
+
+        false
+    }
+
+    fn Enter(&mut this) -> bool {
+        this.nesting += 1;
+        this.Reach(this.nesting)
+    }
+
+    fn Leave(&mut this) {
+        this.nesting -= 1;
+    }
+
+    fn Wrap(&mut this) -> bool {
+        this.Reach(this.deepest + 1)
+    }
+
+    fn Nest<T, F: fn(&mut Parser) -> T>(&mut this, otherwise: T, body: F) -> T {
+        let deepest = this.deepest;
+        this.deepest = this.nesting;
+        let result = if this.Enter() { body(this) } else { otherwise };
+        this.Leave();
+        if deepest > this.deepest { this.deepest = deepest; }
+        result
+    }
 
     fn Create<T>(&mut this, args...) -> &mut T {
         this.arena.New<T>(args...)
@@ -131,9 +178,7 @@ class Parser {
         if token._type == _type { return this.Advance(); }
         this.ReportExpected(_type, &token);
 
-        let mut error: Token = undefined;
-        (error._type, error.span) = (TokenType::Unknown, token.span);
-        error
+        Token(TokenType::Unknown, token.span)
     }
 
     fn ReportExpected(&this, _type: TokenType, token: &Token) {
@@ -194,7 +239,7 @@ class Parser {
                 _ => {
                     if _type != TokenType::Identifier && _type != TokenType::Colon && _type != TokenType::DoubleColon
                         && _type != TokenType::Mul && _type != TokenType::BitwiseAnd && _type != TokenType::Mut && _type != TokenType::Const
-                            && _type != TokenType::Function && _type != TokenType::ThreeDot && _type != TokenType::Arrow && _type != TokenType::Integer && _type != TokenType::Comma { return false; }
+                            && _type != TokenType::Function && _type != TokenType::Unsafe && _type != TokenType::ThreeDot && _type != TokenType::Arrow && _type != TokenType::Integer && _type != TokenType::Comma { return false; }
                 }
             }
 
@@ -203,8 +248,8 @@ class Parser {
                 if this.type_arguments == 0 && this.IsShift(index - 1) { return false; }
                 let next = this.Peek(index);
 
-                return next._type != TokenType::Identifier && next._type != TokenType::Integer && next._type != TokenType::Float && next._type != TokenType::String
-                    && next._type != TokenType::Character && next._type != TokenType::True && next._type != TokenType::False && next._type != TokenType::Null;
+                return next._type != TokenType::Identifier && next._type != TokenType::Integer && next._type != TokenType::Float && next._type != TokenType::String && next._type != TokenType::ByteString
+                    && next._type != TokenType::Character && next._type != TokenType::Byte && next._type != TokenType::True && next._type != TokenType::False && next._type != TokenType::Null;
             }
         }
     }
@@ -227,6 +272,12 @@ class Parser {
 
     fn ParseOperatorName(&mut this, generic: bool) -> Option<String> {
         let mut name = "operator".ToString();
+
+        if this.Current()._type == TokenType::LeftParen && this.Peek(1)._type == TokenType::RightParen {
+            this.Advance();
+            this.Advance();
+            return Some(name + "()");
+        }
 
         while this.Current()._type != TokenType::LeftParen && !(generic && this.Current()._type == TokenType::Less) {
             let token = this.Current();
@@ -273,6 +324,11 @@ class Parser {
     }
 
     fn ParsePrimary(&mut this) -> Option<&ASTExpression> {
+        if let Some(operand) = this.block_operand {
+            this.block_operand = None;
+            return Some(operand);
+        }
+
         let token = this.Current();
 
         Some(match token._type {
@@ -280,16 +336,16 @@ class Parser {
                 this.Advance();
                 this.New<ASTBooleanLiteral>(token._type == TokenType::True, token.span)
             },
-            TokenType::Character => {
+            TokenType::Character | TokenType::Byte => {
                 this.Advance();
-                let value = Lexer::Unescape(token.span);
+                let byte = token._type == TokenType::Byte;
 
-                if value.Length() != 1 {
-                    Logger::Log("Invalid character literal '" + value + "'.", &token, LogSeverity::Error);
+                let Some(value) = Lexer::UnescapeCharacter(token.span) else {
+                    Logger::Log(if byte { "A byte literal must hold exactly one ASCII character or an escape sequence such as '\\n' or '\\xFF'." } else { "A character literal must hold exactly one character; use '\\u{...}' for a code point and b'\\xFF' for a byte." }, &token, LogSeverity::Error);
                     return None;
-                }
+                };
 
-                this.New<ASTCharacterLiteral>(value[0] as u32, token.span)
+                this.New<ASTCharacterLiteral>(value, byte, token.span)
             },
             TokenType::Integer => {
                 this.Advance();
@@ -301,7 +357,7 @@ class Parser {
                     index = text.Find('i');
                 }
 
-                if let Option<usize>::Some(index) = index {
+                if let Some(index) = index {
                     value = text.SubString(0, index);
                     suffix = text.SubString(index);
                 } else {
@@ -317,8 +373,8 @@ class Parser {
                 }
 
                 match value.ToUnsignedInteger(base) {
-                    Option<HostUnsigned>::Some(value) => this.New<ASTIntegerLiteral>(value, suffix, token.span),
-                    Option<HostUnsigned>::None => {
+                    Some(value) => this.New<ASTIntegerLiteral>(value, suffix, token.span),
+                    None => {
                         Logger::Log("Invalid integer literal '" + text + "'.", &token, LogSeverity::Error);
                         return None;
                     }
@@ -334,7 +390,7 @@ class Parser {
                 let (mut value, mut suffix) = (String(), String());
                 let text = token.Text().Replace("_", "");
 
-                if let Option<usize>::Some(index) = text.Find('f') {
+                if let Some(index) = text.Find('f') {
                     value = text.SubString(0, index);
                     suffix = text.SubString(index);
                 } else {
@@ -342,8 +398,8 @@ class Parser {
                 }
 
                 match value.ToFloat() {
-                    Option<f64>::Some(value) => this.New<ASTFloatLiteral>(value, suffix, token.span),
-                    Option<f64>::None => {
+                    Some(value) => this.New<ASTFloatLiteral>(value, suffix, token.span),
+                    None => {
                         Logger::Log("Invalid float literal '" + text + "'.", &token, LogSeverity::Error);
                         return None;
                     }
@@ -353,6 +409,10 @@ class Parser {
             TokenType::String => {
                 this.Advance();
                 this.New<ASTStringLiteral>(Lexer::Unescape(token.span), token.span)
+            },
+            TokenType::ByteString => {
+                this.Advance();
+                this.New<ASTByteStringLiteral>(Lexer::Unescape(token.span), token.span)
             },
             TokenType::Null => {
                 this.Advance();
@@ -426,7 +486,7 @@ class Parser {
                 tuple
             },
             TokenType::Unsafe | TokenType::LeftBrace | TokenType::If | TokenType::While | TokenType::Loop | TokenType::For | TokenType::Match | TokenType::Label => this.ParseBlockLikeExpression()?,
-            TokenType::BitwiseOr | TokenType::Or => this.ParseLambdaExpression()?,
+            TokenType::BitwiseOr | TokenType::Or | TokenType::Move => this.ParseLambdaExpression()?,
             TokenType::Return => {
                 this.Advance();
                 let value = if this.StartsExpression() { Some(this.ParseExpression()?) } else { None };
@@ -460,10 +520,13 @@ class Parser {
     }
 
     fn ParseLambdaExpression(&mut this) -> Option<&ASTExpression> {
-        let token = this.Advance();
+        let token = this.Current();
+        let moves = this.Match(TokenType::Move);
         let function = this.New<ASTFunctionDeclaration>("<lambda>".ToString(), false, false, false, false, false, false, false, token.span);
 
-        if token._type == TokenType::BitwiseOr {
+        if !this.Match(TokenType::Or) {
+            if !this.ExpectSuccess(TokenType::BitwiseOr) { return None; }
+
             while this.Current()._type != TokenType::BitwiseOr && this.Current()._type != TokenType::EndOfFile {
                 let parameter = this.ParseLambdaParameter()?;
                 function.parameters.PushBack(parameter);
@@ -497,7 +560,7 @@ class Parser {
 
         function.body = Some(this.BindParameterPatterns(function, body));
         this.Finish(function);
-        Some(this.New<ASTLambdaExpression>(function, token.span))
+        Some(this.New<ASTLambdaExpression>(function, moves, token.span))
     }
 
     fn ParseLambdaParameter(&mut this) -> Option<&ASTParameterDeclaration> {
@@ -524,12 +587,23 @@ class Parser {
     }
 
     fn ParsePostfix(&mut this) -> Option<&ASTExpression> {
+        let deepest = this.deepest;
+        this.deepest = this.nesting;
         let expression = this.ParsePrimary()?;
-        this.ParsePostfix(expression)
+        let result = this.ParsePostfix(expression);
+        if deepest > this.deepest { this.deepest = deepest; }
+        result
     }
 
     fn ParsePostfix(&mut this, mut expression: &ASTExpression) -> Option<&ASTExpression> {
+        let mut wrapped = expression;
+
         loop {
+            if !SameObject(expression, wrapped) {
+                if !this.Wrap() { return None; }
+                wrapped = expression;
+            }
+
             let token = this.Current();
 
             match token._type {
@@ -560,10 +634,10 @@ class Parser {
                         let value = this.Advance().Text();
 
                         match value.ToUnsignedInteger() {
-                            Option<HostUnsigned>::Some(index) => {
+                            Some(index) => {
                                 expression = this.New<ASTTupleAccessExpression>(expression, index as usize, expression.span);
                             },
-                            Option<HostUnsigned>::None => {
+                            None => {
                                 Logger::Log("Invalid tuple index '" + value + "'.", &token, LogSeverity::Error);
                                 return None;
                             }
@@ -662,6 +736,10 @@ class Parser {
     }
 
     fn ParseUnaryExpression(&mut this) -> Option<&ASTExpression> {
+        this.Nest(Option<&ASTExpression>::None, |parser: &mut Parser| parser.ParseUnaryNode())
+    }
+
+    fn ParseUnaryNode(&mut this) -> Option<&ASTExpression> {
         let token = this.Current();
 
         Some(match token._type {
@@ -768,6 +846,8 @@ class Parser {
     }
 
     fn ParseBinaryExpression(&mut this, min_precedence: i32) -> Option<&ASTExpression> {
+        let deepest = this.deepest;
+        this.deepest = this.nesting;
         let mut left = this.ParseUnaryExpression()?;
 
         loop {
@@ -791,7 +871,11 @@ class Parser {
                 let right = this.ParseBinaryExpression(precedence + 1)?;
                 left = this.New<ASTBinaryExpression>(this.ParseBinaryKind(token._type), left, right, left.span);
             }
+
+            if !this.Wrap() { return None; }
         }
+
+        if deepest > this.deepest { this.deepest = deepest; }
 
         Some(left)
     }
@@ -801,6 +885,10 @@ class Parser {
     }
 
     fn ParsePrimaryPattern(&mut this) -> Option<&ASTPattern> {
+        this.Nest(Option<&ASTPattern>::None, |parser: &mut Parser| parser.ParsePatternNode())
+    }
+
+    fn ParsePatternNode(&mut this) -> Option<&ASTPattern> {
         let token = this.Current();
 
         if token._type == TokenType::Identifier && token.Text() == "_" {
@@ -921,7 +1009,7 @@ class Parser {
 
     fn IsPatternBound(&this) -> bool {
         match this.Current()._type {
-            TokenType::Integer | TokenType::Float | TokenType::Character | TokenType::Minus => true,
+            TokenType::Integer | TokenType::Float | TokenType::Character | TokenType::Byte | TokenType::Minus => true,
             _ => false
         }
     }
@@ -961,6 +1049,10 @@ class Parser {
     }
 
     fn ParseType(&mut this) -> Option<&ASTType> {
+        this.Nest(Option<&ASTType>::None, |parser: &mut Parser| parser.ParseTypeNode())
+    }
+
+    fn ParseTypeNode(&mut this) -> Option<&ASTType> {
         let start = this.Current();
         let mut references = Vector<bool>();
 
@@ -982,9 +1074,11 @@ class Parser {
 
         let mut node: &ASTType = if this.Match(TokenType::Not) {
             this.New<ASTNeverType>(token.span)
-        } else if this.Match(TokenType::Function) {
-            if !this.ExpectSuccess(TokenType::LeftParen) { return None; }
+        } else if token._type == TokenType::Function || token._type == TokenType::Unsafe {
+            let _unsafe = this.Match(TokenType::Unsafe);
+            if !this.ExpectSuccess(TokenType::Function) || !this.ExpectSuccess(TokenType::LeftParen) { return None; }
             let function = this.New<ASTFunctionType>(token.span);
+            function._unsafe = _unsafe;
 
             if this.Current()._type != TokenType::RightParen {
                 while this.Current()._type != TokenType::EndOfFile {
@@ -1048,8 +1142,9 @@ class Parser {
             this.New<ASTPathType>(path, token.span)
         };
 
-        while let Option<bool>::Some(mutable) = pointers.PopBack() {
+        while let Some(mutable) = pointers.PopBack() {
             node = this.New<ASTPointerType>(node, mutable, start.span);
+            if !this.Wrap() { return None; }
         }
 
         if !references.Empty() {
@@ -1081,42 +1176,42 @@ class Parser {
         Some(match token._type {
             TokenType::Let => this.ParseLetStatement()?,
             TokenType::Assembly | TokenType::Volatile => this.ParseAssemblyStatement()?,
+            TokenType::Use => this.New<ASTUseStatement>(this.ParseUseDeclaration()?),
             TokenType::Unsafe | TokenType::LeftBrace | TokenType::If | TokenType::While | TokenType::Loop | TokenType::For | TokenType::Match | TokenType::Label => {
-                let mut expression = this.ParseBlockLikeExpression()?;
+                let expression = this.ParseBlockLikeExpression()?;
 
-                if this.Current()._type != TokenType::Dot && this.Current()._type != TokenType::Arrow {
-                    let semicolon = this.Current()._type == TokenType::Semicolon;
-                    let statement = this.New<ASTExpressionStatement>(expression, semicolon, token.span);
-                    if semicolon { this.Advance(); }
-                    return Some(statement);
+                if this.Current()._type == TokenType::Dot {
+                    this.block_operand = Some(expression);
+                    return this.ParseExpressionStatement(token.span);
                 }
 
-                expression = this.ParsePostfix(expression)?;
-                let semicolon = this.Current()._type != TokenType::RightBrace;
+                let semicolon = this.Current()._type == TokenType::Semicolon;
                 let statement = this.New<ASTExpressionStatement>(expression, semicolon, token.span);
-                if semicolon && !this.ExpectSuccess(TokenType::Semicolon) { return None; }
+                if semicolon { this.Advance(); }
                 statement
             },
-            _ => {
-                let left = this.ParseExpression()?;
-                let _operator = this.Current();
-
-                if _operator._type == TokenType::Assign || _operator._type == TokenType::PlusAssign || _operator._type == TokenType::MinusAssign || _operator._type == TokenType::MulAssign || _operator._type == TokenType::DivAssign || _operator._type == TokenType::ModAssign
-                    || _operator._type == TokenType::AndAssign || _operator._type == TokenType::OrAssign || _operator._type == TokenType::XorAssign || _operator._type == TokenType::LeftShiftAssign || _operator._type == TokenType::RightShiftAssign {
-
-                    this.Advance();
-                    let right = this.ParseExpression()?;
-                    let assignment = this.New<ASTAssignmentExpression>(this.ParseAssignmentKind(_operator._type), left, right, left.span);
-                    if this.Current()._type != TokenType::RightBrace && !this.ExpectSuccess(TokenType::Semicolon) { return None; }
-                    return Some(this.New<ASTExpressionStatement>(assignment, true, token.span));
-                }
-
-                let semicolon = this.Current()._type != TokenType::RightBrace;
-                let statement = this.New<ASTExpressionStatement>(left, semicolon, token.span);
-                if semicolon && !this.ExpectSuccess(TokenType::Semicolon) { return None; }
-                statement
-            }
+            _ => this.ParseExpressionStatement(token.span)?
         })
+    }
+
+    fn ParseExpressionStatement(&mut this, span: SourceSpan) -> Option<&ASTStatement> {
+        let left = this.ParseExpression()?;
+        let _operator = this.Current();
+
+        if _operator._type == TokenType::Assign || _operator._type == TokenType::PlusAssign || _operator._type == TokenType::MinusAssign || _operator._type == TokenType::MulAssign || _operator._type == TokenType::DivAssign || _operator._type == TokenType::ModAssign
+            || _operator._type == TokenType::AndAssign || _operator._type == TokenType::OrAssign || _operator._type == TokenType::XorAssign || _operator._type == TokenType::LeftShiftAssign || _operator._type == TokenType::RightShiftAssign {
+
+            this.Advance();
+            let right = this.ParseExpression()?;
+            let assignment = this.New<ASTAssignmentExpression>(this.ParseAssignmentKind(_operator._type), left, right, left.span);
+            if this.Current()._type != TokenType::RightBrace && !this.ExpectSuccess(TokenType::Semicolon) { return None; }
+            return Some(this.New<ASTExpressionStatement>(assignment, true, span));
+        }
+
+        let semicolon = this.Current()._type != TokenType::RightBrace;
+        let statement = this.New<ASTExpressionStatement>(left, semicolon, span);
+        if semicolon && !this.ExpectSuccess(TokenType::Semicolon) { return None; }
+        Some(statement)
     }
 
     fn ParseLetStatement(&mut this) -> Option<&ASTLetStatement> {
@@ -1203,6 +1298,10 @@ class Parser {
     }
 
     fn ParseIfExpression(&mut this) -> Option<&ASTIfExpression> {
+        this.Nest(Option<&ASTIfExpression>::None, |parser: &mut Parser| parser.ParseIfNode())
+    }
+
+    fn ParseIfNode(&mut this) -> Option<&ASTIfExpression> {
         let token = this.Expect(TokenType::If);
         if token._type == TokenType::Unknown { return None; }
         let condition = this.ParseCondition()?;
@@ -1349,6 +1448,10 @@ class Parser {
     }
 
     fn ParseBlock(&mut this) -> Option<&mut ASTBlockExpression> {
+        this.Nest(Option<&mut ASTBlockExpression>::None, |parser: &mut Parser| parser.ParseBlockNode())
+    }
+
+    fn ParseBlockNode(&mut this) -> Option<&mut ASTBlockExpression> {
         let token = this.Expect(TokenType::LeftBrace);
         if token._type == TokenType::Unknown { return None; }
         let block = this.New<ASTBlockExpression>(token.span);
@@ -1393,7 +1496,7 @@ class Parser {
         while this.Current()._type != TokenType::EndOfFile {
             let _type = this.Current()._type;
 
-            if _type == TokenType::Function || _type == TokenType::Unsafe || _type == TokenType::Class || _type == TokenType::Enumeration || _type == TokenType::Structure || _type == TokenType::Extend || _type == TokenType::Protocol || _type == TokenType::Extern || _type == TokenType::Include || _type == TokenType::Const || _type == TokenType::Static || _type == TokenType::Type || _type == TokenType::Assembly || _type == TokenType::Volatile || _type == TokenType::At {
+            if _type == TokenType::Function || _type == TokenType::Unsafe || _type == TokenType::Class || _type == TokenType::Enumeration || _type == TokenType::Structure || _type == TokenType::Extend || _type == TokenType::Protocol || _type == TokenType::Extern || _type == TokenType::Include || _type == TokenType::Const || _type == TokenType::Static || _type == TokenType::Type || _type == TokenType::Use || _type == TokenType::Public || _type == TokenType::Assembly || _type == TokenType::Volatile || _type == TokenType::At {
                 break;
             }
 
@@ -1431,7 +1534,6 @@ class Parser {
         attributes
     }
 
-
     fn IsVariantAhead(&this) -> bool {
         let mut i = 0usize;
 
@@ -1450,6 +1552,13 @@ class Parser {
     }
 
     fn ParseGenericParameters(&mut this, types: &mut Vector<String>, bounds: &mut Vector<Vector<&ASTType>>) -> bool {
+        this.type_arguments += 1;
+        let success = this.ParseGenericParameterList(types, bounds);
+        this.type_arguments -= 1;
+        success && this.ExpectSuccess(TokenType::Greater)
+    }
+
+    fn ParseGenericParameterList(&mut this, types: &mut Vector<String>, bounds: &mut Vector<Vector<&ASTType>>) -> bool {
         while this.Current()._type != TokenType::Greater && this.Current()._type != TokenType::EndOfFile {
             let type_identifier = this.Expect(TokenType::Identifier);
             if type_identifier._type == TokenType::Unknown { return false; }
@@ -1464,12 +1573,24 @@ class Parser {
             if !this.Match(TokenType::Comma) { break; }
         }
 
-        this.ExpectSuccess(TokenType::Greater)
+        true
     }
 
     fn ParseBounds(&mut this, bounds: &mut Vector<&ASTType>) -> bool {
         loop {
+            let token = this.Current();
+            let moves = this.Match(TokenType::Move);
             let Some(_type) = this.ParseType() else { return false; };
+
+            if moves {
+                if _type.kind != ASTTypeKind::Function {
+                    Logger::Log("Expected 'fn' after 'move' in a bound.", &token, LogSeverity::Error);
+                    return false;
+                }
+
+                unsafe { (_type as &mut ASTFunctionType).moves = true; }
+            }
+
             bounds.PushBack(_type);
             if !this.Match(TokenType::Plus) { return true; }
         }
@@ -1520,7 +1641,7 @@ class Parser {
         }
     }
 
-    fn ParseProtocolDeclaration(&mut this) -> Option<&ASTProtocolDeclaration> {
+    fn ParseProtocolDeclaration(&mut this) -> Option<&mut ASTProtocolDeclaration> {
         let token = this.Expect(TokenType::Protocol);
         if token._type == TokenType::Unknown { return None; }
         let identifier = this.Expect(TokenType::Identifier);
@@ -1549,27 +1670,116 @@ class Parser {
         Some(_protocol)
     }
 
+    fn IsPublicFunctionAhead(&this) -> bool {
+        let _type = this.Peek(1)._type;
+        _type == TokenType::Function || _type == TokenType::Unsafe || _type == TokenType::Virtual || _type == TokenType::Override
+    }
+
+    fn MatchSafe(&mut this) -> bool {
+        let token = this.Current();
+        if token._type != TokenType::Identifier || token.Text() != "safe" || this.Peek(1)._type != TokenType::Function { return false; }
+        this.Advance();
+        true
+    }
+
     fn ParseDeclaration(&mut this) -> Option<&ASTDeclaration> {
         let attributes = this.ParseAttributes();
-        let token = this.Current();
+        let public = this.Current()._type == TokenType::Public;
+        if public && !this.IsPublicFunctionAhead() { this.Advance(); }
+        let declaration = this.ParseDeclarationNode(&attributes)?;
+        declaration.exported = public;
+
+        if public && (declaration.kind == ASTDeclarationKind::Extend || declaration.kind == ASTDeclarationKind::Assembly) {
+            Logger::Log("'pub' has no meaning here, " + (if declaration.kind == ASTDeclarationKind::Extend { "an 'extend' block" } else { "an 'asm' block" }).ToString() + " has no name.", declaration, LogSeverity::Error);
+        }
+
+        if public && declaration.kind == ASTDeclarationKind::Extern {
+            for nested in (declaration as &ASTExternDeclaration).declarations { nested.exported = true; }
+        }
+
+        Some(declaration)
+    }
+
+    fn ParseUsePath(&mut this, path: &Vector<String>, items: &mut Vector<ASTUseItem>) -> bool {
+        let parsed = this.Enter() && this.ParseUseItems(path, items);
+        this.Leave();
+        parsed
+    }
+
+    fn ParseUseItems(&mut this, path: &Vector<String>, items: &mut Vector<ASTUseItem>) -> bool {
+        let mut path = path.Copy();
+
+        loop {
+            let token = this.Current();
+
+            if this.Match(TokenType::Mul) {
+                if path.Empty() {
+                    Logger::Log("Expected a name before '*'.", &token, LogSeverity::Error);
+                    return false;
+                }
+
+                items.PushBack(ASTUseItem(path, String(), true, token.span));
+                return true;
+            }
+
+            if this.Match(TokenType::LeftBrace) {
+                while this.Current()._type != TokenType::RightBrace && this.Current()._type != TokenType::EndOfFile {
+                    if !this.ParseUsePath(&path, items) { return false; }
+                    if !this.Match(TokenType::Comma) { break; }
+                }
+
+                return this.ExpectSuccess(TokenType::RightBrace);
+            }
+
+            let identifier = this.Expect(TokenType::Identifier);
+            if identifier._type == TokenType::Unknown { return false; }
+            path.PushBack(identifier.Text());
+            if this.Match(TokenType::DoubleColon) { continue; }
+            let mut alias = identifier.Text();
+
+            if this.Match(TokenType::As) {
+                let name = this.Expect(TokenType::Identifier);
+                if name._type == TokenType::Unknown { return false; }
+                alias = name.Text();
+            }
+
+            items.PushBack(ASTUseItem(path, alias, false, identifier.span));
+            return true;
+        }
+    }
+
+    fn ParseUseDeclaration(&mut this) -> Option<&mut ASTUseDeclaration> {
+        let token = this.Expect(TokenType::Use);
+        if token._type == TokenType::Unknown { return None; }
+        let declaration = this.New<ASTUseDeclaration>(token.span);
+        if !this.ParseUsePath(&Vector<String>(), &mut declaration.items) { return None; }
+        if !this.ExpectSuccess(TokenType::Semicolon) { return None; }
+        this.uses.PushBack(declaration);
+        Some(declaration)
+    }
+
+    fn ParseDeclarationNode(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&mut ASTDeclaration> {
+        let mut token = this.Current();
+        if token._type == TokenType::Public { token = this.Peek(1); }
 
         Some(match token._type {
-            TokenType::Function | TokenType::Unsafe => this.ParseFunctionDeclaration(&attributes, false)?,
-            TokenType::Class => this.ParseClassDeclaration(&attributes)?,
-            TokenType::Structure => this.ParseStructureDeclaration(&attributes)?,
+            TokenType::Function | TokenType::Unsafe => this.ParseFunctionDeclaration(attributes, false)?,
+            TokenType::Class => this.ParseClassDeclaration(attributes)?,
+            TokenType::Structure => this.ParseStructureDeclaration(attributes)?,
             TokenType::Enumeration => {
                 if this.Peek(2)._type == TokenType::Colon && !this.IsVariantAhead() {
-                    this.ParseEnumerationDeclaration(&attributes)?
+                    this.ParseEnumerationDeclaration(attributes)?
                 } else {
-                    this.ParseVariantDeclaration(&attributes)?
+                    this.ParseVariantDeclaration(attributes)?
                 }
             },
             TokenType::Extend => this.ParseExtendDeclaration()?,
             TokenType::Protocol => this.ParseProtocolDeclaration()?,
             TokenType::Extern => this.ParseExternDeclaration()?,
             TokenType::Const => this.ParseConstantDeclaration()?,
-            TokenType::Static => this.ParseStaticDeclaration(&attributes)?,
+            TokenType::Static => this.ParseStaticDeclaration(attributes)?,
             TokenType::Type => this.ParseTypeDeclaration()?,
+            TokenType::Use => this.ParseUseDeclaration()?,
             TokenType::Assembly | TokenType::Volatile => this.ParseAssemblyDeclaration()?,
             _ => {
                 this.Advance();
@@ -1579,7 +1789,7 @@ class Parser {
         })
     }
 
-    fn ParseFunctionDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>, _class: bool) -> Option<&ASTFunctionDeclaration> {
+    fn ParseFunctionDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>, _class: bool) -> Option<&mut ASTFunctionDeclaration> {
         let token = this.Current();
         let (mut no_mangle, mut track_caller, mut must_use) = (false, false, false);
 
@@ -1790,7 +2000,26 @@ class Parser {
         Some(this.New<ASTParameterDeclaration>(token.Text(), Some(_type), mutable, Option<&ASTPattern>::None, token.span))
     }
 
-    fn ParseClassDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&ASTClassDeclaration> {
+    fn CheckSpecialMember(&this, function: &ASTFunctionDeclaration, owner: &String, kind: &str) -> bool {
+        let expected = if kind == "destructor" { '~' + owner } else { owner.Copy() };
+
+        let message = if function.name != expected {
+            "The " + kind + " of class '" + owner + "' must be named '" + expected + "'; write 'fn' before the name of a method."
+        } else if function.instance_kind != ASTInstanceKind::MutRef {
+            "A " + kind + " must take '&mut this'."
+        } else if function._return.IsSome() {
+            "A " + kind + " cannot have a return type."
+        } else if kind == "destructor" && !function.parameters.Empty() {
+            "A destructor cannot have parameters.".ToString()
+        } else {
+            return true;
+        };
+
+        Logger::Log(&message, function, LogSeverity::Error);
+        false
+    }
+
+    fn ParseClassDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&mut ASTClassDeclaration> {
         let token = this.Expect(TokenType::Class);
         if token._type == TokenType::Unknown { return None; }
 
@@ -1870,10 +2099,12 @@ class Parser {
                         return None;
                     }
 
+                    if !this.CheckSpecialMember(function, &_class.name, "destructor") { return None; }
                     _class.destructor = Some(function);
                 } else if token._type == TokenType::Public || token._type == TokenType::Virtual || token._type == TokenType::Override || token._type == TokenType::Function || token._type == TokenType::Unsafe {
                     _class.methods.PushBack(function);
                 } else {
+                    if !this.CheckSpecialMember(function, &_class.name, "constructor") { return None; }
                     _class.constructors.PushBack(function);
                 }
             }
@@ -1883,7 +2114,7 @@ class Parser {
         Some(_class)
     }
 
-    fn ParseStructureDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&ASTStructureDeclaration> {
+    fn ParseStructureDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&mut ASTStructureDeclaration> {
         let token = this.Expect(TokenType::Structure);
         if token._type == TokenType::Unknown { return None; }
         let mut packed = false;
@@ -1995,7 +2226,7 @@ class Parser {
         Some(this.New<ASTFieldDeclaration>(token.Text(), _type, initializer, public, token.span))
     }
 
-    fn ParseEnumerationDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&ASTEnumerationDeclaration> {
+    fn ParseEnumerationDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&mut ASTEnumerationDeclaration> {
         let token = this.Expect(TokenType::Enumeration);
         if token._type == TokenType::Unknown { return None; }
 
@@ -2049,28 +2280,18 @@ class Parser {
         Some(enumeration)
     }
 
-    fn ParseVariantDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&ASTVariantDeclaration> {
+    fn ParseVariantDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&mut ASTVariantDeclaration> {
         let token = this.Expect(TokenType::Enumeration);
         if token._type == TokenType::Unknown { return None; }
-        let mut prelude = false;
 
         for attribute in attributes {
-            if attribute.0 != "prelude" {
-                Logger::Log("Invalid attribute '" + attribute.0 + "'.", &token, LogSeverity::Error);
-                return None;
-            }
-
-            if attribute.1.Length() != 0 {
-                Logger::Log("Invalid number of arguments for attribute 'prelude'.", &token, LogSeverity::Error);
-                return None;
-            }
-
-            prelude = true;
+            Logger::Log("Invalid attribute '" + attribute.0 + "'.", &token, LogSeverity::Error);
+            return None;
         }
 
         let identifier = this.Expect(TokenType::Identifier);
         if identifier._type == TokenType::Unknown { return None; }
-        let variant = this.New<ASTVariantDeclaration>(identifier.Text(), prelude, token.span);
+        let variant = this.New<ASTVariantDeclaration>(identifier.Text(), token.span);
 
         if this.Match(TokenType::Less) {
             variant.generic = true;
@@ -2148,7 +2369,7 @@ class Parser {
         Some(variant)
     }
 
-    fn ParseExtendDeclaration(&mut this) -> Option<&ASTExtendDeclaration> {
+    fn ParseExtendDeclaration(&mut this) -> Option<&mut ASTExtendDeclaration> {
         let token = this.Expect(TokenType::Extend);
         if token._type == TokenType::Unknown { return None; }
         let mut types = Vector<String>();
@@ -2182,7 +2403,7 @@ class Parser {
         Some(_extend)
     }
 
-    fn ParseExternDeclaration(&mut this) -> Option<&ASTExternDeclaration> {
+    fn ParseExternDeclaration(&mut this) -> Option<&mut ASTExternDeclaration> {
         let extern_token = this.Expect(TokenType::Extern);
         if extern_token._type == TokenType::Unknown { return None; }
         let linkage_token = this.Expect(TokenType::String);
@@ -2193,15 +2414,25 @@ class Parser {
         while this.Current()._type != TokenType::RightBrace && this.Current()._type != TokenType::EndOfFile {
             let attributes = this.ParseAttributes();
 
+            let public = this.Match(TokenType::Public);
+            let safe = this.MatchSafe();
+
             match this.Current()._type {
                 TokenType::Function | TokenType::Unsafe => {
                     let Some(function) = this.ParseFunctionDeclaration(&attributes, false) else { this.SynchronizeDeclaration(); continue; };
 
+                    if safe && function.body.IsSome() {
+                        Logger::Log("'safe' is only for functions without a body, '" + function.name + "' is already safe to call.", function, LogSeverity::Error);
+                    }
+
+                    function._unsafe = function._unsafe || (function.body.IsNone() && !safe);
+                    function.exported = public;
                     extern_block.declarations.PushBack(function);
                 },
                 TokenType::Static => {
                     let Some(_static) = this.ParseStaticDeclaration(&attributes) else { this.SynchronizeDeclaration(); continue; };
 
+                    _static.exported = public;
                     extern_block.declarations.PushBack(_static);
                 },
                 _ => {
@@ -2216,7 +2447,7 @@ class Parser {
         Some(extern_block)
     }
 
-    fn ParseConstantDeclaration(&mut this) -> Option<&ASTConstantDeclaration> {
+    fn ParseConstantDeclaration(&mut this) -> Option<&mut ASTConstantDeclaration> {
         let token = this.Expect(TokenType::Const);
         if token._type == TokenType::Unknown { return None; }
         let identifier = this.Expect(TokenType::Identifier);
@@ -2229,7 +2460,7 @@ class Parser {
         Some(this.New<ASTConstantDeclaration>(identifier.Text(), _type, initializer, token.span))
     }
 
-    fn ParseStaticDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&ASTStaticDeclaration> {
+    fn ParseStaticDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&mut ASTStaticDeclaration> {
         let token = this.Expect(TokenType::Static);
         if token._type == TokenType::Unknown { return None; }
         let mut alignment: Option<&ASTExpression> = None;
@@ -2269,7 +2500,7 @@ class Parser {
     }
 
     fn ParseMemberType(&mut this, associated: bool) -> Option<&ASTTypeDeclaration> {
-        if !associated { return this.ParseTypeDeclaration(); }
+        if !associated { return Some(this.ParseTypeDeclaration()?); }
         let token = this.Expect(TokenType::Type);
         if token._type == TokenType::Unknown { return None; }
         let identifier = this.Expect(TokenType::Identifier);
@@ -2284,7 +2515,7 @@ class Parser {
         Some(this.New<ASTTypeDeclaration>(identifier.Text(), Vector<String>(), Option<&ASTType>::None, token.span))
     }
 
-    fn ParseTypeDeclaration(&mut this) -> Option<&ASTTypeDeclaration> {
+    fn ParseTypeDeclaration(&mut this) -> Option<&mut ASTTypeDeclaration> {
         let token = this.Expect(TokenType::Type);
         if token._type == TokenType::Unknown { return None; }
         let identifier = this.Expect(TokenType::Identifier);
@@ -2314,7 +2545,7 @@ class Parser {
         Some(type_definition)
     }
 
-    fn ParseAssemblyDeclaration(&mut this) -> Option<&ASTAssemblyDeclaration> {
+    fn ParseAssemblyDeclaration(&mut this) -> Option<&mut ASTAssemblyDeclaration> {
         let token = this.Expect(TokenType::Assembly);
         if token._type == TokenType::Unknown { return None; }
         let code = this.Expect(TokenType::AssemblyText);
@@ -2331,11 +2562,12 @@ class Parser {
     pub fn ParseSynthesizedMethod(&mut this, tokens: &Vector<Token>) -> Option<&ASTFunctionDeclaration> {
         this.previous = if tokens.Empty() { SourceSpan { file: 0, start: 0, end: 0 } } else { tokens[0].span };
         (this.tokens, this.index) = (tokens.Copy(), 0);
-        this.ParseFunctionDeclaration(&Vector<(String, Vector<&ASTExpression>)>(), true)
+        Some(this.ParseFunctionDeclaration(&Vector<(String, Vector<&ASTExpression>)>(), true)?)
     }
 
     pub fn Parse(&mut this, tokens: &Vector<Token>) -> Option<&ASTModule> {
         let module = this.Create<ASTModule>();
+        this.uses.Clear();
         this.previous = if tokens.Empty() { SourceSpan { file: 0, start: 0, end: 0 } } else { tokens[0].span };
         (this.tokens, this.index) = (tokens.Copy(), 0);
 

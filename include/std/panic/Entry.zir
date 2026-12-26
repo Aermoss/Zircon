@@ -14,23 +14,38 @@
  * limitations under the License.
  */
 
-#[include "std/std", "std/io" : *]
+use std::io::{WriteError, WriteErrorLine};
+use std::str::FromC;
+use std::sys::{Exit, HostUnsigned};
 
 @track_caller
-fn Panic(message: &String) -> ! {
-    Panic(message.Data())
-}
-
-@track_caller
-fn Panic(message: *i8) -> ! {
+pub fn Panic(message: &str) -> ! {
     let (file, line, column) = caller_location();
     PanicAt(message, file, line, column)
 }
 
-fn PanicAt(message: *i8, file: *i8, line: u32, column: u32) -> ! {
+fn WriteErrorNumber(mut value: u32) {
+    let mut digits: [u8; 10] = undefined;
+    let mut start: usize = 10;
+
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 { break; }
+    }
+
+    WriteError(&digits[start..] as &str);
+}
+
+fn PanicAt(message: &str, file: *i8, line: u32, column: u32) -> ! {
     WriteError("\x1b[31mPanicked at ");
-    WriteError(file);
-    WriteError(":" + String::FromInteger(line as HostUnsigned) + ":" + String::FromInteger(column as HostUnsigned) + ": ");
+    WriteError(unsafe { FromC(file) });
+    WriteError(":");
+    WriteErrorNumber(line);
+    WriteError(":");
+    WriteErrorNumber(column);
+    WriteError(": ");
     WriteError(message);
     WriteErrorLine("\x1b[0m");
     Exit(1);
@@ -39,13 +54,39 @@ fn PanicAt(message: *i8, file: *i8, line: u32, column: u32) -> ! {
 @nomangle
 fn __zircon_bounds_panic(index: usize, length: usize, file: *i8, line: u32, column: u32) -> ! {
     let message = "Index " + String::FromInteger(index as HostUnsigned) + " is out of bounds, the length is " + String::FromInteger(length as HostUnsigned) + '.';
-    PanicAt(message.Data(), file, line, column)
+    PanicAt(&message, file, line, column)
 }
 
 @track_caller
-fn PanicIndex(index: usize, length: usize) -> ! {
+pub fn PanicIndex(index: usize, length: usize) -> ! {
     let (file, line, column) = caller_location();
     __zircon_bounds_panic(index, length, file, line, column)
+}
+
+@nomangle
+fn __zircon_memory_panic(file: *i8, line: u32, column: u32) -> ! {
+    PanicAt("Out of memory.", file, line, column)
+}
+
+@nomangle
+fn __zircon_division_panic(zero: bool, file: *i8, line: u32, column: u32) -> ! {
+    PanicAt(if zero { "Division by zero." } else { "Division overflows." }, file, line, column)
+}
+
+@nomangle
+fn __zircon_match_panic(file: *i8, line: u32, column: u32) -> ! {
+    PanicAt("The value is not a member of the enum it is matched as.", file, line, column)
+}
+
+@nomangle
+fn __zircon_call_panic(file: *i8, line: u32, column: u32) -> ! {
+    PanicAt("The function pointer is null.", file, line, column)
+}
+
+@nomangle
+fn __zircon_abstract_panic() -> ! {
+    WriteErrorLine("\x1b[31mPanicked: A method without a body was called while its object was being built or destroyed.\x1b[0m");
+    Exit(1);
 }
 
 @nomangle
@@ -63,5 +104,5 @@ fn __zircon_range_panic(start: usize, end: usize, length: usize, file: *i8, line
         "Slice range " + range + " is out of bounds for a slice of length " + String::FromInteger(length as HostUnsigned) + '.'
     };
 
-    PanicAt(message.Data(), file, line, column)
+    PanicAt(&message, file, line, column)
 }

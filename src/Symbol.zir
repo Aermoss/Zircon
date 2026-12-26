@@ -14,20 +14,24 @@
  * limitations under the License.
  */
 
-#[include "std/str", "src/HIR.zir", "src/Generic.zir" : *]
+use src::AST::{ASTDeclarationKind, ASTFunctionDeclaration};
+use src::Generic::GenericDeclaration;
+use src::HIR::*;
+use src::Module::Module;
 
-enum SymbolKind: i32 {
-    Type, Pattern, Expression, Statement, Declaration, Generic
+pub enum SymbolKind: i32 {
+    Type, Pattern, Expression, Statement, Declaration, Generic, Protocol
 }
 
-class Symbol {
+pub class Symbol {
     pub kind: SymbolKind,
     pub _type: Option<&HIRType> = None,
     pub pattern: Option<&HIRPattern> = None,
     pub expression: Option<&HIRExpression> = None,
     pub statement: Option<&HIRStatement> = None,
     pub declaration: Option<&HIRDeclaration> = None,
-    pub generic: Option<&mut GenericDeclaration> = None;
+    pub generic: Option<&mut GenericDeclaration> = None,
+    pub _protocol: Option<&mut HIRProtocol> = None;
 
     Symbol(&mut this) {
         this.kind = SymbolKind::Type;
@@ -57,6 +61,71 @@ class Symbol {
         (this.kind, this.generic) = (SymbolKind::Generic, Some(generic));
     }
 
+    Symbol(&mut this, _protocol: &mut HIRProtocol) {
+        (this.kind, this._protocol) = (SymbolKind::Protocol, Some(_protocol));
+    }
+
+    pub fn IsFunction(&this) -> bool {
+        match this.kind {
+            SymbolKind::Declaration => this.declaration.Unwrap().kind == HIRDeclarationKind::Function,
+            SymbolKind::Generic => this.generic.Unwrap().declaration.kind == ASTDeclarationKind::Function,
+            _ => false
+        }
+    }
+
+    pub fn NamesType(&this) -> bool {
+        match this.kind {
+            SymbolKind::Type | SymbolKind::Protocol => true,
+            SymbolKind::Generic => !this.IsFunction(),
+            _ => false
+        }
+    }
+
+    pub fn NamesValue(&this) -> bool {
+        match this.kind {
+            SymbolKind::Type => this._type.IsNone() || this._type.Unwrap().IsClass(),
+            SymbolKind::Generic => this.IsFunction() || this.generic.Unwrap().declaration.kind == ASTDeclarationKind::Class,
+            SymbolKind::Protocol => false,
+            _ => true
+        }
+    }
+
+    pub fn Hides(&this, other: &Symbol) -> bool {
+        if this.IsFunction() && other.IsFunction() { return this.SameSignature(other); }
+        (this.NamesType() && other.NamesType()) || (this.NamesValue() && other.NamesValue())
+    }
+
+    pub fn SameSignature(&this, other: &Symbol) -> bool {
+        if this.kind != other.kind || !this.IsFunction() || !other.IsFunction() { return false; }
+        if this.kind == SymbolKind::Declaration { return (this.declaration.Unwrap() as &HIRFunctionDeclaration).SameParameters(other.declaration.Unwrap() as &HIRFunctionDeclaration); }
+        let (left, right) = (this.generic.Unwrap().declaration as &ASTFunctionDeclaration, other.generic.Unwrap().declaration as &ASTFunctionDeclaration);
+        if left.types.Length() != right.types.Length() || left.parameters.Length() != right.parameters.Length() { return false; }
+
+        for i in 0..left.parameters.Length() {
+            let (Some(first), Some(second)) = (left.parameters[i]._type, right.parameters[i]._type) else { return false; };
+            if first.ToString() != second.ToString() { return false; }
+        }
+
+        true
+    }
+
+    pub fn IsMember(&this) -> bool {
+        let Some(declaration) = this.declaration else { return false; };
+        declaration.kind == HIRDeclarationKind::VariantMember || declaration.kind == HIRDeclarationKind::EnumerationMember
+    }
+
+    pub fn IsExported(&this, module: &Module, name: &String) -> bool {
+        match this.kind {
+            SymbolKind::Declaration if this.IsFunction() => {
+                if let Some(node) = (this.declaration.Unwrap() as &HIRFunctionDeclaration).node { return node.exported; }
+            },
+            SymbolKind::Generic if this.IsFunction() => { return this.generic.Unwrap().declaration.exported; },
+            _ => {}
+        }
+
+        module.exported.Contains(name)
+    }
+
     pub fn Structure(&this) -> Option<&HIRStructureType> {
         let _type = this._type?;
         if _type.IsStructure() { Some(_type as &HIRStructureType) } else { None }
@@ -65,6 +134,11 @@ class Symbol {
     pub fn VariantMember(&this) -> Option<&HIRVariantMember> {
         let declaration = this.declaration?;
         if declaration.kind == HIRDeclarationKind::VariantMember { Some(declaration as &HIRVariantMember) } else { None }
+    }
+
+    pub fn Constant(&this) -> Option<&HIRConstantDeclaration> {
+        let declaration = this.declaration?;
+        if declaration.kind == HIRDeclarationKind::Constant { Some(declaration as &HIRConstantDeclaration) } else { None }
     }
 
     pub fn EnumerationMember(&this) -> Option<&HIREnumerationMember> {

@@ -14,15 +14,21 @@
  * limitations under the License.
  */
 
-#[include "std/std", "std/cmp", "std/hash", "std/mem", "std/panic", "std/vec", "std/opt" : *]
+use std::char::{CharIndices, Chars};
+use std::deref::Deref;
+use std::hash::Hasher;
+use std::math::Min;
+use std::mem::memcpy;
+use std::panic::PanicIndex;
+use std::sys::{HostSigned, HostUnsigned};
 
 extern "C" {
-    fn strlen(str: *i8) -> usize #[if LIBC] ; #[else] {
+    pub unsafe fn strlen(str: *i8) -> usize #[if LIBC] ; #[else] {
         unsafe {
             let mut pointer = str;
 
             while ((pointer as usize) & 3) != 0 {
-                if *pointer == '\0' { return (pointer as usize) - (str as usize); }
+                if *pointer == 0 { return (pointer as usize) - (str as usize); }
                 pointer = pointer + 1;
             }
 
@@ -35,7 +41,7 @@ extern "C" {
             }
 
             pointer = words as *i8;
-            while *pointer != '\0' { pointer = pointer + 1; }
+            while *pointer != 0 { pointer = pointer + 1; }
             (pointer as usize) - (str as usize)
         }
     } #[endif]
@@ -186,6 +192,8 @@ fn BigToDouble(value: &Vector<u32>, exponent: HostSigned, sticky: bool) -> f64 {
     unsafe { *((&mut bits as *mut HostUnsigned) as *mut f64) }
 }
 
+const SIGNIFICANT_DIGITS: HostSigned = 800;
+
 fn DecimalToDouble(digits: &Vector<u32>, significant: HostSigned, exponent: HostSigned) -> f64 {
     if BigBitLength(digits) == 0 { return 0.0; }
     if significant - 1 + exponent > 310 { return 1.0 / 0.0; }
@@ -304,7 +312,7 @@ fn ShortestDigits(mantissa: u64, exponent: HostSigned, lower_closer: bool, digit
         BigTimesTen(&mut r);
         BigTimesTen(&mut plus);
         BigTimesTen(&mut minus);
-        let mut digit: i8 = 0;
+        let mut digit: u8 = 0;
 
         while BigCompare(&r, &s) >= 0 {
             BigSubtract(&mut r, &s);
@@ -317,7 +325,7 @@ fn ShortestDigits(mantissa: u64, exponent: HostSigned, lower_closer: bool, digit
         let high = above > 0 || (even && above == 0);
 
         if !low && !high {
-            digits += '0' + digit;
+            digits += (b'0' + digit) as char;
             continue;
         }
 
@@ -328,7 +336,7 @@ fn ShortestDigits(mantissa: u64, exponent: HostSigned, lower_closer: bool, digit
             digit += 1;
         }
 
-        digits += '0' + digit;
+        digits += (b'0' + digit) as char;
         break;
     }
 
@@ -362,7 +370,7 @@ fn FormatShortest(negative: bool, mantissa: u64, exponent: HostSigned, lower_clo
             result += digits.SubString(k as usize);
         }
     } else {
-        result += digits[0];
+        result += digits[0] as char;
 
         if count > 1 {
             result += '.';
@@ -398,114 +406,49 @@ fn FormatSingle(value: f32) -> String {
 }
 #[endif]
 
-class String: Comparable, Hashable, Display {
-    data: *mut i8 = null,
+pub unsafe fn FromC(pointer: *i8) -> &str {
+    if pointer == null { return ""; }
+    unsafe { slice(pointer, strlen(pointer)) as &str }
+}
+
+pub class String: Comparable, Hashable, Display, Deref {
+    data: *mut u8 = null,
     length: usize = 0,
     capacity: usize = 0;
+
+    type View = &str;
 
     String(&mut this) {
         this.Allocate(0);
     }
 
-    String(&mut this, character: i8) {
-        this.Allocate(1);
-        unsafe { this.data[0] = character; }
+    String(&mut this, character: char) {
+        this.Allocate(0);
+        this += character;
     }
 
-    String(&mut this, string: *i8) {
-        if string == null {
-            this.Allocate(0);
-            return;
-        }
-
-        let other_length = strlen(string);
-        this.Allocate(other_length);
-        unsafe { memcpy(this.data, string, other_length); }
-    }
-
-    String(&mut this, string: *i8, mut length: usize) {
-        if string == null || length == 0 {
-            this.Allocate(0);
-            return;
-        }
-
-        let mut available: usize = 0;
-
-        while available < length && unsafe { string[available] } != '\0' {
-            available += 1;
-        }
-
-        this.Allocate(available);
-        unsafe { memcpy(this.data, string, available); }
-    }
-
-    String(&mut this, other: &String, mut length: usize) {
-        if other.data == null || length == 0 {
-            this.Allocate(0);
-            return;
-        }
-
-        if length > other.length {
-            length = other.length;
-        }
-
-        this.Allocate(length);
-        unsafe { memcpy(this.data, other.data, length); }
-    }
-
-    String(&mut this, string: *i8, start: usize, mut length: usize) {
-        let mut other_length: usize = 0;
-
-        if string != null {
-            while other_length < start + length && unsafe { string[other_length] } != '\0' {
-                other_length += 1;
-            }
-        }
-
-        if string == null || start >= other_length || length == 0 {
-            this.Allocate(0);
-            return;
-        }
-
-        if start + length > other_length {
-            length = other_length - start;
-        }
-
-        this.Allocate(length);
-        unsafe { memcpy(this.data, (string + start), length); }
-    }
-
-    String(&mut this, other: &String, start: usize, mut length: usize) {
-        if other.data == null || start >= other.length || length == 0 {
-            this.Allocate(0);
-            return;
-        }
-
-        if length > other.length - start {
-            length = other.length - start;
-        }
-
-        this.Allocate(length);
-        unsafe { memcpy(this.data, (other.data + start), length); }
+    String(&mut this, text: &str) {
+        this.Allocate(text.Length());
+        unsafe { memcpy(this.data, text.AsBytes().Data(), text.Length()); }
     }
 
     ~String(&mut this) {
         this.Release();
     }
 
-    pub fn Data(&this) -> *i8 { this.data }
-    pub fn Data(&mut this) -> *mut i8 { this.data }
+    pub fn Data(&this) -> *i8 { unsafe { this.data as *i8 } }
+    pub fn Data(&mut this) -> *mut i8 { unsafe { this.data as *mut i8 } }
 
-    pub fn AsSlice(&this) -> &[i8] { unsafe { slice(this.data, this.length) } }
-    pub fn AsSlice(&mut this) -> &mut [i8] { unsafe { slice(this.data, this.length) } }
+    pub fn AsBytes(&this) -> &[u8] { unsafe { slice(this.data, this.length) } }
+    pub fn AsBytes(&mut this) -> &mut [u8] { unsafe { slice(this.data, this.length) } }
 
     pub fn Empty(&this) -> bool { this.length == 0 }
     pub fn Size(&this) -> usize { this.length + 1 }
     pub fn Length(&this) -> usize { this.length }
 
     fn Allocate(&mut this, length: usize) {
-        (this.data, this.length, this.capacity) = (new i8[length + 1], length, length);
-        unsafe { this.data[length] = '\0'; }
+        (this.data, this.length, this.capacity) = (new u8[length + 1], length, length);
+        unsafe { this.data[length] = 0; }
     }
 
     fn Release(&mut this) {
@@ -513,14 +456,14 @@ class String: Comparable, Hashable, Display {
         (this.data, this.length, this.capacity) = (null, 0, 0);
     }
 
-    fn Append(&mut this, string: *i8, count: usize) {
+    fn Append(&mut this, string: *u8, count: usize) {
         let length = this.length + count;
 
         if this.data != null && length <= this.capacity {
             unsafe { memcpy((this.data + this.length), string, count); }
         } else {
             let capacity = if length > this.capacity * 2 { length } else { this.capacity * 2 };
-            let data = new i8[capacity + 1];
+            let data = new u8[capacity + 1];
             if this.data != null { unsafe { memcpy(data, this.data, this.length); } }
             unsafe { memcpy((data + this.length), string, count); }
             if this.data != null { unsafe { delete[] this.data; } }
@@ -528,7 +471,7 @@ class String: Comparable, Hashable, Display {
         }
 
         this.length = length;
-        unsafe { this.data[length] = '\0'; }
+        unsafe { this.data[length] = 0; }
     }
 
     pub fn Clear(&mut this) {
@@ -538,12 +481,12 @@ class String: Comparable, Hashable, Display {
 
     pub fn FromInteger(mut value: HostUnsigned, base: HostUnsigned) -> String {
         if base < 2 || base > 36 { String() }
-        else if value == 0 { String("0") }
+        else if value == 0 { "0".ToString() }
         else {
             let mut result = String();
 
             while value > 0 {
-                result += unsafe { "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[(value % base) as usize] };
+                result += "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[(value % base) as usize] as char;
                 value /= base;
             }
 
@@ -621,9 +564,9 @@ class String: Comparable, Hashable, Display {
 
             for _ in 0..precision {
                 fraction *= 10.0;
-                let digit = fraction as i8;
+                let digit = fraction as u8;
                 fraction -= digit as f64;
-                result += '0' + digit;
+                result += (b'0' + digit) as char;
             }
 
             if exponent != 0 {
@@ -645,675 +588,54 @@ class String: Comparable, Hashable, Display {
     }
 #[endif]
 
-    fn ParseUnsigned(&this, start: usize, base: HostUnsigned) -> Option<HostUnsigned> {
-        if base < 2 || base > 36 || start >= this.length {
-            return Option<HostUnsigned>::None;
-        }
-
-        let mut result: HostUnsigned = 0;
-
-        for i in start..this.length {
-            let c = this[i];
-
-            let value: HostUnsigned = if c >= '0' && c <= '9' {
-                (c - '0') as HostUnsigned
-            } else if c >= 'A' && c <= 'Z' {
-                (c - 'A' + 10) as HostUnsigned
-            } else if c >= 'a' && c <= 'z' {
-                (c - 'a' + 10) as HostUnsigned
-            } else {
-                return Option<HostUnsigned>::None;
-            };
-
-            if value >= base || result > ((-1 as HostSigned) as HostUnsigned - value) / base {
-                return Option<HostUnsigned>::None;
-            }
-
-            result = result * base + value;
-        }
-
-        Option<HostUnsigned>::Some(result)
-    }
-
-    pub fn ToUnsignedInteger(&this, base: HostUnsigned) -> Option<HostUnsigned> {
-        this.ParseUnsigned(if this.StartsWith('+') { 1 } else { 0 }, base)
-    }
-
-    pub fn ToUnsignedInteger(&this) -> Option<HostUnsigned> {
-        this.ToUnsignedInteger(10)
-    }
-
-    pub fn ToInteger(&this, base: HostSigned) -> Option<HostSigned> {
-        let negative = this.StartsWith('-');
-        let sign_bit = 1 as HostUnsigned << (size_of<HostUnsigned>() * 8 - 1);
-
-        match this.ParseUnsigned(if negative || this.StartsWith('+') { 1 } else { 0 }, base as HostUnsigned) {
-            Option<HostUnsigned>::Some(value) if negative && value <= sign_bit => Option<HostSigned>::Some((!value + 1) as HostSigned),
-            Option<HostUnsigned>::Some(value) if !negative && value < sign_bit => Option<HostSigned>::Some(value as HostSigned),
-            _ => Option<HostSigned>::None
-        }
-    }
-
-    pub fn ToInteger(&this) -> Option<HostSigned> {
-        this.ToInteger(10)
-    }
-
-#[if !SVAROG]
-    pub fn ToFloat(&this) -> Option<f64> {
-        if this == "nan" { return Option<f64>::Some(0.0 / 0.0); }
-        if this == "inf" || this == "+inf" { return Option<f64>::Some(1.0 / 0.0); }
-        if this == "-inf" { return Option<f64>::Some(-1.0 / 0.0); }
-        let (mut mantissa, mut negative, mut digits) = (Vector<u32>(), false, 0);
-        let (mut significant, mut fraction_digits, mut exponent): (HostSigned, HostSigned, HostSigned) = (0, 0, 0);
-        let mut i: usize = 0;
-
-        if this.StartsWith('-') {
-            negative = true;
-            i = 1;
-        } else if this.StartsWith('+') {
-            i = 1;
-        }
-
-        while i < this.length && this[i] >= '0' && this[i] <= '9' {
-            if significant > 0 || this[i] != '0' { significant += 1; }
-            BigMultiplyAdd(&mut mantissa, 10, (this[i] - '0') as u32);
-            (i, digits) = (i + 1, digits + 1);
-        }
-
-        if i < this.length && this[i] == '.' {
-            i += 1;
-
-            while i < this.length && this[i] >= '0' && this[i] <= '9' {
-                if significant > 0 || this[i] != '0' { significant += 1; }
-                BigMultiplyAdd(&mut mantissa, 10, (this[i] - '0') as u32);
-                (i, digits, fraction_digits) = (i + 1, digits + 1, fraction_digits + 1);
-            }
-        }
-
-        if digits == 0 {
-            return Option<f64>::None;
-        }
-
-        if i < this.length && (this[i] == 'e' || this[i] == 'E') {
-            i += 1;
-            let mut negative_exponent = false;
-
-            if i < this.length {
-                if this[i] == '-' {
-                    negative_exponent = true;
-                    i += 1;
-                } else if this[i] == '+' {
-                    i += 1;
-                }
-            }
-
-            let mut exponent_digits = 0;
-
-            while i < this.length && this[i] >= '0' && this[i] <= '9' {
-                if exponent < 100000 {
-                    exponent = exponent * 10 + (this[i] - '0') as HostSigned;
-                }
-
-                (i, exponent_digits) = (i + 1, exponent_digits + 1);
-            }
-
-            if exponent_digits == 0 {
-                return Option<f64>::None;
-            }
-
-            if negative_exponent {
-                exponent = -exponent;
-            }
-        }
-
-        if i != this.length { return Option<f64>::None; }
-        let value = DecimalToDouble(&mantissa, significant, exponent - fraction_digits);
-        Option<f64>::Some(if negative { -value } else { value })
-    }
-
-#[endif]
-    pub fn ToLower(&this) -> String {
+    pub fn FromBytes(bytes: &[u8]) -> String {
         let mut result = String();
-        result.Allocate(this.length);
-
-        for i in 0..this.length {
-            let mut c = this[i];
-            if c >= 'A' && c <= 'Z' { c += 32; }
-            result[i] = c;
-        }
-
+        if bytes.Length() != 0 { result.Append(bytes.Data(), bytes.Length()); }
         result
     }
 
-    pub fn ToUpper(&this) -> String {
-        let mut result = String();
-        result.Allocate(this.length);
-
-        for i in 0..this.length {
-            let mut c = this[i];
-            if c >= 'a' && c <= 'z' { c -= 32; }
-            result[i] = c;
-        }
-
-        result
-    }
-
-    pub fn Reverse(&this) -> String {
-        let mut result = String();
-        result.Allocate(this.length);
-
-        for i in 0..this.length {
-            result[i] = this[this.length - 1 - i];
-        }
-
-        result
-    }
-
-    pub fn FromBytes(data: *u8, length: usize) -> String {
-        let mut result = String();
-        if length != 0 { unsafe { result.Append(data as *i8, length); } }
-        result
-    }
-
-    pub fn FromCodePoint(code: u32) -> Option<String> {
-        let mut result = String();
-        if !result.PushCodePoint(code) { return Option<String>::None; }
-        Option<String>::Some(result)
-    }
-
-    pub fn PushCodePoint(&mut this, code: u32) -> bool {
-        if code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) { return false; }
-
-        if code < 0x80 {
-            this += code as i8;
-        } else if code < 0x800 {
-            this += (0xC0 | (code >> 6)) as u8 as i8;
-            this += (0x80 | (code & 0x3F)) as u8 as i8;
-        } else if code < 0x10000 {
-            this += (0xE0 | (code >> 12)) as u8 as i8;
-            this += (0x80 | ((code >> 6) & 0x3F)) as u8 as i8;
-            this += (0x80 | (code & 0x3F)) as u8 as i8;
-        } else {
-            this += (0xF0 | (code >> 18)) as u8 as i8;
-            this += (0x80 | ((code >> 12) & 0x3F)) as u8 as i8;
-            this += (0x80 | ((code >> 6) & 0x3F)) as u8 as i8;
-            this += (0x80 | (code & 0x3F)) as u8 as i8;
-        }
-
-        true
-    }
-
-    pub fn ValidUtf8Length(&this) -> usize {
-        let mut i: usize = 0;
-
-        while i < this.length {
-            let lead = this[i] as u8 as u32;
-
-            let (count, minimum): (usize, u32) = if lead < 0x80 {
-                i += 1;
-                continue;
-            } else if lead >= 0xC2 && lead <= 0xDF {
-                (1, 0x80)
-            } else if lead >= 0xE0 && lead <= 0xEF {
-                (2, 0x800)
-            } else if lead >= 0xF0 && lead <= 0xF4 {
-                (3, 0x10000)
-            } else {
-                return i;
-            };
-
-            if i + count >= this.length { return i; }
-            let mut code = lead & ((0x3F as u32) >> (count as u32));
-
-            for j in 1..(count + 1) {
-                let next = this[i + j] as u8 as u32;
-                if (next & 0xC0) != 0x80 { return i; }
-                code = (code << 6) | (next & 0x3F);
-            }
-
-            if code < minimum || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) { return i; }
-            i += count + 1;
-        }
-
-        this.length
-    }
-
-    pub fn IsValidUtf8(&this) -> bool {
-        this.ValidUtf8Length() == this.length
-    }
-
-    pub fn Escape(&this) -> String {
-        let mut result = String();
-
-        for i in 0..this.length {
-            if this[i] == '\a' {
-                result += "\\a";
-            } else if this[i] == '\b' {
-                result += "\\b";
-            } else if this[i] == '\f' {
-                result += "\\f";
-            } else if this[i] == '\n' {
-                result += "\\n";
-            } else if this[i] == '\r' {
-                result += "\\r";
-            } else if this[i] == '\t' {
-                result += "\\t";
-            } else if this[i] == '\v' {
-                result += "\\v";
-            } else if this[i] == '\\' {
-                result += "\\\\";
-            } else if this[i] == '"' {
-                result += "\\\"";
-            } else if this[i] == '\'' {
-                result += "\\'";
-            } else if (this[i] >= 0 && this[i] < ' ') || this[i] == 127 {
-                let digits = "0123456789abcdef";
-                result += "\\x";
-                result += unsafe { digits[(this[i] >> 4) as usize] };
-                result += unsafe { digits[(this[i] & 15) as usize] };
-            } else {
-                result += this[i];
-            }
-        }
-
-        result
-    }
-
-    pub fn Replace(&this, from: &String, to: &String) -> String {
-        this.Replace(from.data, from.length, to.data, to.length)
-    }
-
-    pub fn Replace(&this, from: *i8, to: &String) -> String {
-        this.Replace(from, strlen(from), to.data, to.length)
-    }
-
-    pub fn Replace(&this, from: &String, to: *i8) -> String {
-        this.Replace(from.data, from.length, to, if to != null { strlen(to) } else { 0 })
-    }
-
-    pub fn Replace(&this, from: *i8, to: *i8) -> String {
-        this.Replace(from, strlen(from), to, if to != null { strlen(to) } else { 0 })
-    }
-
-    fn Replace(&this, from: *i8, from_length: usize, to: *i8, to_length: usize) -> String {
-        let mut result = String();
-        let mut i: usize = 0;
-
-        if from_length == 0 {
-            result += this;
-            return result;
-        }
-
-        while i < this.length {
-            let mut _match = true;
-
-            for j in 0..from_length {
-                if i + j >= this.length || this[i + j] != unsafe { from[j] } {
-                    _match = false;
-                    break;
-                }
-            }
-
-            if _match {
-                result.Append(to, to_length);
-                i += from_length;
-            } else {
-                result += this[i];
-                i += 1;
-            }
-        }
-
-        result
-    }
-
-    pub fn SubString(&this, start: usize) -> String {
-        if start < this.length {
-            this.SubString(start, this.length - start)
-        } else {
-            String()
-        }
-    }
-
-    pub fn SubString(&this, start: usize, length: usize) -> String {
-        if start < this.length {
-            String(this, start, length)
-        } else {
-            String()
-        }
-    }
-
-    pub fn Contains(&this, substring: &String) -> bool {
-        this.Contains(substring.data, substring.length)
-    }
-
-    pub fn Contains(&this, substring: *i8) -> bool {
-        this.Contains(substring, strlen(substring))
-    }
-
-    fn Contains(&this, substring: *i8, length: usize) -> bool {
-        this.Find(substring, length).IsSome()
-    }
-
-    pub fn Contains(&this, character: i8) -> bool {
-        this.Find(character).IsSome()
-    }
-
-    pub fn StartsWith(&this, prefix: &String) -> bool {
-        this.StartsWith(prefix.data, prefix.length)
-    }
-
-    pub fn StartsWith(&this, prefix: *i8) -> bool {
-        this.StartsWith(prefix, strlen(prefix))
-    }
-
-    fn StartsWith(&this, prefix: *i8, length: usize) -> bool {
-        if prefix == null { return false; }
-        if length == 0 { return true; }
-        if length > this.length { return false; }
-
-        for i in 0..length {
-            if this[i] != unsafe { prefix[i] } {
-                return false;
-            }
-        }
-
-        true
-    }
-
-    pub fn StartsWith(&this, character: i8) -> bool {
-        if this.length == 0 { return false; }
-        this[0] == character
-    }
-
-    pub fn EndsWith(&this, suffix: &String) -> bool {
-        this.EndsWith(suffix.data, suffix.length)
-    }
-
-    pub fn EndsWith(&this, suffix: *i8) -> bool {
-        this.EndsWith(suffix, strlen(suffix))
-    }
-
-    fn EndsWith(&this, suffix: *i8, length: usize) -> bool {
-        if suffix == null { return false; }
-        if length == 0 { return true; }
-        if length > this.length { return false; }
-        let start = this.length - length;
-
-        for i in 0..length {
-            if this[start + i] != unsafe { suffix[i] } {
-                return false;
-            }
-        }
-
-        true
-    }
-
-    pub fn EndsWith(&this, character: i8) -> bool {
-        if this.length == 0 { return false; }
-        this[this.length - 1] == character
-    }
-
-    pub fn Split(&this, delimiter: &String) -> Vector<String> {
-        this.Split(delimiter.data, delimiter.length)
-    }
-
-    pub fn Split(&this, delimiter: *i8) -> Vector<String> {
-        this.Split(delimiter, strlen(delimiter))
-    }
-
-    fn Split(&this, delimiter: *i8, length: usize) -> Vector<String> {
-        let mut result = Vector<String>();
-
-        if length == 0 {
-            result.PushBack(this.Copy());
-            return result;
-        }
-
-        if length == 1 {
-            return this.Split(unsafe { delimiter[0] });
-        }
-
-        let mut current = String();
-        let mut i: usize = 0;
-
-        while i < this.length {
-            let mut found = true;
-
-            if i + length <= this.length {
-                for j in 0..length {
-                    if this[i + j] != unsafe { delimiter[j] } {
-                        found = false;
-                        break;
-                    }
-                }
-            } else {
-                found = false;
-            }
-
-            if found {
-                result.PushBack(current);
-                current = String();
-                i += length;
-            } else {
-                current += this[i];
-                i += 1;
-            }
-        }
-
-        if !current.Empty() {
-            result.PushBack(current);
-        }
-
-        result
-    }
-
-    pub fn Split(&this, delimiter: i8) -> Vector<String> {
-        let mut result = Vector<String>();
-        let mut current = String();
-
-        for i in 0..this.length {
-            if this[i] != delimiter {
-                current += this[i];
-            } else {
-                result.PushBack(current);
-                current = "";
-            }
-        }
-
-        if !current.Empty() {
-            result.PushBack(current);
-        }
-
-        result
-    }
-
-    pub fn Count(&this, substring: &String) -> usize {
-        this.Count(substring.data, substring.length)
-    }
-
-    pub fn Count(&this, substring: *i8) -> usize {
-        this.Count(substring, strlen(substring))
-    }
-
-    fn Count(&this, substring: *i8, length: usize) -> usize {
-        if substring == null { return 0; }
-        if length == 0 { return 0; }
-        if length > this.length { return 0; }
-        let mut count: usize = 0;
-        let mut i: usize = 0;
-
-        while i <= this.length - length {
-            let mut found = true;
-
-            for j in 0..length {
-                if this[i + j] != unsafe { substring[j] } {
-                    found = false;
-                    break;
-                }
-            }
-
-            if found {
-                count += 1;
-                i += length;
-            } else {
-                i += 1;
-            }
-        }
-
-        count
-    }
-
-    pub fn Count(&this, character: i8) -> usize {
-        let mut count: usize = 0;
-
-        for i in 0..this.length {
-            if this[i] == character {
-                count += 1;
-            }
-        }
-
-        count
-    }
-
-    pub fn Find(&this, substring: &String) -> Option<usize> {
-        this.Find(substring.data, substring.length)
-    }
-
-    pub fn Find(&this, substring: *i8) -> Option<usize> {
-        this.Find(substring, strlen(substring))
-    }
-
-    fn Find(&this, substring: *i8, length: usize) -> Option<usize> {
-        if substring == null || length > this.length { return Option<usize>::None; }
-        if length == 0 { return Option<usize>::Some(0); }
-
-        for i in 0..=(this.length - length) {
-            let mut found = true;
-
-            for j in 0..length {
-                if this[i + j] != unsafe { substring[j] } {
-                    found = false;
-                    break;
-                }
-            }
-
-            if found {
-                return Option<usize>::Some(i);
-            }
-        }
-
-        Option<usize>::None
-    }
-
-    pub fn Find(&this, character: i8) -> Option<usize> {
-        for i in 0..this.length {
-            if this[i] == character {
-                return Option<usize>::Some(i);
-            }
-        }
-
-        Option<usize>::None
-    }
-
-    pub fn Strip(&this) -> String {
-        let mut start: usize = 0;
-
-        while start < this.length && (this[start] == ' ' || this[start] == '\t') {
-            start += 1;
-        }
-
-        let mut end = this.length;
-
-        while end > start && (this[end - 1] == ' ' || this[end - 1] == '\t' || this[end - 1] == '\n' || this[end - 1] == '\r') {
-            end -= 1;
-        }
-
-        this.SubString(start, end - start)
-    }
-
-    pub fn Hash(&this) -> HostUnsigned {
-#[if SVAROG]
-        let mut hash: HostUnsigned = 0x811c9dc5;
-#[else]
-        let mut hash: HostUnsigned = 0xcbf29ce484222325;
-#[endif]
-
-        for i in 0..this.length {
-            let character = this[i];
-            hash = hash ^ (character as HostUnsigned & 0xFF);
-#[if SVAROG]
-            hash = hash * 0x01000193;
-#[else]
-            hash = hash * 0x100000001b3;
-#[endif]
-        }
-
-        hash
-    }
-
-    pub fn Hash(&this, hasher: &mut Hasher) {
-        hasher.Write(this.Hash());
+    pub fn Copy(&this) -> String {
+        String(**this)
     }
 
     pub fn ToString(&this) -> String {
         this.Copy()
     }
 
-    pub fn Copy(&this) -> String {
-        String(this, this.length)
+    pub fn Hash(&this) -> HostUnsigned {
+        (**this).Hash()
     }
 
-    pub fn operator=(&mut this, string: *i8) -> &mut String {
-        this.Release();
+    pub fn Hash(&this, hasher: &mut Hasher) {
+        (**this).Hash(hasher);
+    }
 
-        if string == null {
-            this.Allocate(0);
-            return this;
-        }
+    pub fn operator*(&this) -> &str {
+        unsafe { slice(this.data, this.length) as &str }
+    }
 
-        this.Allocate(strlen(string));
-        unsafe { memcpy(this.data, string, this.length); }
+    pub fn operator+=(&mut this, text: &str) -> &mut String {
+        this.Append(text.AsBytes().Data(), text.Length());
         this
     }
 
-    pub fn operator=(&mut this, character: i8) -> &mut String {
-        this.Release();
-        this.Allocate(1);
-        unsafe { this.data[0] = character; }
+    pub fn operator+=(&mut this, character: char) -> &mut String {
+        let mut buffer = [0u8; 4];
+        this += character.Encode(&mut buffer);
         this
     }
 
-    pub fn operator+=(&mut this, other: &String) -> &mut String {
-        if other.data == null { return this; }
-        this.Append(other.data, other.length);
-        this
+    pub fn PushByte(&mut this, byte: u8) {
+        this.Append(&byte, 1);
     }
 
-    pub fn operator+=(&mut this, string: *i8) -> &mut String {
-        if string == null { return this; }
-        this.Append(string, strlen(string));
-        this
-    }
-
-    pub fn operator+=(&mut this, character: i8) -> &mut String {
-        let single = [character, '\0'];
-        this.Append(&single[0] as *i8, 1);
-        this
-    }
-
-    pub fn operator+(&this, other: &String) -> String {
+    pub fn operator+(&this, text: &str) -> String {
         let mut result = this.Copy();
-        result += other;
+        result += text;
         result
     }
 
-    pub fn operator+(&this, string: *i8) -> String {
-        let mut result = this.Copy();
-        result += string;
-        result
-    }
-
-    pub fn operator+(&this, character: i8) -> String {
+    pub fn operator+(&this, character: char) -> String {
         let mut result = this.Copy();
         result += character;
         result
@@ -1342,102 +664,493 @@ class String: Comparable, Hashable, Display {
     }
 
     pub fn operator==(&this, other: &String) -> bool {
-        if this.data == null || other.data == null { return false; }
-        if this.length != other.length { return false; }
+        **this == **other
+    }
 
-        for i in 0..this.length {
+    pub fn operator==(&this, text: &str) -> bool {
+        **this == text
+    }
+
+    pub fn operator==(&this, character: char) -> bool {
+        let mut buffer = [0u8; 4];
+        **this == character.Encode(&mut buffer)
+    }
+
+    pub fn operator!=(&this, text: &str) -> bool {
+        **this != text
+    }
+
+    pub fn operator!=(&this, character: char) -> bool {
+        !(this == character)
+    }
+
+    pub fn operator<(&this, other: &String) -> bool {
+        **this < **other
+    }
+
+    @track_caller
+    pub fn operator[](&this, index: usize) -> &u8 {
+        if index >= this.length { PanicIndex(index, this.length); }
+        unsafe { &this.data[index] }
+    }
+
+    @track_caller
+    pub fn operator[](&mut this, index: usize) -> &mut u8 {
+        if index >= this.length { PanicIndex(index, this.length); }
+        unsafe { &mut this.data[index] }
+    }
+}
+
+extend &str: Comparable, Hashable, Display {
+    pub fn AsBytes(this) -> &[u8] {
+        this as &[u8]
+    }
+
+    pub fn Chars(this) -> Chars {
+        Chars(this)
+    }
+
+    pub fn CharIndices(this) -> CharIndices {
+        CharIndices(this)
+    }
+
+    pub fn Empty(this) -> bool {
+        this.Length() == 0
+    }
+
+    pub fn ToString(this) -> String {
+        String(this)
+    }
+
+    fn ParseUnsigned(this, start: usize, base: HostUnsigned) -> Option<HostUnsigned> {
+        if base < 2 || base > 36 || start >= this.Length() {
+            return None;
+        }
+
+        let mut result: HostUnsigned = 0;
+
+        for i in start..this.Length() {
+            let value = this[i].ToDigit(base as u32)? as HostUnsigned;
+
+            if result > ((-1 as HostSigned) as HostUnsigned - value) / base {
+                return None;
+            }
+
+            result = result * base + value;
+        }
+
+        Some(result)
+    }
+
+    pub fn ToUnsignedInteger(this, base: HostUnsigned) -> Option<HostUnsigned> {
+        this.ParseUnsigned(if this.StartsWith('+') { 1 } else { 0 }, base)
+    }
+
+    pub fn ToUnsignedInteger(this) -> Option<HostUnsigned> {
+        this.ToUnsignedInteger(10)
+    }
+
+    pub fn ToInteger(this, base: HostSigned) -> Option<HostSigned> {
+        let negative = this.StartsWith('-');
+        let sign_bit = 1 as HostUnsigned << (size_of<HostUnsigned>() * 8 - 1);
+
+        match this.ParseUnsigned(if negative || this.StartsWith('+') { 1 } else { 0 }, base as HostUnsigned) {
+            Some(value) if negative && value <= sign_bit => Some((!value + 1) as HostSigned),
+            Some(value) if !negative && value < sign_bit => Some(value as HostSigned),
+            _ => None
+        }
+    }
+
+    pub fn ToInteger(this) -> Option<HostSigned> {
+        this.ToInteger(10)
+    }
+
+#[if !SVAROG]
+    pub fn ToFloat(this) -> Option<f64> {
+        if this == "nan" { return Some(0.0 / 0.0); }
+        if this == "inf" || this == "+inf" { return Some(1.0 / 0.0); }
+        if this == "-inf" { return Some(-1.0 / 0.0); }
+        let (mut mantissa, mut negative, mut digits, mut inexact) = (Vector<u32>(), false, false, false);
+        let (mut significant, mut fraction_digits, mut skipped, mut exponent): (HostSigned, HostSigned, HostSigned, HostSigned) = (0, 0, 0, 0);
+        let mut i: usize = 0;
+
+        if this.StartsWith('-') {
+            negative = true;
+            i = 1;
+        } else if this.StartsWith('+') {
+            i = 1;
+        }
+
+        while i < this.Length() && this[i].IsAsciiDigit() {
+            if significant > 0 || this[i] != b'0' { significant += 1; }
+
+            if significant <= SIGNIFICANT_DIGITS {
+                BigMultiplyAdd(&mut mantissa, 10, (this[i] - b'0') as u32);
+            } else {
+                (skipped, inexact) = (skipped + 1, inexact || this[i] != b'0');
+            }
+
+            (i, digits) = (i + 1, true);
+        }
+
+        if i < this.Length() && this[i] == b'.' {
+            i += 1;
+
+            while i < this.Length() && this[i].IsAsciiDigit() {
+                if significant > 0 || this[i] != b'0' { significant += 1; }
+
+                if significant <= SIGNIFICANT_DIGITS {
+                    BigMultiplyAdd(&mut mantissa, 10, (this[i] - b'0') as u32);
+                    fraction_digits += 1;
+                } else {
+                    inexact = inexact || this[i] != b'0';
+                }
+
+                (i, digits) = (i + 1, true);
+            }
+        }
+
+        if !digits {
+            return None;
+        }
+
+        if i < this.Length() && (this[i] == b'e' || this[i] == b'E') {
+            i += 1;
+            let mut negative_exponent = false;
+
+            if i < this.Length() {
+                if this[i] == b'-' {
+                    negative_exponent = true;
+                    i += 1;
+                } else if this[i] == b'+' {
+                    i += 1;
+                }
+            }
+
+            let mut exponent_digits = 0;
+
+            while i < this.Length() && this[i].IsAsciiDigit() {
+                if exponent < 100000 {
+                    exponent = exponent * 10 + (this[i] - b'0') as HostSigned;
+                }
+
+                (i, exponent_digits) = (i + 1, exponent_digits + 1);
+            }
+
+            if exponent_digits == 0 {
+                return None;
+            }
+
+            if negative_exponent {
+                exponent = -exponent;
+            }
+        }
+
+        if i != this.Length() { return None; }
+
+        if inexact {
+            BigMultiplyAdd(&mut mantissa, 10, 1);
+            fraction_digits += 1;
+        }
+
+        let kept = Min(significant, SIGNIFICANT_DIGITS) + inexact as HostSigned;
+        let value = DecimalToDouble(&mantissa, kept, exponent + skipped - fraction_digits);
+        Some(if negative { -value } else { value })
+    }
+#[endif]
+
+    pub fn ToLower(this) -> String {
+        let mut result = String(this);
+        for byte in result.AsBytes() { *byte = byte.ToAsciiLower(); }
+        result
+    }
+
+    pub fn ToUpper(this) -> String {
+        let mut result = String(this);
+        for byte in result.AsBytes() { *byte = byte.ToAsciiUpper(); }
+        result
+    }
+
+    pub fn Reverse(this) -> String {
+        let bytes = this.AsBytes();
+        let mut result = String();
+        let mut end = bytes.Length();
+
+        while end > 0 {
+            let mut start = end - 1;
+            while start > 0 && end - start < 4 && (bytes[start] & 0xC0) == 0x80 { start -= 1; }
+
+            let whole = match char::Decode(bytes[start..end]) {
+                Some((_, length)) => length == end - start,
+                None => false
+            };
+
+            if !whole { start = end - 1; }
+            result += bytes[start..end] as &str;
+            end = start;
+        }
+
+        result
+    }
+
+    pub fn ValidUtf8Length(this) -> usize {
+        let bytes = this.AsBytes();
+        let mut i: usize = 0;
+
+        while i < bytes.Length() {
+            if bytes[i].IsAscii() {
+                i += 1;
+                continue;
+            }
+
+            let Some((_, length)) = char::Decode(bytes[i..]) else { return i; };
+            i += length;
+        }
+
+        i
+    }
+
+    pub fn ToValidUtf8(this) -> String {
+        let mut result = String();
+        let mut rest = this;
+
+        loop {
+            let valid = rest.ValidUtf8Length();
+            result += rest[..valid];
+            if valid == rest.Length() { return result; }
+            result += '\u{FFFD}';
+            rest = rest[valid + 1..];
+        }
+    }
+
+    pub fn IsValidUtf8(this) -> bool {
+        this.ValidUtf8Length() == this.Length()
+    }
+
+    pub fn Escape(this) -> String {
+        let mut result = String();
+
+        for i in 0..this.Length() {
+            match this[i] {
+                b'\a' => { result += "\\a"; },
+                b'\b' => { result += "\\b"; },
+                b'\f' => { result += "\\f"; },
+                b'\n' => { result += "\\n"; },
+                b'\r' => { result += "\\r"; },
+                b'\t' => { result += "\\t"; },
+                b'\v' => { result += "\\v"; },
+                b'\\' => { result += "\\\\"; },
+                b'"' => { result += "\\\""; },
+                b'\'' => { result += "\\'"; },
+                _ if this[i].IsAsciiControl() => {
+                    let digits = "0123456789abcdef";
+                    result += "\\x";
+                    result += digits[(this[i] >> 4) as usize] as char;
+                    result += digits[(this[i] & 15) as usize] as char;
+                },
+                _ => { result.PushByte(this[i]); }
+            }
+        }
+
+        result
+    }
+
+    fn Matches(this, index: usize, other: &str) -> bool {
+        if other.Length() > this.Length() - index { return false; }
+
+        for i in 0..other.Length() {
+            if this[index + i] != other[i] { return false; }
+        }
+
+        true
+    }
+
+    pub fn Replace(this, from: &str, to: &str) -> String {
+        if from.Empty() { return this.ToString(); }
+        let mut result = String();
+        let mut i: usize = 0;
+
+        while i < this.Length() {
+            if this.Matches(i, from) {
+                result += to;
+                i += from.Length();
+            } else {
+                result.PushByte(this[i]);
+                i += 1;
+            }
+        }
+
+        result
+    }
+
+    pub fn SubString(this, start: usize) -> String {
+        if start >= this.Length() { String() } else { String(this[start..]) }
+    }
+
+    pub fn SubString(this, start: usize, length: usize) -> String {
+        if start >= this.Length() { return String(); }
+        String(this[start..start + Min(length, this.Length() - start)])
+    }
+
+    pub fn Contains(this, text: &str) -> bool {
+        this.Find(text).IsSome()
+    }
+
+    pub fn Contains(this, character: char) -> bool {
+        let mut buffer = [0u8; 4];
+        this.Contains(character.Encode(&mut buffer))
+    }
+
+    pub fn StartsWith(this, prefix: &str) -> bool {
+        this.Matches(0, prefix)
+    }
+
+    pub fn StartsWith(this, character: char) -> bool {
+        let mut buffer = [0u8; 4];
+        this.StartsWith(character.Encode(&mut buffer))
+    }
+
+    pub fn EndsWith(this, suffix: &str) -> bool {
+        suffix.Length() <= this.Length() && this.Matches(this.Length() - suffix.Length(), suffix)
+    }
+
+    pub fn EndsWith(this, character: char) -> bool {
+        let mut buffer = [0u8; 4];
+        this.EndsWith(character.Encode(&mut buffer))
+    }
+
+    pub fn Split(this, delimiter: &str) -> Vector<String> {
+        let mut result = Vector<String>();
+        let (mut start, mut i) = (0usize, 0usize);
+
+        while !delimiter.Empty() && i < this.Length() {
+            if this.Matches(i, delimiter) {
+                result.PushBack(String(this[start..i]));
+                i += delimiter.Length();
+                start = i;
+            } else {
+                i += 1;
+            }
+        }
+
+        if start < this.Length() || delimiter.Empty() { result.PushBack(String(this[start..])); }
+        result
+    }
+
+    pub fn Split(this, delimiter: char) -> Vector<String> {
+        let mut buffer = [0u8; 4];
+        this.Split(delimiter.Encode(&mut buffer))
+    }
+
+    pub fn Count(this, text: &str) -> usize {
+        let (mut count, mut i) = (0usize, 0usize);
+
+        while !text.Empty() && i < this.Length() {
+            if this.Matches(i, text) {
+                count += 1;
+                i += text.Length();
+            } else {
+                i += 1;
+            }
+        }
+
+        count
+    }
+
+    pub fn Count(this, character: char) -> usize {
+        let mut buffer = [0u8; 4];
+        this.Count(character.Encode(&mut buffer))
+    }
+
+    pub fn Find(this, text: &str) -> Option<usize> {
+        for i in 0..=this.Length() {
+            if this.Matches(i, text) { return Some(i); }
+        }
+
+        None
+    }
+
+    pub fn Find(this, character: char) -> Option<usize> {
+        let mut buffer = [0u8; 4];
+        this.Find(character.Encode(&mut buffer))
+    }
+
+    pub fn Strip(this) -> String {
+        let mut start: usize = 0;
+
+        while start < this.Length() && this[start].IsAsciiWhitespace() {
+            start += 1;
+        }
+
+        let mut end = this.Length();
+
+        while end > start && this[end - 1].IsAsciiWhitespace() {
+            end -= 1;
+        }
+
+        this.SubString(start, end - start)
+    }
+
+    pub fn Hash(this) -> HostUnsigned {
+#[if SVAROG]
+        let mut hash: HostUnsigned = 0x811c9dc5;
+#[else]
+        let mut hash: HostUnsigned = 0xcbf29ce484222325;
+#[endif]
+
+        for i in 0..this.Length() {
+            hash = hash ^ this[i] as HostUnsigned;
+#[if SVAROG]
+            hash = hash * 0x01000193;
+#[else]
+            hash = hash * 0x100000001b3;
+#[endif]
+        }
+
+        hash
+    }
+
+    pub fn Hash(this, hasher: &mut Hasher) {
+        hasher.WriteBytes(this as &[u8]);
+    }
+
+    pub fn operator+(this, text: &str) -> String {
+        let mut result = String(this);
+        result += text;
+        result
+    }
+
+    pub fn operator+(this, character: char) -> String {
+        let mut result = String(this);
+        result += character;
+        result
+    }
+
+    pub fn operator*(this, count: usize) -> String {
+        String(this) * count
+    }
+
+    pub fn operator==(this, other: &This) -> bool {
+        if this.Length() != other.Length() { return false; }
+
+        for i in 0..this.Length() {
             if this[i] != other[i] { return false; }
         }
 
         true
     }
 
-    pub fn operator==(&this, string: *i8) -> bool {
-        if this.data == null || string == null { return false; }
-
-        for i in 0..this.length {
-            let character = unsafe { string[i] };
-            if character == '\0' || this[i] != character { return false; }
-        }
-
-        unsafe { string[this.length] == '\0' }
-    }
-
-    pub fn operator==(&this, character: i8) -> bool {
-        if this.data == null { return false; }
-        if this.length != 1 { return false; }
-        this[0] == character
-    }
-
-    pub fn operator<(&this, other: &String) -> bool {
-        let count = if this.length < other.length { this.length } else { other.length };
-
-        for i in 0..count {
-            let (left, right) = (this[i] as u8, other[i] as u8);
+    pub fn operator<(this, other: &This) -> bool {
+        for i in 0..Min(this.Length(), other.Length()) {
+            let (left, right) = (this[i], other[i]);
             if left != right { return left < right; }
         }
 
-        this.length < other.length
-    }
-
-    pub fn operator!=(&this, string: *i8) -> bool {
-        !(this == string)
-    }
-
-    pub fn operator!=(&this, character: i8) -> bool {
-        !(this == character)
-    }
-
-    @track_caller
-    pub fn operator[](&this, index: usize) -> &i8 {
-        if index >= this.length { PanicIndex(index, this.length); }
-        unsafe { &this.data[index] }
-    }
-
-    @track_caller
-    pub fn operator[](&mut this, index: usize) -> &mut i8 {
-        if index >= this.length { PanicIndex(index, this.length); }
-        unsafe { &mut this.data[index] }
-    }
-
-    pub fn Iter(&this) -> SliceIterator<i8> {
-        SliceIterator<i8>(this.data, this.data + this.length)
-    }
-
-    pub fn Iter(&mut this) -> SliceIteratorMut<i8> {
-        SliceIteratorMut<i8>(this.data, this.data + this.length)
+        this.Length() < other.Length()
     }
 }
 
-extend i8: Display {
-    pub fn ToString(this) -> String {
-        String(this)
-    }
-
-    pub fn operator+(this, string: &String) -> String {
-        String(this) + string
-    }
-
-    pub fn operator*(this, count: usize) -> String {
-        String(this) * count
-    }
-}
-
-extend *i8: Display {
-    pub fn ToString(this) -> String {
-        String(this)
-    }
-
-    pub fn operator+(this, string: &String) -> String {
-        String(this) + string
-    }
-
-    pub fn operator*(this, count: usize) -> String {
-        String(this) * count
-    }
-}
-
-protocol Display {
+pub protocol Display {
     fn ToString(&this) -> String;
 }
 
@@ -1446,6 +1159,7 @@ extend u8: Display { pub fn ToString(this) -> String { String::FromInteger(this 
 extend u16: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
 extend u32: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
 extend usize: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
+extend i8: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }
 extend i16: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }
 extend i32: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }
 extend isize: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }

@@ -14,49 +14,119 @@
  * limitations under the License.
  */
 
-#[include "std/std", "std/cmp" : *]
+use std::atom::{AtomicCompareExchangeBool32, AtomicExchange32, AtomicLoad32, AtomicPause};
+use std::sys::{Entropy, HostUnsigned};
 
-class Hasher {
-    state: HostUnsigned;
+#[if SVAROG]
+const WORD_BITS: HostUnsigned = 32;
+const HASH_CONSTANTS: [HostUnsigned; 4] = [0, 0, 0x6c796765, 0x74656462];
+const HASH_ROTATIONS: [HostUnsigned; 6] = [5, 16, 8, 7, 13, 16];
+#[else]
+const WORD_BITS: HostUnsigned = 64;
+const HASH_CONSTANTS: [HostUnsigned; 4] = [0x736f6d6570736575, 0x646f72616e646f6d, 0x6c7967656e657261, 0x7465646279746573];
+const HASH_ROTATIONS: [HostUnsigned; 6] = [13, 32, 16, 21, 17, 32];
+#[endif]
+
+const KEYS_EMPTY: u32 = 0;
+const KEYS_BUSY: u32 = 1;
+const KEYS_READY: u32 = 2;
+
+static mut process_keys: [HostUnsigned; 2] = [0, 0];
+static mut process_keys_state: u32 = KEYS_EMPTY;
+
+fn Rotate(value: HostUnsigned, count: HostUnsigned) -> HostUnsigned {
+    (value << count) | (value >> (WORD_BITS - count))
+}
+
+fn ProcessKeys() -> (HostUnsigned, HostUnsigned) {
+    unsafe {
+        if AtomicLoad32(&process_keys_state) != KEYS_READY {
+            if AtomicCompareExchangeBool32(&mut process_keys_state, KEYS_EMPTY, KEYS_BUSY) {
+                process_keys = [Entropy(), Entropy()];
+                AtomicExchange32(&mut process_keys_state, KEYS_READY);
+            }
+
+            while AtomicLoad32(&process_keys_state) != KEYS_READY { AtomicPause(); }
+        }
+
+        (process_keys[0], process_keys[1])
+    }
+}
+
+pub class Hasher {
+    a: HostUnsigned,
+    b: HostUnsigned,
+    c: HostUnsigned,
+    d: HostUnsigned;
 
     Hasher(&mut this) {
-        this.state = 0;
+        (this.a, this.b, this.c, this.d) = (HASH_CONSTANTS[0], HASH_CONSTANTS[1], HASH_CONSTANTS[2], HASH_CONSTANTS[3]);
+    }
+
+    Hasher(&mut this, first: HostUnsigned, second: HostUnsigned) {
+        this.a = HASH_CONSTANTS[0] ^ first;
+        this.b = HASH_CONSTANTS[1] ^ second;
+        this.c = HASH_CONSTANTS[2] ^ first;
+        this.d = HASH_CONSTANTS[3] ^ second;
+    }
+
+    pub fn Keyed() -> Hasher {
+        let (first, second) = ProcessKeys();
+        Hasher(first, second)
+    }
+
+    fn Round(&mut this) {
+        this.a += this.b;
+        this.c += this.d;
+        this.b = Rotate(this.b, HASH_ROTATIONS[0]) ^ this.a;
+        this.d = Rotate(this.d, HASH_ROTATIONS[2]) ^ this.c;
+        this.a = Rotate(this.a, HASH_ROTATIONS[1]) + this.d;
+        this.c += this.b;
+        this.d = Rotate(this.d, HASH_ROTATIONS[3]) ^ this.a;
+        this.b = Rotate(this.b, HASH_ROTATIONS[4]) ^ this.c;
+        this.c = Rotate(this.c, HASH_ROTATIONS[5]);
     }
 
     pub fn Write(&mut this, value: HostUnsigned) {
-#[if SVAROG]
-        this.state = ((this.state << 5) | (this.state >> 27)) ^ value;
-        this.state = this.state * 0x9e3779b9;
-#[else]
-        this.state = ((this.state << 5) | (this.state >> 59)) ^ value;
-        this.state = this.state * 0x517cc1b727220a95;
-#[endif]
+        this.d ^= value;
+        this.Round();
+        this.a ^= value;
+    }
+
+    pub fn WriteBytes(&mut this, bytes: &[u8]) {
+        let mut word: HostUnsigned = 0;
+        let mut shift: HostUnsigned = 0;
+
+        for byte in bytes {
+            word |= (*byte as HostUnsigned) << shift;
+            shift += 8;
+
+            if shift == WORD_BITS {
+                this.Write(word);
+                (word, shift) = (0, 0);
+            }
+        }
+
+        this.Write(word | ((bytes.Length() as HostUnsigned) << (WORD_BITS - 8)));
     }
 
     pub fn Finish(&this) -> HostUnsigned {
-        let mut hash = this.state;
+        let mut state = *this;
+        state.c ^= 0xFF;
+        for _ in 0..3 { state.Round(); }
 #[if SVAROG]
-        hash = hash ^ (hash >> 16);
-        hash = hash * 0x85ebca6b;
-        hash = hash ^ (hash >> 13);
-        hash = hash * 0xc2b2ae35;
-        hash = hash ^ (hash >> 16);
+        state.b ^ state.d
 #[else]
-        hash = hash ^ (hash >> 33);
-        hash = hash * 0xff51afd7ed558ccd;
-        hash = hash ^ (hash >> 33);
-        hash = hash * 0xc4ceb9fe1a85ec53;
-        hash = hash ^ (hash >> 33);
+        state.a ^ state.b ^ state.c ^ state.d
 #[endif]
-        hash
     }
 }
 
-protocol Hashable: Equatable {
+pub protocol Hashable: Equatable {
     fn Hash(&this, hasher: &mut Hasher);
 }
 
-fn HashOf<T: Hashable>(value: &T) -> HostUnsigned {
+pub fn HashOf<T: Hashable>(value: &T) -> HostUnsigned {
     let mut hasher = Hasher();
     value.Hash(&mut hasher);
     hasher.Finish()

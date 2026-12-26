@@ -14,14 +14,25 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/map", "std/ptr", "src/Symbol.zir", "src/HIR.zir" : *]
+use std::map::{Map, MapKeys};
+use src::AST::{ASTConstantDeclaration, ASTDeclaration, ASTDeclarationKind, ASTNode};
+use src::Generic::GenericDeclaration;
+use src::HIR::*;
+use src::Logger::{LogSeverity, Logger};
+use src::Module::{Import, Module};
+use src::Symbol::{Symbol, SymbolKind};
 
-class Scope {
+pub class Scope {
     pub parent: Option<&mut Scope>,
     pub children = Vector<&Scope>(),
     symbols = Map<String, Vector<Unique<Symbol>>>(),
     pub instances = Vector<&HIRExpression>(),
-    shadowed = Vector<Unique<Symbol>>(),
+    pub shadowed = Vector<Unique<Symbol>>(),
+    parameters = Vector<&HIRType>(),
+    pub module: Option<&mut Module> = None,
+    pub imports = Vector<&mut Import>(),
+    pub types = Map<String, &ASTDeclaration>(),
+    pub constants = Map<String, &ASTConstantDeclaration>(),
     pub name: String, pub global: bool;
 
     Scope(&mut this, parent: Option<&mut Scope>, name: &String, global: bool) {
@@ -34,18 +45,19 @@ class Scope {
         &*symbols[symbols.Length() - 1]
     }
 
+    pub fn Names(&this) -> MapKeys<String, Vector<Unique<Symbol>>> { this.symbols.Keys() }
+
     pub fn Parent(&this) -> Option<&Scope> {
         if let Some(parent) = this.parent { Some(parent) } else { None }
     }
 
-    pub fn HoldsType(&this, _type: &HIRType) -> bool {
-        for (_, symbols) in this.symbols {
-            for symbol in symbols {
-                if let Some(held) = symbol._type { if held.IsSame(_type) { return true; } }
-            }
-        }
+    pub fn BindParameter(&mut this, name: &String, _type: &HIRType, node: &ASTNode) {
+        this.Set(name, _type, Some(node));
+        this.parameters.PushBack(_type);
+    }
 
-        false
+    pub fn BindsParameter(&this, _type: &HIRType) -> bool {
+        this.parameters.Iter().Any(|parameter| parameter.IsSame(_type))
     }
 
     pub fn SetType(&mut this, name: &String, _type: Option<&HIRType>, node: Option<&ASTNode>) -> Option<&Symbol> {
@@ -138,6 +150,15 @@ class Scope {
         }
 
         Some(this.Add(name, Unique<Symbol>(generic)))
+    }
+
+    pub fn Set(&mut this, name: &String, _protocol: &mut HIRProtocol, node: Option<&ASTNode>) -> Option<&Symbol> {
+        if this.Has(name) {
+            Logger::Log("Symbol '" + name + "' already exists.", node, LogSeverity::Error);
+            return None;
+        }
+
+        Some(this.Add(name, Unique<Symbol>(_protocol)))
     }
 
     pub fn Get(&this, name: &String) -> Vector<&Symbol> {

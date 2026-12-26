@@ -14,14 +14,56 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/map", "src/HIR.zir" : *]
+use std::hash::Hasher;
+use std::sys::HostUnsigned;
+use src::Generic::GenericInstance;
+use src::HIR::*;
+use src::Logger::{LogSeverity, Logger};
 
-class Mangler {
+const MAX_OWNER_LENGTH: usize = 128;
+
+pub class Mangler {
     pub fn IsMangled(name: &String) -> bool {
         name.StartsWith("$z")
     }
 
-    fn MangleType(_type: &HIRType) -> String {
+    fn MangleDeclared(declaration: &HIRTypedDeclaration, instance: Option<&GenericInstance>) -> String {
+        let segments = ModuleSegments(declaration);
+        let mut result = if segments.Empty() { String() } else { "N".ToString() };
+        for segment in segments { result += String::FromInteger(segment.Length() as HostUnsigned) + segment; }
+        result += String::FromInteger(declaration.name.Length() as HostUnsigned) + declaration.name;
+
+        if let Some(instance) = instance {
+            result += "I";
+            for _type in instance.types { result += Mangler::MangleType(_type); }
+            result += "E";
+        }
+
+        if !segments.Empty() { result += "E"; }
+        result
+    }
+
+    pub fn Shorten(name: String) -> String {
+        if name.Length() <= MAX_OWNER_LENGTH { return name; }
+        let mut result = String();
+
+        for seed in 0u8..2 {
+            let mut hasher = Hasher();
+            hasher.Write(seed as HostUnsigned);
+            for byte in name.AsBytes() { hasher.Write(byte as HostUnsigned); }
+            result += 'h' + String::FromInteger(hasher.Finish(), 16);
+        }
+
+        result
+    }
+
+    pub fn MangleOwner(function: &HIRFunctionDeclaration) -> String {
+        let mut result = Mangler::MangleDeclared(function, function.instance);
+        for parameter in function._type.Parameters() { result += Mangler::MangleType(parameter); }
+        result
+    }
+
+    pub fn MangleType(_type: &HIRType) -> String {
         let mut result = String();
 
         if _type.IsMutable() {
@@ -50,6 +92,8 @@ class Mangler {
             result += "Dn";
         } else if _type.IsPointer() {
             result += (if _type.IsReference() { 'R' } else { 'P' }) + Mangler::MangleType(_type.Pointee());
+        } else if _type.IsText() {
+            result += 's';
         } else if _type.IsSlice() {
             result += 'L' + Mangler::MangleType(_type.Element());
         } else if _type.IsArray() {
@@ -62,7 +106,7 @@ class Mangler {
                 result += Mangler::MangleType(element);
             } result += 'E';
         } else if _type.IsFunction() {
-            result += 'F';
+            result += if _type.IsUnsafeFunction() { "UF" } else { "F" };
             result += Mangler::MangleType(_type.Return());
 
             for param in _type.Parameters() {
@@ -70,40 +114,15 @@ class Mangler {
             } result += 'E';
         } else if _type.IsClass() {
             let declaration = (_type as &HIRClassType).declaration;
-            result += String::FromInteger(declaration.name.Length() as HostUnsigned) + declaration.name;
-
-            if let Some(instance) = declaration.instance {
-                result += "I";
-
-                for _type in instance.types {
-                    result += Mangler::MangleType(_type);
-                } result += "E";
-            }
+            result += Mangler::MangleDeclared(declaration, declaration.instance);
         } else if _type.IsStructure() {
             let declaration = (_type as &HIRStructureType).declaration;
-            result += String::FromInteger(declaration.name.Length() as HostUnsigned) + declaration.name;
-
-            if let Some(instance) = declaration.instance {
-                result += "I";
-
-                for _type in instance.types {
-                    result += Mangler::MangleType(_type);
-                } result += "E";
-            }
+            result += Mangler::MangleDeclared(declaration, declaration.instance);
         } else if _type.IsEnumeration() {
-            let declaration = (_type as &HIREnumerationType).declaration;
-            result += String::FromInteger(declaration.name.Length() as HostUnsigned) + declaration.name;
+            result += Mangler::MangleDeclared((_type as &HIREnumerationType).declaration, None);
         } else if _type.IsVariant() {
             let declaration = (_type as &HIRVariantType).declaration;
-            result += String::FromInteger(declaration.name.Length() as HostUnsigned) + declaration.name;
-
-            if let Some(instance) = declaration.instance {
-                result += "I";
-
-                for _type in instance.types {
-                    result += Mangler::MangleType(_type);
-                } result += "E";
-            }
+            result += Mangler::MangleDeclared(declaration, declaration.instance);
         } else {
             Logger::Log("Mangler", "Unknown type '" + _type.ToString() + "'.", LogSeverity::Error);
         }
@@ -155,7 +174,7 @@ class Mangler {
             if Mangler::IsMangled(name) {
                 let (mut start, mut end) = (2usize, name.Length() - 1);
 
-                while name[start] == 'N' && name[end] == 'E' {
+                while name[start] == b'N' && name[end] == b'E' {
                     (start, end) = (start + 1, end - 1);
                 }
 
@@ -198,7 +217,7 @@ class Mangler {
             if Mangler::IsMangled(name) {
                 let (mut start, mut end) = (2usize, name.Length() - 1);
 
-                while name[start] == 'N' && name[end] == 'E' {
+                while name[start] == b'N' && name[end] == b'E' {
                     (start, end) = (start + 1, end - 1);
                 }
 

@@ -42,6 +42,10 @@ transpile-glfw: bin/zirgen.exe
 bootstrap: bin/zirconc2.exe
 	copy /Y bin\zirconc2.exe bin\zirconc.exe
 	del /Q bin\zirconc2.*
+	bin\zirconc.exe -package std
+
+std:
+	bin/zirconc.exe -package std
 
 restore:
 	git restore bin/zirconc.exe

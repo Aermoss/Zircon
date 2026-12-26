@@ -1,0 +1,126 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::set::Set;
+use std::sys::HostUnsigned;
+use src::AST::*;
+use src::Scope::Scope;
+use src::Source::SourceSpan;
+
+pub enum LibraryUse: u8 {
+    Whole, Needed, Linked, Inlined
+}
+
+pub class Import {
+    pub path: Vector<String>,
+    pub alias: String,
+    pub glob: bool,
+    pub public: bool,
+    pub node: &ASTDeclaration,
+    pub span: SourceSpan,
+    pub module: Option<&mut Module>,
+    pub scope: &Scope,
+    pub twin: Option<&mut Import> = None,
+    pub optional = false,
+    pub used = false,
+    pub reported = false,
+    pub busy = false;
+
+    Import(&mut this, item: &ASTUseItem, declaration: &ASTUseDeclaration, scope: &Scope) {
+        (this.path, this.alias, this.glob, this.public) = (item.rest.Copy(), item.alias.Copy(), item.glob, declaration.exported);
+        (this.node, this.span, this.module, this.scope) = (declaration, item.span, item.module, scope);
+    }
+
+    Import(&mut this, module: &mut Import, owner: &mut Module) {
+        (this.path, this.alias, this.glob, this.public) = (Vector<String>(), module.alias.Copy(), false, module.public);
+        (this.node, this.span, this.module, this.scope) = (module.node, module.span, Some(owner), module.scope);
+        this.optional = true;
+    }
+
+    pub fn Used(&this) -> bool {
+        this.used || (this.twin.IsSome() && this.twin.Unwrap().used)
+    }
+
+    pub fn Brings(&this, name: &String) -> bool {
+        this.glob || this.alias == name
+    }
+
+    pub fn PathText(&this, count: usize) -> String {
+        let mut result = this.path[0].Copy();
+        for i in 1..count { result += "::" + this.path[i]; }
+        result
+    }
+
+    pub fn NamesModule(&this) -> bool {
+        this.path.Empty() && !this.glob && this.module.IsSome()
+    }
+}
+
+pub class Module {
+    pub name: String,
+    pub segments = Vector<String>(),
+    pub scope: Option<&mut Scope> = None,
+    pub prelude: Option<&mut Module> = None,
+    pub files: Vector<u32>,
+    pub declarations: Vector<&ASTDeclaration>,
+    pub exported = Set<String>(),
+    pub library: bool,
+    pub packaged: bool,
+    pub digest: HostUnsigned = 0,
+    pub linked = false,
+    pub visited: usize = 0;
+
+    Module(&mut this, name: String, files: Vector<u32>, declarations: Vector<&ASTDeclaration>) {
+        (this.name, this.files, this.declarations) = (name, files, declarations);
+        if !this.name.Empty() { this.segments = this.name.Split("::"); }
+        this.packaged = !this.segments.Empty() && this.segments[0] == "std";
+        this.library = this.packaged || (!this.segments.Empty() && this.segments[0] == "vendor");
+        for declaration in this.declarations { this.Export(declaration, declaration.exported); }
+    }
+
+    fn IsFunction(&this, declaration: &ASTDeclaration, name: &str) -> bool {
+        if declaration.kind == ASTDeclarationKind::Function { return (declaration as &ASTFunctionDeclaration).name == name; }
+        if declaration.kind != ASTDeclarationKind::Extern { return false; }
+        for nested in (declaration as &ASTExternDeclaration).declarations { if this.IsFunction(nested, name) { return true; } }
+        false
+    }
+
+    pub fn DeclaresFunction(&this, name: &str) -> bool {
+        this.declarations.Iter().Any(|declaration| this.IsFunction(declaration, name))
+    }
+
+    fn Export(&mut this, declaration: &ASTDeclaration, exported: bool) {
+        if declaration.kind == ASTDeclarationKind::Extern {
+            for nested in (declaration as &ASTExternDeclaration).declarations { this.Export(nested, exported || nested.exported); }
+            return;
+        }
+
+        if !exported { return; }
+
+        match declaration.kind {
+            ASTDeclarationKind::Function => { this.exported.Insert((declaration as &ASTFunctionDeclaration).name.Copy()); },
+            ASTDeclarationKind::Class => { this.exported.Insert((declaration as &ASTClassDeclaration).name.Copy()); },
+            ASTDeclarationKind::Structure => { this.exported.Insert((declaration as &ASTStructureDeclaration).name.Copy()); },
+            ASTDeclarationKind::Enumeration => { this.exported.Insert((declaration as &ASTEnumerationDeclaration).name.Copy()); },
+            ASTDeclarationKind::Variant => { this.exported.Insert((declaration as &ASTVariantDeclaration).name.Copy()); },
+            ASTDeclarationKind::Constant => { this.exported.Insert((declaration as &ASTConstantDeclaration).name.Copy()); },
+            ASTDeclarationKind::Static => { this.exported.Insert((declaration as &ASTStaticDeclaration).name.Copy()); },
+            ASTDeclarationKind::Protocol => { this.exported.Insert((declaration as &ASTProtocolDeclaration).name.Copy()); },
+            ASTDeclarationKind::Type => { this.exported.Insert((declaration as &ASTTypeDeclaration).name.Copy()); },
+            _ => {}
+        }
+    }
+}

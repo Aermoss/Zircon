@@ -14,7 +14,12 @@
  * limitations under the License.
  */
 
-#[include "std/opt", "std/str", "std/vec", "std/set", "std/file", "src/LIR.zir", "src/Logger.zir" : *]
+use std::file::{File, FileMode};
+use std::map::Map;
+use std::set::Set;
+use std::sys::{HostSigned, HostUnsigned, SameObject};
+use src::LIR::*;
+use src::Logger::{LogSeverity, Logger};
 
 const SVAROG_OBJECT_MAGIC: u32 = 0x4A424F53;
 const SVAROG_TEXT: u32 = 0;
@@ -80,7 +85,7 @@ class SvarogFixup {
     }
 }
 
-class SvarogEmitter {
+pub class SvarogEmitter {
     output = String(),
     binary = false,
     sections = Vector<Vector<u8>>(),
@@ -310,7 +315,7 @@ class SvarogEmitter {
         this.PutWord(bytes, value.Length() as u32);
 
         for i in 0..value.Length() {
-            bytes.PushBack(value[i] as u8);
+            bytes.PushBack(value[i]);
         }
     }
 
@@ -347,7 +352,7 @@ class SvarogEmitter {
 
         let mut file = File();
         if file.Open(path, FileMode::Write).IsErr() { return false; }
-        let written = file.Write(bytes.Data(), bytes.Length()).IsOk();
+        let written = file.Write(bytes.AsSlice()).IsOk();
         file.Close().IsOk() && written
     }
 
@@ -357,12 +362,12 @@ class SvarogEmitter {
         for i in 0..name.Length() {
             let character = name[i];
 
-            if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || character == '_' || character == '.' || (character >= '0' && character <= '9' && i > 0) {
-                result += character;
-            } else if character == '$' {
+            if character.IsAsciiLetter() || character == b'_' || character == b'.' || (character.IsAsciiDigit() && i > 0) {
+                result += character as char;
+            } else if character == b'$' {
                 result += "__";
             } else {
-                result += "_" + String::FromInteger(character as u8 as HostUnsigned, 16);
+                result += "_" + String::FromInteger(character as HostUnsigned, 16);
             }
         }
 
@@ -425,11 +430,11 @@ class SvarogEmitter {
         this.output += "    " + text + '\n';
     }
 
-    fn Line(&mut this, text: *i8) {
+    fn Line(&mut this, text: &str) {
         this.Line(text.ToString());
     }
 
-    fn ImmediateLine(&mut this, name: *i8, opcode: u32, destination: u8, source: u8, immediate: i32) {
+    fn ImmediateLine(&mut this, name: &str, opcode: u32, destination: u8, source: u8, immediate: i32) {
         if this.binary {
             this.Raw((opcode << SVAROG_OPCODE_SHIFT) | ((destination as u32) << SVAROG_REG0_SHIFT) | ((source as u32) << SVAROG_REG1_SHIFT) | ((immediate as u32) & SVAROG_IMM16_MASK));
         } else {
@@ -437,7 +442,7 @@ class SvarogEmitter {
         }
     }
 
-    fn MemoryLine(&mut this, name: *i8, opcode: u32, register: u8, base: u8, offset: i32) {
+    fn MemoryLine(&mut this, name: &str, opcode: u32, register: u8, base: u8, offset: i32) {
         if this.binary {
             this.Raw((opcode << SVAROG_OPCODE_SHIFT) | ((register as u32) << SVAROG_REG0_SHIFT) | ((base as u32) << SVAROG_REG1_SHIFT) | ((offset as u32) & SVAROG_IMM16_MASK));
         } else {
@@ -445,7 +450,7 @@ class SvarogEmitter {
         }
     }
 
-    fn RegisterLine(&mut this, name: *i8, opcode: u32, destination: u8, left: u8, right: u8) {
+    fn RegisterLine(&mut this, name: &str, opcode: u32, destination: u8, left: u8, right: u8) {
         if this.binary {
             this.Raw((opcode << SVAROG_OPCODE_SHIFT) | ((destination as u32) << SVAROG_REG0_SHIFT) | ((left as u32) << SVAROG_REG1_SHIFT) | ((right as u32) << SVAROG_REG2_SHIFT));
         } else {
@@ -660,7 +665,7 @@ class SvarogEmitter {
             for instruction in function.blocks[i].instructions {
                 for operand in instruction.uses {
                     if operand.kind != LIROperandKind::Block { continue; }
-                    let target = operand as &mut LIRBlockOperand;
+                    let target = unsafe { operand as &mut LIRBlockOperand };
                     if this.IsNext(target.block, next) { continue; }
                     target.block = this.FinalTarget(target.block);
                 }
@@ -757,11 +762,7 @@ class SvarogEmitter {
         if SameObject(target, block) || target.index > block.index || size == 0 || size > 5 { return false; }
         if target.instructions[size - 1].opcode != LIROpcode::B { return false; }
 
-        for instruction in target.instructions {
-            if instruction.opcode == LIROpcode::Jt { return false; }
-        }
-
-        true
+        !target.instructions.Iter().Any(|instruction| instruction.opcode == LIROpcode::Jt)
     }
 
     fn EmitBlock(&mut this, block: &LIRBlock, next: Option<&LIRBlock>, duplicate: bool) {

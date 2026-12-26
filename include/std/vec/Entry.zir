@@ -14,9 +14,13 @@
  * limitations under the License.
  */
 
-#[include "std/cmp", "std/hash", "std/iter", "std/slice", "std/opt", "std/mem", "std/panic", "std/str" : *]
+use std::hash::Hasher;
+use std::mem::{AllocateArray, free, memcpy, memmove};
+use std::panic::PanicIndex;
+use std::slice::{SliceIterator, SliceIteratorMut};
+use std::sys::HostUnsigned;
 
-class Vector<T>: Comparable, Hashable, Display {
+pub class Vector<T>: Comparable, Hashable, Display {
     data: *mut T = null,
     capacity: usize = 0,
     size: usize = 0;
@@ -48,18 +52,18 @@ class Vector<T>: Comparable, Hashable, Display {
     pub fn Length(&this) -> usize { this.size }
 
     fn Release(&mut this) {
-        if this.data == null { return; }
+        let (data, size) = (this.data, this.size);
+        (this.data, this.capacity, this.size) = (null, 0, 0);
+        if data == null { return; }
 
         unsafe {
-            for i in 0..this.size { destruct(this.data + i); }
-            free(this.data);
+            for i in 0..size { destruct(data + i); }
+            free(data);
         }
-
-        (this.data, this.capacity, this.size) = (null, 0, 0);
     }
 
     fn Relocate(&mut this, capacity: usize) {
-        let data = unsafe { malloc(capacity * size_of<T>()) as *mut T };
+        let data = AllocateArray<T>(capacity);
 
         if this.data != null {
             unsafe {
@@ -99,11 +103,9 @@ class Vector<T>: Comparable, Hashable, Display {
     }
 
     pub fn Truncate(&mut this, size: usize) {
-        for i in size..this.size {
-            unsafe { destruct(this.data + i); }
+        while this.size > size {
+            this.PopBack();
         }
-
-        if size < this.size { this.size = size; }
     }
 
     pub fn Shrink(&mut this) {
@@ -146,23 +148,23 @@ class Vector<T>: Comparable, Hashable, Display {
     }
 
     pub fn Front(&this) -> Option<&T> {
-        if this.size == 0 { return Option<&T>::None; }
-        Option<&T>::Some(&this[0])
+        if this.size == 0 { return None; }
+        Some(&this[0])
     }
 
     pub fn Front(&mut this) -> Option<&mut T> {
-        if this.size == 0 { return Option<&mut T>::None; }
-        Option<&mut T>::Some(&mut this[0])
+        if this.size == 0 { return None; }
+        Some(&mut this[0])
     }
 
     pub fn Back(&this) -> Option<&T> {
-        if this.size == 0 { return Option<&T>::None; }
-        Option<&T>::Some(&this[this.size - 1])
+        if this.size == 0 { return None; }
+        Some(&this[this.size - 1])
     }
 
     pub fn Back(&mut this) -> Option<&mut T> {
-        if this.size == 0 { return Option<&mut T>::None; }
-        Option<&mut T>::Some(&mut this[this.size - 1])
+        if this.size == 0 { return None; }
+        Some(&mut this[this.size - 1])
     }
 
     pub fn PushBack(&mut this, value: T) {
@@ -172,9 +174,9 @@ class Vector<T>: Comparable, Hashable, Display {
     }
 
     pub fn PopBack(&mut this) -> Option<T> {
-        if this.size == 0 { return Option<T>::None; }
+        if this.size == 0 { return None; }
         this.size -= 1;
-        Option<T>::Some(unsafe { take(this.data + this.size) })
+        Some(unsafe { take(this.data + this.size) })
     }
 
     @track_caller
@@ -196,21 +198,26 @@ class Vector<T>: Comparable, Hashable, Display {
     }
 
     pub fn RemoveAll(&mut this, value: &T) -> usize where T: Equatable {
-        let mut write_index: usize = 0;
+        let mut matches = Vector<bool>();
+        matches.Reserve(this.size);
 
-        for read_index in 0..this.size {
-            if this[read_index] != value {
-                if read_index != write_index {
-                    unsafe { memcpy(this.data + write_index, this.data + read_index, size_of<T>()); }
-                } write_index += 1;
-            } else {
-                unsafe { destruct(this.data + read_index); }
-            }
+        for i in 0..this.size {
+            matches.PushBack(this[i] == value);
         }
 
-        let removed = this.size - write_index;
-        this.size = write_index;
-        removed
+        let mut kept = Vector<T>();
+        let mut removed = Vector<T>();
+        kept.Reserve(this.size);
+        let (data, size) = (this.data, this.size);
+        this.size = 0;
+
+        for i in 0..size {
+            let element = unsafe { take(data + i) };
+            if matches[i] { removed.PushBack(element); } else { kept.PushBack(element); }
+        }
+
+        this.Swap(&mut kept);
+        removed.Length()
     }
 
     pub fn Contains(&this, value: &T) -> bool where T: Equatable {
@@ -266,7 +273,7 @@ class Vector<T>: Comparable, Hashable, Display {
         this.AsSlice().Sort();
     }
 
-    pub fn SortBy(&mut this, less: fn(&T, &T) -> bool) {
+    pub fn SortBy<F: fn(&T, &T) -> bool>(&mut this, less: F) {
         this.AsSlice().SortBy(less);
     }
 
@@ -335,10 +342,10 @@ class Vector<T>: Comparable, Hashable, Display {
     }
 
     pub fn Iter(&this) -> SliceIterator<T> {
-        SliceIterator<T>(this.data, this.data + this.size)
+        SliceIterator<T>(this.AsSlice())
     }
 
     pub fn Iter(&mut this) -> SliceIteratorMut<T> {
-        SliceIteratorMut<T>(this.data, this.data + this.size)
+        SliceIteratorMut<T>(this.AsSlice())
     }
 }

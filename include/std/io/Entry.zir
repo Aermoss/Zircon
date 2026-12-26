@@ -14,11 +14,18 @@
  * limitations under the License.
  */
 
-#[include "std/str" : *]
+
+#[if WINDOWS]
+use std::math::Min;
+use std::sys::ToWide;
+#[elif !TRIGLAV]
+use std::file::LastErrorCode;
+use std::math::Min;
+#[endif]
 
 extern "C" {
 #[if TRIGLAV]
-    fn TriglavConsoleRead(buffer: *mut i8, length: usize) -> isize {
+    pub unsafe fn TriglavConsoleRead(buffer: *mut u8, length: usize) -> isize {
         let mut result: isize = 0;
 
         unsafe {
@@ -30,7 +37,7 @@ extern "C" {
         result
     }
 
-    fn TriglavConsoleWrite(buffer: *i8, length: usize) -> isize {
+    unsafe fn TriglavConsoleWrite(buffer: *u8, length: usize) -> isize {
         let mut result: isize = 0;
 
         unsafe {
@@ -42,154 +49,140 @@ extern "C" {
         result
     }
 #[elif WINDOWS]
-    fn ReadFile(hFile: *mut void, lpBuffer: *mut i8, nNumberOfBytesToRead: u32, lpNumberOfBytesRead: *mut u32, lpOverlapped: *mut void) -> i32;
-    fn WriteFile(hFile: *mut void, lpBuffer: *i8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut void) -> i32;
+    fn ReadFile(hFile: *mut void, lpBuffer: *mut u8, nNumberOfBytesToRead: u32, lpNumberOfBytesRead: *mut u32, lpOverlapped: *mut void) -> i32;
+    fn WriteFile(hFile: *mut void, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut void) -> i32;
 
-    fn GetStdHandle(nStdHandle: u32) -> *mut void;
-    fn CloseHandle(hObject: *mut void) -> i32;
+    fn GetConsoleMode(hConsoleHandle: *mut void, lpMode: *mut u32) -> i32;
+    fn WriteConsoleW(hConsoleOutput: *mut void, lpBuffer: *u16, nNumberOfCharsToWrite: u32, lpNumberOfCharsWritten: *mut u32, lpReserved: *mut void) -> i32;
+
+    safe fn GetStdHandle(nStdHandle: u32) -> *mut void;
 #[else]
-    fn read(fd: i32, buf: *mut i8, count: usize) -> isize;
-    fn write(fd: i32, buf: *i8, len: usize) -> isize;
+    fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+    fn write(fd: i32, buf: *u8, len: usize) -> isize;
 #[endif]
 }
 
 #[if WINDOWS]
-const STD_INPUT_HANDLE: u32 = 0xFFFFFFF6;
-const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF5;
-const STD_ERROR_HANDLE: u32 = 0xFFFFFFF4;
+const STANDARD_INPUT: u32 = 0xFFFFFFF6;
+const STANDARD_OUTPUT: u32 = 0xFFFFFFF5;
+const STANDARD_ERROR: u32 = 0xFFFFFFF4;
+const MAX_TRANSFER: usize = 0x40000000;
+const MAX_CONSOLE_UNITS: usize = 0x2000;
 #[else]
-const STDIN_FILENO: i32 = 0;
-const STDOUT_FILENO: i32 = 1;
-const STDERR_FILENO: i32 = 2;
+const STANDARD_INPUT: i32 = 0;
+const STANDARD_OUTPUT: i32 = 1;
+const STANDARD_ERROR: i32 = 2;
+#[if !TRIGLAV]
+const MAX_TRANSFER: usize = 0x40000000;
+const EINTR: i32 = 4;
+#[endif]
 #[endif]
 
-fn ReadLine() -> Option<String> {
+pub fn ReadLine() -> Option<String> {
     let mut line = String();
-    let mut character: i8 = 0;
+    let mut byte: u8 = 0;
 
     loop {
 #[if TRIGLAV]
-        let count = TriglavConsoleRead(&mut character, 1);
+        let count = unsafe { TriglavConsoleRead(&mut byte, 1) };
 #[elif WINDOWS]
         let mut count: u32 = 0;
-        ReadFile(GetStdHandle(STD_INPUT_HANDLE), &mut character, 1, &mut count, null);
+        unsafe { ReadFile(GetStdHandle(STANDARD_INPUT), &mut byte, 1, &mut count, null); }
 #[else]
-        let count = read(STDIN_FILENO, &mut character, 1);
+        let count = unsafe { read(STANDARD_INPUT, &mut byte, 1) };
 #[endif]
-        if count != 1 && line.Empty() { return Option<String>::None; }
-        if count != 1 || character == '\n' || character == '\r' { break; }
-        line += character;
+        if count != 1 && line.Empty() { return None; }
+        if count != 1 || byte == b'\n' { break; }
+#[if TRIGLAV]
+        if byte == b'\r' { break; }
+#[endif]
+        line.PushByte(byte);
     }
 
-    Option<String>::Some(line)
+    Some(if line.EndsWith('\r') { line.SubString(0, line.Length() - 1) } else { line })
 }
 
-fn Write(text: &String) {
 #[if TRIGLAV]
-    TriglavConsoleWrite(text.Data(), text.Length());
+fn WriteOutput(_stream: i32, mut text: &str) {
+    while text.Length() > 0 {
+        let count = unsafe { TriglavConsoleWrite(text.AsBytes().Data(), text.Length()) };
+        if count <= 0 { return; }
+        text = text[count as usize..];
+    }
+}
 #[elif WINDOWS]
-    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text.Data(), text.Length() as u32, null, null);
-#[else]
-    write(STDOUT_FILENO, text.Data(), text.Length());
-#[endif]
+fn WriteConsole(handle: *mut void, text: &str) -> bool {
+    let mut mode: u32 = 0;
+    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 { return false; }
+    let Some(wide) = ToWide(text) else { return false; };
+    let mut units = wide.AsSlice()[..wide.Length() - 1];
+
+    while units.Length() > 0 {
+        let mut count: u32 = 0;
+        if unsafe { WriteConsoleW(handle, units.Data(), Min(units.Length(), MAX_CONSOLE_UNITS) as u32, &mut count, null) } == 0 || count == 0 { return true; }
+        units = units[count as usize..];
+    }
+
+    true
 }
 
-fn Write(text: *i8) {
-#[if TRIGLAV]
-    TriglavConsoleWrite(text, strlen(text));
-#[elif WINDOWS]
-    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, strlen(text) as u32, null, null);
-#[else]
-    write(STDOUT_FILENO, text, strlen(text));
-#[endif]
+fn IsPlain(text: &str) -> bool {
+    !text.AsBytes().Iter().Any(|byte| !byte.IsAscii())
 }
 
-fn WriteLine(text: &String) {
+fn WriteOutput(stream: u32, mut text: &str) {
+    let handle = GetStdHandle(stream);
+    if !IsPlain(text) && WriteConsole(handle, text) { return; }
+
+    while text.Length() > 0 {
+        let mut count: u32 = 0;
+        if unsafe { WriteFile(handle, text.AsBytes().Data(), Min(text.Length(), MAX_TRANSFER) as u32, &mut count, null) } == 0 || count == 0 { return; }
+        text = text[count as usize..];
+    }
+}
+#[else]
+fn WriteOutput(stream: i32, mut text: &str) {
+    while text.Length() > 0 {
+        let count = unsafe { write(stream, text.AsBytes().Data(), Min(text.Length(), MAX_TRANSFER)) };
+
+        if count > 0 {
+            text = text[count as usize..];
+        } else if count == 0 || LastErrorCode() != EINTR {
+            return;
+        }
+    }
+}
+#[endif]
+
+pub fn Write(text: &str) {
+    WriteOutput(STANDARD_OUTPUT, text);
+}
+
+pub fn WriteLine(text: &str) {
     Write(text);
-#[if TRIGLAV]
-    TriglavConsoleWrite("\n", 1);
-#[elif WINDOWS]
-    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "\n", 1, null, null);
-#[else]
-    write(STDOUT_FILENO, "\n", 1);
-#[endif]
+    Write("\n");
 }
 
-fn WriteLine(text: *i8) {
-    Write(text);
-#[if TRIGLAV]
-    TriglavConsoleWrite("\n", 1);
-#[elif WINDOWS]
-    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "\n", 1, null, null);
-#[else]
-    write(STDOUT_FILENO, "\n", 1);
-#[endif]
+pub fn WriteError(text: &str) {
+    WriteOutput(STANDARD_ERROR, text);
 }
 
-fn WriteError(text: &String) {
-#[if TRIGLAV]
-    TriglavConsoleWrite(text.Data(), text.Length());
-#[elif WINDOWS]
-    WriteFile(GetStdHandle(STD_ERROR_HANDLE), text.Data(), text.Length() as u32, null, null);
-#[else]
-    write(STDERR_FILENO, text.Data(), text.Length());
-#[endif]
-}
-
-fn WriteError(text: *i8) {
-#[if TRIGLAV]
-    TriglavConsoleWrite(text, strlen(text));
-#[elif WINDOWS]
-    WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, strlen(text) as u32, null, null);
-#[else]
-    write(STDERR_FILENO, text, strlen(text));
-#[endif]
-}
-
-fn WriteErrorLine(text: &String) {
+pub fn WriteErrorLine(text: &str) {
     WriteError(text);
-#[if TRIGLAV]
-    TriglavConsoleWrite("\n", 1);
-#[elif WINDOWS]
-    WriteFile(GetStdHandle(STD_ERROR_HANDLE), "\n", 1, null, null);
-#[else]
-    write(STDERR_FILENO, "\n", 1);
-#[endif]
-}
-
-fn WriteErrorLine(text: *i8) {
-    WriteError(text);
-#[if TRIGLAV]
-    TriglavConsoleWrite("\n", 1);
-#[elif WINDOWS]
-    WriteFile(GetStdHandle(STD_ERROR_HANDLE), "\n", 1, null, null);
-#[else]
-    write(STDERR_FILENO, "\n", 1);
-#[endif]
+    WriteError("\n");
 }
 
 fn WriteRest() {
     Write("\n");
 }
 
-fn WriteRest(arg: *i8, args...) {
+fn WriteRest(arg: &str, args...) {
     Write(" ");
     Write(arg);
     WriteRest(args...);
 }
 
-fn WriteRest(arg: &String, args...) {
-    Write(" ");
-    Write(arg);
-    WriteRest(args...);
-}
-
-fn WriteAll(arg: *i8, args...) {
-    Write(arg);
-    WriteRest(args...);
-}
-
-fn WriteAll(arg: &String, args...) {
+pub fn WriteAll(arg: &str, args...) {
     Write(arg);
     WriteRest(args...);
 }

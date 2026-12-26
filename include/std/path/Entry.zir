@@ -1,0 +1,206 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::deref::Deref;
+
+#[if WINDOWS]
+pub const PATH_SEPARATOR: char = '\\';
+#[else]
+pub const PATH_SEPARATOR: char = '/';
+#[endif]
+
+fn IsPathSeparator(character: u8) -> bool {
+#[if WINDOWS]
+    character == b'/' || character == b'\\'
+#[else]
+    character == b'/'
+#[endif]
+}
+
+pub class Path: Comparable, Hashable, Display, Deref {
+    text: String;
+
+    type View = &str;
+
+    Path(&mut this) {
+        this.text = String();
+    }
+
+    Path(&mut this, text: &str) {
+        this.text = text.ToString();
+    }
+
+    pub fn ToString(&this) -> String {
+        this.text.Copy()
+    }
+
+    pub fn operator*(&this) -> &str {
+        *this.text
+    }
+
+    pub fn Text(&this) -> &String {
+        &this.text
+    }
+
+    pub fn Empty(&this) -> bool {
+        this.text.Empty()
+    }
+
+#[if WINDOWS]
+    fn PartEnd(&this, start: usize) -> usize {
+        let mut end = start;
+        while end < this.text.Length() && !IsPathSeparator(this.text[end]) { end += 1; }
+        end
+    }
+
+    fn PrefixLength(&this) -> usize {
+        if this.text.Length() >= 2 && this.text[1] == b':' && this.text[0].IsAsciiLetter() { return 2; }
+        if this.text.Length() < 3 || !IsPathSeparator(this.text[0]) || !IsPathSeparator(this.text[1]) || IsPathSeparator(this.text[2]) { return 0; }
+        let server = this.PartEnd(2);
+        if server == this.text.Length() { return server; }
+        let share = this.PartEnd(server + 1);
+        let verbatim = this.text.SubString(2, server - 2) == "?";
+        if !verbatim || this.text.SubString(server + 1, share - server - 1).ToUpper() != "UNC" || share == this.text.Length() { return share; }
+        let host = this.PartEnd(share + 1);
+        if host == this.text.Length() { host } else { this.PartEnd(host + 1) }
+    }
+#[else]
+    fn PrefixLength(&this) -> usize {
+        0
+    }
+#[endif]
+
+    pub fn IsAbsolute(&this) -> bool {
+        if this.text.Empty() { return false; }
+        IsPathSeparator(this.text[0]) || this.PrefixLength() != 0
+    }
+
+    pub fn Join(&this, other: &str) -> Path {
+        let joined = Path(other);
+        if joined.IsAbsolute() || this.text.Empty() { return joined; }
+        if IsPathSeparator(this.text[this.text.Length() - 1]) { return Path(this.text + other); }
+        Path(this.text + PATH_SEPARATOR + other)
+    }
+
+    fn NameStart(&this) -> usize {
+        let prefix = this.PrefixLength();
+        let mut i = this.text.Length();
+
+        while i > prefix {
+            if IsPathSeparator(this.text[i - 1]) { return i; }
+            i -= 1;
+        }
+
+        prefix
+    }
+
+    pub fn FileName(&this) -> String {
+        this.text.SubString(this.NameStart())
+    }
+
+    pub fn Parent(&this) -> Path {
+        let mut end = this.NameStart();
+        if end == 0 { return Path(); }
+        let root = this.PrefixLength() + 1;
+
+        while end > root && IsPathSeparator(this.text[end - 1]) {
+            end -= 1;
+        }
+
+        Path(this.text.SubString(0, end))
+    }
+
+    fn ExtensionStart(&this) -> usize {
+        let start = this.NameStart();
+        if this.FileName() == ".." { return this.text.Length(); }
+        let mut i = this.text.Length();
+
+        while i > start + 1 {
+            i -= 1;
+            if this.text[i] == b'.' { return i; }
+        }
+
+        this.text.Length()
+    }
+
+    pub fn Stem(&this) -> String {
+        let start = this.NameStart();
+        this.text.SubString(start, this.ExtensionStart() - start)
+    }
+
+    pub fn Extension(&this) -> String {
+        let dot = this.ExtensionStart();
+        if dot >= this.text.Length() { return String(); }
+        this.text.SubString(dot + 1)
+    }
+
+    pub fn WithExtension(&this, extension: &str) -> Path {
+        let base = this.text.SubString(0, this.ExtensionStart());
+        if extension.Empty() { return Path(&base); }
+        Path(base + '.' + extension)
+    }
+
+    pub fn Components(&this) -> Vector<String> {
+        let mut result = Vector<String>();
+        let mut current = String();
+
+        for i in 0..this.text.Length() {
+            let character = this.text[i];
+
+            if IsPathSeparator(character) {
+                if !current.Empty() { result.PushBack(current.Copy()); }
+                current = String();
+            } else {
+                current.PushByte(character);
+            }
+        }
+
+        if !current.Empty() { result.PushBack(current); }
+        result
+    }
+
+    pub fn Normalize(&this) -> Path {
+        let prefix = this.PrefixLength();
+        let absolute = this.text.Length() > prefix && IsPathSeparator(this.text[prefix]);
+        let mut parts = Vector<String>();
+
+        for component in Path(this.text.SubString(prefix)).Components() {
+            if component == "." { continue; }
+
+            if component == ".." {
+                if !parts.Empty() && parts.Back().Unwrap() != ".." {
+                    parts.PopBack();
+                    continue;
+                }
+
+                if absolute { continue; }
+            }
+
+            parts.PushBack(component.Copy());
+        }
+
+        let mut result = this.text.SubString(0, prefix);
+        if absolute { result += PATH_SEPARATOR; }
+
+        for i in 0..parts.Length() {
+            if i > 0 { result += PATH_SEPARATOR; }
+            result += parts[i];
+        }
+
+        if result.Empty() { result = ".".ToString(); }
+        Path(&result)
+    }
+}

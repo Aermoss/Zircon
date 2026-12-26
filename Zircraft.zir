@@ -14,8 +14,21 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/set", "std/file", "std/thrd", "std/atom", "std/ptr", "std/math",
-    "vendor/glad", "vendor/glfw", "vendor/stb", "other/noise" : *]
+use std::atom::Atomic;
+use std::file::{CreateFolder, File, FileExists, FileMode, FolderExists};
+use std::io::WriteLine;
+use std::math::*;
+use std::mem::{free, malloc};
+use std::ptr::{Shared, Weak};
+use std::set::Set;
+use std::str::FromC;
+use std::sys::Exit;
+use std::thrd::{Mutex, Thread, ThreadFunction};
+use other::noise::Perlin;
+use vendor::glad::*;
+use vendor::glfw::*;
+use vendor::glfw::Native::glfwGetWin32Window;
+use vendor::stb::{stbi_image_free, stbi_load, stbi_set_flip_vertically_on_load};
 
 enum DWMWINDOWATTRIBUTE: u32 {
     DWMWA_NCRENDERING_ENABLED,
@@ -628,30 +641,19 @@ fn LookAt(eye: &Vector3, target: &Vector3, up: &Vector3) -> Matrix4 {
 }
 
 class Logger {
-    pub fn Info(message: &String) {
+    pub fn Info(message: &str) {
         WriteLine("Zircraft: \x1b[32mInfo:\x1b[0m " + message);
     }
 
-    pub fn Info(message: *i8) {
-        Logger::Info(message.ToString());
-    }
-
-    pub fn Warning(message: &String) {
+    pub fn Warning(message: &str) {
         WriteLine("Zircraft: \x1b[35mWarning:\x1b[0m " + message);
     }
 
-    pub fn Warning(message: *i8) {
-        Logger::Warning(message.ToString());
-    }
-
-    pub fn Error(message: &String) {
+    pub fn Error(message: &str) {
         WriteLine("Zircraft: \x1b[31mError:\x1b[0m " + message);
         Exit(1);
     }
 
-    pub fn Error(message: *i8) {
-        Logger::Error(message.ToString());
-    }
 }
 
 class Shader {
@@ -659,76 +661,80 @@ class Shader {
     pub vertex_path: String,
     pub fragment_path: String;
 
-    Shader(&mut this, vertex_path: *i8, fragment_path: *i8) {
-        (this.vertex_path, this.fragment_path) = (vertex_path, fragment_path);
+    Shader(&mut this, vertex_path: &str, fragment_path: &str) {
+        (this.vertex_path, this.fragment_path) = (vertex_path.ToString(), fragment_path.ToString());
         this.FromPath(&this.vertex_path, &this.fragment_path);
     }
 
     ~Shader(&mut this) {
         if this.id != 0 {
-            glDeleteProgram(this.id);
+            unsafe { glDeleteProgram(this.id); }
         }
     }
 
-    fn FromSource(&mut this, mut vertex_source: *i8, mut fragment_source: *i8) {
-        let vertex_shader = glCreateShader(GL_VERTEX_SHADER);
-        glShaderSource(vertex_shader, 1, &mut vertex_source, null);
-        glCompileShader(vertex_shader);
+    fn FromSource(&mut this, vertex_source: &String, fragment_source: &String) {
+        let (vertex_text, fragment_text) = (vertex_source.Data(), fragment_source.Data());
 
-        let mut vertex_status = 0;
-        glGetShaderiv(vertex_shader, GL_COMPILE_STATUS, &mut vertex_status);
+        unsafe {
+            let vertex_shader = glCreateShader(GL_VERTEX_SHADER);
+            glShaderSource(vertex_shader, 1, &vertex_text, null);
+            glCompileShader(vertex_shader);
 
-        if vertex_status == 0 {
-            let mut length = 0;
-            glGetShaderiv(vertex_shader, GL_INFO_LOG_LENGTH, &mut length);
-            let mut buffer = unsafe { malloc((length + 1) as usize) as *mut i8 };
-            glGetShaderInfoLog(vertex_shader, length, null, buffer);
-            Logger::Error("Vertex shader compilation error: " + buffer.ToString());
-            unsafe { free(buffer); }
-            glDeleteShader(vertex_shader);
-            return;
-        }
+            let mut vertex_status = 0;
+            glGetShaderiv(vertex_shader, GL_COMPILE_STATUS, &mut vertex_status);
 
-        let fragment_shader = glCreateShader(GL_FRAGMENT_SHADER);
-        glShaderSource(fragment_shader, 1, &mut fragment_source, null);
-        glCompileShader(fragment_shader);
+            if vertex_status == 0 {
+                let mut length = 0;
+                glGetShaderiv(vertex_shader, GL_INFO_LOG_LENGTH, &mut length);
+                let mut buffer = malloc((length + 1) as usize) as *mut i8;
+                glGetShaderInfoLog(vertex_shader, length, null, buffer);
+                Logger::Error("Vertex shader compilation error: " + FromC(buffer));
+                free(buffer);
+                glDeleteShader(vertex_shader);
+                return;
+            }
 
-        let mut fragment_status = 0;
-        glGetShaderiv(fragment_shader, GL_COMPILE_STATUS, &mut fragment_status);
+            let fragment_shader = glCreateShader(GL_FRAGMENT_SHADER);
+            glShaderSource(fragment_shader, 1, &fragment_text, null);
+            glCompileShader(fragment_shader);
 
-        if fragment_status == 0 {
-            let mut length = 0;
-            glGetShaderiv(fragment_shader, GL_INFO_LOG_LENGTH, &mut length);
-            let mut buffer = unsafe { malloc((length + 1) as usize) as *mut i8 };
-            glGetShaderInfoLog(fragment_shader, length, null, buffer);
-            Logger::Error("Fragment shader compilation error: " + buffer.ToString());
-            unsafe { free(buffer); }
+            let mut fragment_status = 0;
+            glGetShaderiv(fragment_shader, GL_COMPILE_STATUS, &mut fragment_status);
+
+            if fragment_status == 0 {
+                let mut length = 0;
+                glGetShaderiv(fragment_shader, GL_INFO_LOG_LENGTH, &mut length);
+                let mut buffer = malloc((length + 1) as usize) as *mut i8;
+                glGetShaderInfoLog(fragment_shader, length, null, buffer);
+                Logger::Error("Fragment shader compilation error: " + FromC(buffer));
+                free(buffer);
+                glDeleteShader(fragment_shader);
+                glDeleteShader(vertex_shader);
+                return;
+            }
+
+            this.id = glCreateProgram();
+            glAttachShader(this.id, vertex_shader);
+            glAttachShader(this.id, fragment_shader);
+            glLinkProgram(this.id);
+            glDetachShader(this.id, fragment_shader);
+            glDetachShader(this.id, vertex_shader);
             glDeleteShader(fragment_shader);
             glDeleteShader(vertex_shader);
-            return;
-        }
 
-        this.id = glCreateProgram();
-        glAttachShader(this.id, vertex_shader);
-        glAttachShader(this.id, fragment_shader);
-        glLinkProgram(this.id);
-        glDetachShader(this.id, fragment_shader);
-        glDetachShader(this.id, vertex_shader);
-        glDeleteShader(fragment_shader);
-        glDeleteShader(vertex_shader);
+            let mut link_status = 0;
+            glGetProgramiv(this.id, GL_LINK_STATUS, &mut link_status);
 
-        let mut link_status = 0;
-        glGetProgramiv(this.id, GL_LINK_STATUS, &mut link_status);
-
-        if link_status == 0 {
-            let mut length = 0;
-            glGetProgramiv(this.id, GL_INFO_LOG_LENGTH, &mut length);
-            let mut buffer = unsafe { malloc((length + 1) as usize) as *mut i8 };
-            glGetProgramInfoLog(this.id, length, null, buffer);
-            Logger::Error("Program linking error: " + buffer.ToString());
-            unsafe { free(buffer); }
-            glDeleteProgram(this.id);
-            return;
+            if link_status == 0 {
+                let mut length = 0;
+                glGetProgramiv(this.id, GL_INFO_LOG_LENGTH, &mut length);
+                let mut buffer = malloc((length + 1) as usize) as *mut i8;
+                glGetProgramInfoLog(this.id, length, null, buffer);
+                Logger::Error("Program linking error: " + FromC(buffer));
+                free(buffer);
+                glDeleteProgram(this.id);
+                return;
+            }
         }
     }
 
@@ -740,25 +746,25 @@ class Shader {
             return;
         }
 
-        this.FromSource(vertex_source.Unwrap().Data(), fragment_source.Unwrap().Data());
+        this.FromSource(vertex_source.Unwrap(), fragment_source.Unwrap());
     }
 
     pub fn Reload(&mut this) {
-        if this.id != 0 { glDeleteProgram(this.id); }
+        if this.id != 0 { unsafe { glDeleteProgram(this.id); } }
         this.FromPath(&this.vertex_path, &this.fragment_path);
         Logger::Info("Shader reloaded successfully.");
     }
 
-    pub fn GetUniformLocation(&this, name: *i8) -> i32 {
-        glGetUniformLocation(this.id, name)
+    pub fn GetUniformLocation(&this, name: &str) -> i32 {
+        unsafe { glGetUniformLocation(this.id, name.ToString().Data()) }
     }
 
     pub fn Bind(&this) {
-        glUseProgram(this.id);
+        unsafe { glUseProgram(this.id); }
     }
 
     pub fn Unbind(&this) {
-        glUseProgram(0);
+        unsafe { glUseProgram(0); }
     }
 }
 
@@ -770,23 +776,28 @@ class Overlay {
 
     Overlay(&mut this) {
         this.shader = Unique<Shader>("shaders/Interface.vert", "shaders/Interface.frag");
-        glCreateVertexArrays(1, &mut this.vertex_array);
-        glCreateBuffers(1, &mut this.vertex_buffer);
-        glVertexArrayVertexBuffer(this.vertex_array, 0, this.vertex_buffer, 0, 10 * 4);
 
-        glVertexArrayAttribFormat(this.vertex_array, 0, 3, GL_FLOAT, GL_FALSE, 0 * 4);
-        glVertexArrayAttribFormat(this.vertex_array, 1, 3, GL_FLOAT, GL_FALSE, 3 * 4);
-        glVertexArrayAttribFormat(this.vertex_array, 2, 4, GL_FLOAT, GL_FALSE, 6 * 4);
+        unsafe {
+            glCreateVertexArrays(1, &mut this.vertex_array);
+            glCreateBuffers(1, &mut this.vertex_buffer);
+            glVertexArrayVertexBuffer(this.vertex_array, 0, this.vertex_buffer, 0, 10 * 4);
 
-        for attribute in 0u32..3 {
-            glVertexArrayAttribBinding(this.vertex_array, attribute, 0);
-            glEnableVertexArrayAttrib(this.vertex_array, attribute);
+            glVertexArrayAttribFormat(this.vertex_array, 0, 3, GL_FLOAT, GL_FALSE, 0 * 4);
+            glVertexArrayAttribFormat(this.vertex_array, 1, 3, GL_FLOAT, GL_FALSE, 3 * 4);
+            glVertexArrayAttribFormat(this.vertex_array, 2, 4, GL_FLOAT, GL_FALSE, 6 * 4);
+
+            for attribute in 0u32..3 {
+                glVertexArrayAttribBinding(this.vertex_array, attribute, 0);
+                glEnableVertexArrayAttrib(this.vertex_array, attribute);
+            }
         }
     }
 
     ~Overlay(&mut this) {
-        glDeleteBuffers(1, &this.vertex_buffer);
-        glDeleteVertexArrays(1, &this.vertex_array);
+        unsafe {
+            glDeleteBuffers(1, &this.vertex_buffer);
+            glDeleteVertexArrays(1, &this.vertex_array);
+        }
     }
 
     pub fn Begin(&mut this) {
@@ -838,12 +849,16 @@ class Overlay {
 
     pub fn Draw(&mut this, transform: &Matrix4, mode: u32) {
         if this.vertices.Empty() { return; }
-        glNamedBufferData(this.vertex_buffer, this.vertices.Length() as i64 * 4, this.vertices.Data(), GL_DYNAMIC_DRAW);
-        this.shader.Bind();
-        glUniformMatrix4fv(this.shader.GetUniformLocation("transform"), 1, 0, &transform.values[0]);
-        glUniform1i(this.shader.GetUniformLocation("albedoMap"), 0);
-        glBindVertexArray(this.vertex_array);
-        glDrawArrays(mode, 0, (this.vertices.Length() / 10) as i32);
+
+        unsafe {
+            glNamedBufferData(this.vertex_buffer, this.vertices.Length() as i64 * 4, this.vertices.Data(), GL_DYNAMIC_DRAW);
+            this.shader.Bind();
+            glUniformMatrix4fv(this.shader.GetUniformLocation("transform"), 1, 0, &transform.values[0]);
+            glUniform1i(this.shader.GetUniformLocation("albedoMap"), 0);
+            glBindVertexArray(this.vertex_array);
+            glDrawArrays(mode, 0, (this.vertices.Length() / 10) as i32);
+        }
+
         this.shader.Unbind();
     }
 }
@@ -858,31 +873,36 @@ class TextureManager {
     TextureManager(&mut this, width: i32, height: i32, depth: i32) {
         (this.width, this.height, this.depth) = (width, height, depth);
 
-        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &mut this.id);
-        glTextureStorage3D(this.id, 1, GL_RGBA8, this.width, this.height, this.depth);
-        glTextureParameteri(this.id, GL_TEXTURE_MIN_FILTER, GL_NEAREST as i32);
-        glTextureParameteri(this.id, GL_TEXTURE_MAG_FILTER, GL_NEAREST as i32);
-        stbi_set_flip_vertically_on_load(1);
+        unsafe {
+            glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &mut this.id);
+            glTextureStorage3D(this.id, 1, GL_RGBA8, this.width, this.height, this.depth);
+            glTextureParameteri(this.id, GL_TEXTURE_MIN_FILTER, GL_NEAREST as i32);
+            glTextureParameteri(this.id, GL_TEXTURE_MAG_FILTER, GL_NEAREST as i32);
+            stbi_set_flip_vertically_on_load(1);
+        }
     }
 
     ~TextureManager(&mut this) {
-        glDeleteTextures(1, &this.id);
+        unsafe { glDeleteTextures(1, &this.id); }
     }
 
     pub fn GenerateMipmaps(&this) {
-        glGenerateTextureMipmap(this.id);
+        unsafe { glGenerateTextureMipmap(this.id); }
     }
 
     pub fn AddTexture(&mut this, texture: &String) {
         if this.textures.Insert(texture.Copy()) {
             let path = "textures\\" + texture + ".png";
             let (mut width, mut height, mut channels) = (0, 0, 0);
-            let data = stbi_load(path.Data(), &mut width, &mut height, &mut channels, 4);
+            let data = unsafe { stbi_load(path.Data(), &mut width, &mut height, &mut channels, 4) };
 
             if data != null {
                 Logger::Info("Texture '" + path + "' loaded successfully, id: " + String::FromInteger(this.textures.Length() as u64 - 1) + ".");
-                glTextureSubImage3D(this.id, 0, 0, 0, this.textures.Length() as i32 - 1, this.width, this.height, 1, GL_RGBA, GL_UNSIGNED_BYTE, data);
-                stbi_image_free(data);
+
+                unsafe {
+                    glTextureSubImage3D(this.id, 0, 0, 0, this.textures.Length() as i32 - 1, this.width, this.height, 1, GL_RGBA, GL_UNSIGNED_BYTE, data);
+                    stbi_image_free(data);
+                }
             } else {
                 Logger::Error("Failed to load texture: '" + path + "'.");
             }
@@ -890,11 +910,11 @@ class TextureManager {
     }
 
     pub fn Bind(&this, binding: u32) {
-        glBindTextureUnit(binding, this.id);
+        unsafe { glBindTextureUnit(binding, this.id); }
     }
 
     pub fn Unbind(&this, binding: u32) {
-        glBindTextureUnit(binding, 0);
+        unsafe { glBindTextureUnit(binding, 0); }
     }
 }
 
@@ -1268,42 +1288,45 @@ class Chunk {
             } this.offset += subchunk.translucent_offset;
         }
 
-        if this.vertex_array == 0 {
-            glCreateVertexArrays(1, &mut this.vertex_array);
+        unsafe {
+            if this.vertex_array == 0 {
+                glCreateVertexArrays(1, &mut this.vertex_array);
+            }
+
+            if this.vertex_buffer == 0 {
+                glCreateBuffers(1, &mut this.vertex_buffer);
+            }
+
+            if this.index_buffer == 0 {
+                glCreateBuffers(1, &mut this.index_buffer);
+            }
+
+            glNamedBufferData(this.vertex_buffer, this.vertices.Length() as i64 * 4, this.vertices.Data(), GL_STATIC_DRAW);
+            glNamedBufferData(this.index_buffer, this.indices.Length() as i64 * 4, this.indices.Data(), GL_STATIC_DRAW);
+
+            glVertexArrayVertexBuffer(this.vertex_array, 0, this.vertex_buffer, 0, 9 * 4);
+
+            glVertexArrayAttribFormat(this.vertex_array, 0, 3, GL_FLOAT, GL_FALSE, 0 * 4);
+            glVertexArrayAttribFormat(this.vertex_array, 1, 3, GL_FLOAT, GL_FALSE, 3 * 4);
+            glVertexArrayAttribFormat(this.vertex_array, 2, 1, GL_FLOAT, GL_FALSE, 6 * 4);
+            glVertexArrayAttribFormat(this.vertex_array, 3, 1, GL_FLOAT, GL_FALSE, 7 * 4);
+            glVertexArrayAttribFormat(this.vertex_array, 4, 1, GL_FLOAT, GL_FALSE, 8 * 4);
+
+            glVertexArrayAttribBinding(this.vertex_array, 0, 0);
+            glVertexArrayAttribBinding(this.vertex_array, 1, 0);
+            glVertexArrayAttribBinding(this.vertex_array, 2, 0);
+            glVertexArrayAttribBinding(this.vertex_array, 3, 0);
+            glVertexArrayAttribBinding(this.vertex_array, 4, 0);
+
+            glEnableVertexArrayAttrib(this.vertex_array, 0);
+            glEnableVertexArrayAttrib(this.vertex_array, 1);
+            glEnableVertexArrayAttrib(this.vertex_array, 2);
+            glEnableVertexArrayAttrib(this.vertex_array, 3);
+            glEnableVertexArrayAttrib(this.vertex_array, 4);
+
+            glVertexArrayElementBuffer(this.vertex_array, this.index_buffer);
         }
 
-        if this.vertex_buffer == 0 {
-            glCreateBuffers(1, &mut this.vertex_buffer);
-        }
-
-        if this.index_buffer == 0 {
-            glCreateBuffers(1, &mut this.index_buffer);
-        }
-
-        glNamedBufferData(this.vertex_buffer, this.vertices.Length() as i64 * 4, this.vertices.Data(), GL_STATIC_DRAW);
-        glNamedBufferData(this.index_buffer, this.indices.Length() as i64 * 4, this.indices.Data(), GL_STATIC_DRAW);
-
-        glVertexArrayVertexBuffer(this.vertex_array, 0, this.vertex_buffer, 0, 9 * 4);
-
-        glVertexArrayAttribFormat(this.vertex_array, 0, 3, GL_FLOAT, GL_FALSE, 0 * 4);
-        glVertexArrayAttribFormat(this.vertex_array, 1, 3, GL_FLOAT, GL_FALSE, 3 * 4);
-        glVertexArrayAttribFormat(this.vertex_array, 2, 1, GL_FLOAT, GL_FALSE, 6 * 4);
-        glVertexArrayAttribFormat(this.vertex_array, 3, 1, GL_FLOAT, GL_FALSE, 7 * 4);
-        glVertexArrayAttribFormat(this.vertex_array, 4, 1, GL_FLOAT, GL_FALSE, 8 * 4);
-
-        glVertexArrayAttribBinding(this.vertex_array, 0, 0);
-        glVertexArrayAttribBinding(this.vertex_array, 1, 0);
-        glVertexArrayAttribBinding(this.vertex_array, 2, 0);
-        glVertexArrayAttribBinding(this.vertex_array, 3, 0);
-        glVertexArrayAttribBinding(this.vertex_array, 4, 0);
-
-        glEnableVertexArrayAttrib(this.vertex_array, 0);
-        glEnableVertexArrayAttrib(this.vertex_array, 1);
-        glEnableVertexArrayAttrib(this.vertex_array, 2);
-        glEnableVertexArrayAttrib(this.vertex_array, 3);
-        glEnableVertexArrayAttrib(this.vertex_array, 4);
-
-        glVertexArrayElementBuffer(this.vertex_array, this.index_buffer);
         this.index_count = this.indices.Length() as i32;
         (this.minimum_y, this.maximum_y) = (CHUNK_HEIGHT as f32, 0.0);
         let mut i: usize = 1;
@@ -1324,32 +1347,36 @@ class Chunk {
 
     pub fn Delete(&mut this) {
         if this.index_buffer != 0 {
-            glDeleteBuffers(1, &this.index_buffer);
+            unsafe { glDeleteBuffers(1, &this.index_buffer); }
             this.index_buffer = 0;
         }
 
         if this.vertex_buffer != 0 {
-            glDeleteBuffers(1, &this.vertex_buffer);
+            unsafe { glDeleteBuffers(1, &this.vertex_buffer); }
             this.vertex_buffer = 0;
         }
 
         if this.vertex_array != 0 {
-            glDeleteVertexArrays(1, &this.vertex_array);
+            unsafe { glDeleteVertexArrays(1, &this.vertex_array); }
             this.vertex_array = 0;
         }
     }
 
     pub fn Render(&this) {
         if this.vertex_array != 0 && this.vertex_buffer != 0 && this.index_buffer != 0 {
-            glBindVertexArray(this.vertex_array);
-            glDrawElements(GL_TRIANGLES, this.opaque_index_count, GL_UNSIGNED_INT, null);
+            unsafe {
+                glBindVertexArray(this.vertex_array);
+                glDrawElements(GL_TRIANGLES, this.opaque_index_count, GL_UNSIGNED_INT, null);
+            }
         }
     }
 
     pub fn RenderTranslucent(&this) {
-        if this.vertex_array != 0 && this.index_count > this.opaque_index_count {
-            glBindVertexArray(this.vertex_array);
-            unsafe { glDrawElements(GL_TRIANGLES, this.index_count - this.opaque_index_count, GL_UNSIGNED_INT, (this.opaque_index_count as usize * 4) as *void); }
+        unsafe {
+            if this.vertex_array != 0 && this.index_count > this.opaque_index_count {
+                glBindVertexArray(this.vertex_array);
+                glDrawElements(GL_TRIANGLES, this.index_count - this.opaque_index_count, GL_UNSIGNED_INT, (this.opaque_index_count as usize * 4) as *void);
+            }
         }
     }
 }
@@ -1430,8 +1457,8 @@ fn TerrainHash(x: i32, z: i32, seed: u32) -> u32 {
     hash ^ (hash >> 16)
 }
 
-const SAVE_FOLDER: *i8 = "saves";
-const WORLD_FOLDER: *i8 = "saves/world";
+const SAVE_FOLDER: &str = "saves";
+const WORLD_FOLDER: &str = "saves/world";
 const CHUNK_BLOCKS: usize = CHUNK_WIDTH * CHUNK_HEIGHT * CHUNK_DEPTH;
 const SUBCHUNK_BLOCKS: usize = SUBCHUNK_WIDTH * SUBCHUNK_HEIGHT * SUBCHUNK_DEPTH;
 
@@ -1653,7 +1680,7 @@ class World {
         EnsureWorldFolder();
         let mut file = File();
 
-        if file.Open(ChunkPath(&chunk.position), FileMode::Write).IsErr() || file.Write(data.Data(), data.Length()).IsErr() {
+        if file.Open(ChunkPath(&chunk.position), FileMode::Write).IsErr() || file.Write(data.AsSlice()).IsErr() {
             Logger::Warning("Failed to save chunk '" + ChunkPath(&chunk.position) + "'.");
             return;
         }
@@ -1667,11 +1694,12 @@ class World {
         if !FileExists(&path) { return false; }
         let mut file = File();
         if file.Open(&path, FileMode::Read).IsErr() { return false; }
-        let size = file.Handle().Size().UnwrapOr(0);
+        let Ok(handle) = file.Handle() else { return false; };
+        let size = handle.Size().UnwrapOr(0);
         let mut data = Vector<u8>();
         data.Resize(size);
 
-        if size % 3 != 0 || file.ReadExact(data.Data(), size).IsErr() {
+        if size % 3 != 0 || file.ReadExact(data.AsSlice()).IsErr() {
             Logger::Warning("Ignoring unreadable chunk '" + path + "'.");
             return false;
         }
@@ -1905,18 +1933,23 @@ class World {
 
                         for i in 0usize..4 {
                             if let Some(neighbor_chunk) = this.GetChunk(position + neighbor_offsets[i]) {
-                                if i == 0 {
-                                    neighbor_chunk.west_neighbor = chunk;
-                                    chunk.east_neighbor = neighbor_chunk;
-                                } else if i == 1 {
-                                    neighbor_chunk.east_neighbor = chunk;
-                                    chunk.west_neighbor = neighbor_chunk;
-                                } else if i == 2 {
-                                    neighbor_chunk.south_neighbor = chunk;
-                                    chunk.north_neighbor = neighbor_chunk;
-                                } else {
-                                    neighbor_chunk.north_neighbor = chunk;
-                                    chunk.south_neighbor = neighbor_chunk;
+                                match i {
+                                    0 => {
+                                        neighbor_chunk.west_neighbor = chunk;
+                                        chunk.east_neighbor = neighbor_chunk;
+                                    },
+                                    1 => {
+                                        neighbor_chunk.east_neighbor = chunk;
+                                        chunk.west_neighbor = neighbor_chunk;
+                                    },
+                                    2 => {
+                                        neighbor_chunk.south_neighbor = chunk;
+                                        chunk.north_neighbor = neighbor_chunk;
+                                    },
+                                    _ => {
+                                        neighbor_chunk.north_neighbor = chunk;
+                                        chunk.south_neighbor = neighbor_chunk;
+                                    }
                                 }
 
                                 let mut found = false;
@@ -1961,7 +1994,7 @@ class World {
         let mut avg_gen_speed = 0.0;
 
         while this.running {
-            let gen_start = glfwGetTime();
+            let gen_start = unsafe { glfwGetTime() };
             let mut gen_count = 0;
 
             while this.running {
@@ -2013,7 +2046,7 @@ class World {
             }
 
             if gen_count != 0 {
-                let gen_speed = 1.0 / ((glfwGetTime() - gen_start) / gen_count as f64);
+                let gen_speed = unsafe { 1.0 / ((glfwGetTime() - gen_start) / gen_count as f64) };
 
                 if avg_gen_speed == 0.0 {
                     avg_gen_speed = gen_speed;
@@ -2601,7 +2634,7 @@ class Player {
         let values = [this.translation.x as f64, this.translation.y as f64, this.translation.z as f64, this.yaw, this.pitch];
         let mut file = File();
 
-        if unsafe { file.Open(WORLD_FOLDER.ToString() + "/player.dat", FileMode::Write).IsErr() || file.Write((&values[0] as *f64) as *u8, size_of<[f64; 5]>()).IsErr() } {
+        if unsafe { file.Open(WORLD_FOLDER.ToString() + "/player.dat", FileMode::Write).IsErr() || file.Write(slice((&values[0] as *f64) as *u8, size_of<[f64; 5]>())).IsErr() } {
             Logger::Warning("Failed to save the player.");
         }
     }
@@ -2611,7 +2644,7 @@ class Player {
         if !FileExists(&path) { return; }
         let mut values = [0.0f64; 5];
         let mut file = File();
-        if unsafe { file.Open(&path, FileMode::Read).IsErr() || file.ReadExact((&mut values[0] as *mut f64) as *mut u8, size_of<[f64; 5]>()).IsErr() } { return; }
+        if unsafe { file.Open(&path, FileMode::Read).IsErr() || file.ReadExact(slice((&mut values[0] as *mut f64) as *mut u8, size_of<[f64; 5]>())).IsErr() } { return; }
         this.translation = Vector3(values[0] as f32, values[1] as f32, values[2] as f32);
         (this.yaw, this.pitch) = (values[3], values[4]);
     }
@@ -2638,19 +2671,21 @@ class Player {
     fn FixedUpdate(&mut this, window: *mut GLFWwindow, delta_time: f64) {
         this.UpdateCollider();
 
-        if glfwGetKey(window, GLFW_KEY_LEFT_ALT) < GLFW_PRESS && glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0 {
-            if glfwGetInputMode(window, GLFW_CURSOR) != GLFW_CURSOR_DISABLED {
-                glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+        if unsafe { glfwGetKey(window, GLFW_KEY_LEFT_ALT) < GLFW_PRESS && glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0 } {
+            unsafe {
+                if glfwGetInputMode(window, GLFW_CURSOR) != GLFW_CURSOR_DISABLED {
+                    glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
 
-                if glfwRawMouseMotionSupported() != 0 {
-                    glfwSetInputMode(window, GLFW_RAW_MOUSE_MOTION, 1);
+                    if glfwRawMouseMotionSupported() != 0 {
+                        glfwSetInputMode(window, GLFW_RAW_MOUSE_MOTION, 1);
+                    }
+
+                    this.mouse_skip = true;
                 }
-
-                this.mouse_skip = true;
             }
 
             let (mut x, mut y): (f64, f64) = undefined;
-            glfwGetCursorPos(window, &mut x, &mut y);
+            unsafe { glfwGetCursorPos(window, &mut x, &mut y); }
 
             if !this.mouse_skip {
                 this.yaw += MOUSE_SENSITIVITY * (x - this.last_cursor_x);
@@ -2664,7 +2699,7 @@ class Player {
                     this.pitch = -89.9;
                 }
 
-                if glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) >= GLFW_PRESS {
+                if unsafe { glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) >= GLFW_PRESS } {
                     if this.left_click_state {
                         let eye_translation = this.translation + Vector3(0.0, this.eye_level, 0.0);
                         let ray = this.world.Raycast(eye_translation, this.front.Normalize(), REACH_DISTANCE);
@@ -2677,7 +2712,7 @@ class Player {
                     this.left_click_state = true;
                 }
 
-                if glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) >= GLFW_PRESS {
+                if unsafe { glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) >= GLFW_PRESS } {
                     if this.right_click_state {
                         let eye_translation = this.translation + Vector3(0.0, this.eye_level, 0.0);
                         let ray = this.world.Raycast(eye_translation, this.front.Normalize(), REACH_DISTANCE);
@@ -2694,7 +2729,7 @@ class Player {
                     this.right_click_state = true;
                 }
 
-                if glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_MIDDLE) >= GLFW_PRESS {
+                if unsafe { glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_MIDDLE) >= GLFW_PRESS } {
                     if this.middle_click_state {
                         let eye_translation = this.translation + Vector3(0.0, this.eye_level, 0.0);
                         let ray = this.world.Raycast(eye_translation, this.front.Normalize(), REACH_DISTANCE);
@@ -2716,7 +2751,7 @@ class Player {
 
             (this.last_cursor_x, this.last_cursor_y) = (x, y);
         } else {
-            glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+            unsafe { glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL); }
             this.mouse_skip = true;
         }
 
@@ -2725,9 +2760,9 @@ class Player {
             return;
         }
 
-        let current = glfwGetTime();
+        let current = unsafe { glfwGetTime() };
 
-        if glfwGetKey(window, GLFW_KEY_SPACE) >= GLFW_PRESS {
+        if unsafe { glfwGetKey(window, GLFW_KEY_SPACE) >= GLFW_PRESS } {
             if this.jump_state {
                 if current < this.last_jump + 0.25 {
                     this.flying = !this.flying;
@@ -2743,12 +2778,12 @@ class Player {
         let placeable = this.PlaceableBlocks();
 
         for i in 0..placeable.Length() {
-            if i < 9 && glfwGetKey(window, GLFW_KEY_1 + i as i32) >= GLFW_PRESS {
+            if i < 9 && unsafe { glfwGetKey(window, GLFW_KEY_1 + i as i32) >= GLFW_PRESS } {
                 this.selected_block = placeable[i];
             }
         }
 
-        if glfwGetKey(window, GLFW_KEY_W) >= GLFW_PRESS {
+        if unsafe { glfwGetKey(window, GLFW_KEY_W) >= GLFW_PRESS } {
             if this.walk_state {
                 if current < this.last_walk + 0.25 {
                     this.target_speed = SPRINTING_SPEED;
@@ -2763,7 +2798,7 @@ class Player {
 
         let speed = sqrtf(powf(this.velocity.x, 2.0) + powf(this.velocity.z, 2.0));
 
-        if ((glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) >= GLFW_PRESS && speed > WALKING_SPEED / 3.0) || this.target_speed == SPRINTING_SPEED) && glfwGetKey(window, GLFW_KEY_W) >= GLFW_PRESS && glfwGetKey(window, GLFW_KEY_S) < GLFW_PRESS {
+        if unsafe { ((glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) >= GLFW_PRESS && speed > WALKING_SPEED / 3.0) || this.target_speed == SPRINTING_SPEED) && glfwGetKey(window, GLFW_KEY_W) >= GLFW_PRESS && glfwGetKey(window, GLFW_KEY_S) < GLFW_PRESS } {
             this.target_speed = SPRINTING_SPEED;
         } else {
             this.target_speed = WALKING_SPEED;
@@ -2780,32 +2815,32 @@ class Player {
         this.front.y = sinf(ToRadians(this.pitch as f32));
         this.front.z = sinf(ToRadians(this.yaw as f32)) * cosf(ToRadians(this.pitch as f32));
 
-        if glfwGetKey(window, GLFW_KEY_W) >= GLFW_PRESS {
+        if unsafe { glfwGetKey(window, GLFW_KEY_W) >= GLFW_PRESS } {
             this.acceleration += Vector3(cosf(ToRadians(this.yaw as f32)), 0.0, sinf(ToRadians(this.yaw as f32))) * multiplier;
         }
 
-        if glfwGetKey(window, GLFW_KEY_S) >= GLFW_PRESS {
+        if unsafe { glfwGetKey(window, GLFW_KEY_S) >= GLFW_PRESS } {
             this.acceleration -= Vector3(cosf(ToRadians(this.yaw as f32)), 0.0, sinf(ToRadians(this.yaw as f32))) * multiplier;
         }
 
-        if glfwGetKey(window, GLFW_KEY_A) >= GLFW_PRESS {
+        if unsafe { glfwGetKey(window, GLFW_KEY_A) >= GLFW_PRESS } {
             this.acceleration -= Cross(&this.front, Vector3(0.0, 1.0, 0.0)).Normalize() * multiplier;
         }
 
-        if glfwGetKey(window, GLFW_KEY_D) >= GLFW_PRESS {
+        if unsafe { glfwGetKey(window, GLFW_KEY_D) >= GLFW_PRESS } {
             this.acceleration += Cross(&this.front, Vector3(0.0, 1.0, 0.0)).Normalize() * multiplier;
         }
 
         if this.flying {
-            if glfwGetKey(window, GLFW_KEY_SPACE) >= GLFW_PRESS {
+            if unsafe { glfwGetKey(window, GLFW_KEY_SPACE) >= GLFW_PRESS } {
                 this.acceleration += Vector3(0.0, 1.0, 0.0) * multiplier;
             }
 
-            if glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) >= GLFW_PRESS {
+            if unsafe { glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) >= GLFW_PRESS } {
                 this.acceleration -= Vector3(0.0, 1.0, 0.0) * multiplier;
             }
         } else {
-            if glfwGetKey(window, GLFW_KEY_SPACE) >= GLFW_PRESS && this.grounded {
+            if unsafe { glfwGetKey(window, GLFW_KEY_SPACE) >= GLFW_PRESS } && this.grounded {
                 this.velocity.y += sqrtf(2.0 * 1.25 * 32.0);
             }
         }
@@ -2824,7 +2859,7 @@ class Player {
         this.velocity += this.acceleration * friction * (delta_time as f32);
         this.acceleration = Vector3(0.0, 0.0, 0.0);
 
-        if glfwGetKey(window, GLFW_KEY_TAB) >= GLFW_PRESS {
+        if unsafe { glfwGetKey(window, GLFW_KEY_TAB) >= GLFW_PRESS } {
             if this.no_clip_state {
                 this.no_clip = !this.no_clip;
                 this.no_clip_state = false;
@@ -2930,7 +2965,7 @@ class Player {
             this.velocity.z -= this.velocity.z * friction.z * (delta_time as f32);
         }
 
-        if glfwGetKey(window, GLFW_KEY_C) < GLFW_PRESS {
+        if unsafe { glfwGetKey(window, GLFW_KEY_C) < GLFW_PRESS } {
             this.target_fov = 90.0 + (if this.flying { 15.0 } else { 0.0 }) + (if this.target_speed == SPRINTING_SPEED { 25.0 } else { 0.0 });
         } else {
             this.target_fov = 30.0;
@@ -2940,15 +2975,15 @@ class Player {
     }
 }
 
-fn UpdateViewport(window: *mut GLFWwindow, width: i32, height: i32) {
+fn UpdateViewport(window: *GLFWwindow, width: i32, height: i32) {
     Logger::Info("Viewport updated, width: " + String::FromInteger(width as i64) + ", height: " + String::FromInteger(height as i64) + ".");
-    glViewport(0, 0, width, height);
+    unsafe { glViewport(0, 0, width, height); }
 }
 
-fn ScrollCallback(window: *mut GLFWwindow, x_offset: f64, y_offset: f64) {
+fn ScrollCallback(window: *GLFWwindow, x_offset: f64, y_offset: f64) {
     let player = unsafe { &mut *(glfwGetWindowUserPointer(window) as *mut Player) };
 
-    if player.flying && glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) >= GLFW_PRESS {
+    if player.flying && unsafe { glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) >= GLFW_PRESS } {
         player.flight_multiplier = fmaxf(2.0, fminf(10.0, player.flight_multiplier + y_offset as f32));
     } else if y_offset != 0.0 {
         player.SelectNext(if y_offset > 0.0 { -1 } else { 1 });
@@ -2956,25 +2991,30 @@ fn ScrollCallback(window: *mut GLFWwindow, x_offset: f64, y_offset: f64) {
 }
 
 fn Main(args: &mut Vector<String>) -> i32 {
-    glfwInit();
-    let window = glfwCreateWindow(1600, 900, "Zircraft", null, null);
-    glfwSetFramebufferSizeCallback(window, UpdateViewport);
-    glfwMakeContextCurrent(window);
-    // glfwSwapInterval(1);
+    unsafe { glfwInit(); }
+    let window = unsafe { glfwCreateWindow(1600, 900, "Zircraft", null, null) };
 
-    let dark_mode: u32 = 1;
-    DwmSetWindowAttribute(glfwGetWin32Window(window), DWMWINDOWATTRIBUTE::DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode, size_of(dark_mode) as u32);
+    unsafe {
+        glfwSetFramebufferSizeCallback(window, UpdateViewport);
+        glfwMakeContextCurrent(window);
+        // glfwSwapInterval(1);
 
-    unsafe { gladLoadGLLoader(glfwGetProcAddress as GLADloadproc); }
-    let version = unsafe { glGetString(GL_VERSION) as *i8 };
-    Logger::Info("OpenGL version: " + version.ToString() + ".");
+        let dark_mode: u32 = 1;
+        DwmSetWindowAttribute(glfwGetWin32Window(window), DWMWINDOWATTRIBUTE::DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode, size_of(dark_mode) as u32);
+
+        gladLoadGLLoader(glfwGetProcAddress as GLADloadproc);
+        let version = glGetString(GL_VERSION) as *i8;
+        Logger::Info("OpenGL version: " + FromC(version) + ".");
+    }
 
     let mut world = World();
     let mut player = Player(&mut world);
     player.Load();
 
-    glfwSetWindowUserPointer(window, &mut player);
-    glfwSetScrollCallback(window, ScrollCallback);
+    unsafe {
+        glfwSetWindowUserPointer(window, &mut player);
+        glfwSetScrollCallback(window, ScrollCallback);
+    }
 
     let mut shader = Shader("shaders/Default.vert", "shaders/Default.frag");
     let mut texture_manager = TextureManager(16, 16, 256);
@@ -2997,31 +3037,33 @@ fn Main(args: &mut Vector<String>) -> i32 {
     let mut reload_state = true;
     let mut fullscreen_state = true;
     let (mut windowed_x, mut windowed_y, mut windowed_width, mut windowed_height) = (0, 0, 1600, 900);
-    let mut last_time = glfwGetTime();
+    let mut last_time = unsafe { glfwGetTime() };
     let mut sun_angle = -M_PI_4;
-    glEnable(GL_DEPTH_TEST);
+    unsafe { glEnable(GL_DEPTH_TEST); }
 
     let day_tint = Vector3(0.4, 0.6, 1.0);
     let sunset_tint = Vector3(0.7, 0.4, 0.35);
     let night_tint = Vector3(0.05, 0.05, 0.15);
 
-    while glfwWindowShouldClose(window) == 0 {
-        glfwPollEvents();
+    while unsafe { glfwWindowShouldClose(window) == 0 } {
+        unsafe { glfwPollEvents(); }
 
-        let current_time = glfwGetTime();
+        let current_time = unsafe { glfwGetTime() };
         let delta_time = current_time - last_time;
         last_time = current_time;
 
-        if glfwGetKey(window, GLFW_KEY_F11) >= GLFW_PRESS {
+        if unsafe { glfwGetKey(window, GLFW_KEY_F11) >= GLFW_PRESS } {
             if fullscreen_state {
-                if glfwGetWindowMonitor(window) == null {
-                    glfwGetWindowPos(window, &mut windowed_x, &mut windowed_y);
-                    glfwGetWindowSize(window, &mut windowed_width, &mut windowed_height);
-                    let monitor = glfwGetPrimaryMonitor();
-                    let mode = unsafe { &*glfwGetVideoMode(monitor) };
-                    glfwSetWindowMonitor(window, monitor, 0, 0, mode.width, mode.height, mode.refreshRate);
-                } else {
-                    glfwSetWindowMonitor(window, null, windowed_x, windowed_y, windowed_width, windowed_height, 0);
+                unsafe {
+                    if glfwGetWindowMonitor(window) == null {
+                        glfwGetWindowPos(window, &mut windowed_x, &mut windowed_y);
+                        glfwGetWindowSize(window, &mut windowed_width, &mut windowed_height);
+                        let monitor = glfwGetPrimaryMonitor();
+                        let mode = &*glfwGetVideoMode(monitor);
+                        glfwSetWindowMonitor(window, monitor, 0, 0, mode.width, mode.height, mode.refreshRate);
+                    } else {
+                        glfwSetWindowMonitor(window, null, windowed_x, windowed_y, windowed_width, windowed_height, 0);
+                    }
                 }
 
                 player.ResetMouse();
@@ -3035,9 +3077,9 @@ fn Main(args: &mut Vector<String>) -> i32 {
         world.Update(delta_time, &player);
         sun_angle += delta_time * 0.1;
 
-        if glfwGetWindowAttrib(window, GLFW_ICONIFIED) == 0 {
+        if unsafe { glfwGetWindowAttrib(window, GLFW_ICONIFIED) == 0 } {
             let (mut width, mut height): (i32, i32) = undefined;
-            glfwGetWindowSize(window, &mut width, &mut height);
+            unsafe { glfwGetWindowSize(window, &mut width, &mut height); }
 
             // let mut view = Matrix4(1.0);
             // view *= Rotate(ToRadians(player.yaw as f32) + M_PI_2 as f32, Vector3(0.0, 1.0, 0.0));
@@ -3047,7 +3089,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
             let view = LookAt(&eye_translation, eye_translation + player.front.Normalize(), Vector3(0.0, 1.0, 0.0));
             let projection = Perspective(ToRadians(player.fov), (width as f32) / (height as f32), 0.1, 1000.0);
 
-            if glfwGetKey(window, GLFW_KEY_R) >= GLFW_PRESS {
+            if unsafe { glfwGetKey(window, GLFW_KEY_R) >= GLFW_PRESS } {
                 if reload_state {
                     shader.Reload();
                     reload_state = false;
@@ -3080,29 +3122,37 @@ fn Main(args: &mut Vector<String>) -> i32 {
             let brightness = fmaxf(0.15, sun_height);
             let fog_color = if underwater { Vector3(0.05, 0.18, 0.4) * brightness } else { skylight };
             let (fog_start, fog_end) = if underwater { (0.0f32, 24.0f32) } else { ((RENDER_DISTANCE as f32) * 16.0 - 48.0, (RENDER_DISTANCE as f32) * 16.0 - 16.0) };
-            glClearColor(fog_color.x, fog_color.y, fog_color.z, 1.0);
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-            shader.Bind();
-            glUniformMatrix4fv(shader.GetUniformLocation("view"), 1, 0, &view.values[0]);
-            glUniformMatrix4fv(shader.GetUniformLocation("projection"), 1, 0, &projection.values[0]);
-            glUniform3f(shader.GetUniformLocation("viewPosition"), eye_translation.x, eye_translation.y, eye_translation.z);
-            glUniform3f(shader.GetUniformLocation("fogColor"), fog_color.x, fog_color.y, fog_color.z);
-            glUniform1f(shader.GetUniformLocation("fogStart"), fog_start);
-            glUniform1f(shader.GetUniformLocation("fogEnd"), fog_end);
-            glUniform1f(shader.GetUniformLocation("sunHeight"), sun_height);
-            glUniform1i(shader.GetUniformLocation("albedoMap"), 0);
+
+            unsafe {
+                glClearColor(fog_color.x, fog_color.y, fog_color.z, 1.0);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                shader.Bind();
+                glUniformMatrix4fv(shader.GetUniformLocation("view"), 1, 0, &view.values[0]);
+                glUniformMatrix4fv(shader.GetUniformLocation("projection"), 1, 0, &projection.values[0]);
+                glUniform3f(shader.GetUniformLocation("viewPosition"), eye_translation.x, eye_translation.y, eye_translation.z);
+                glUniform3f(shader.GetUniformLocation("fogColor"), fog_color.x, fog_color.y, fog_color.z);
+                glUniform1f(shader.GetUniformLocation("fogStart"), fog_start);
+                glUniform1f(shader.GetUniformLocation("fogEnd"), fog_end);
+                glUniform1f(shader.GetUniformLocation("sunHeight"), sun_height);
+                glUniform1i(shader.GetUniformLocation("albedoMap"), 0);
+            }
+
             texture_manager.Bind(0);
             let frustum = Frustum(projection * view);
             world.Render(&frustum, false);
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            glDepthMask(GL_FALSE);
-            world.Render(&frustum, true);
-            glDepthMask(GL_TRUE);
-            shader.Unbind();
 
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            unsafe {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glDepthMask(GL_FALSE);
+                world.Render(&frustum, true);
+                glDepthMask(GL_TRUE);
+                shader.Unbind();
+
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            }
+
             let target = world.Raycast(eye_translation, player.front.Normalize(), REACH_DISTANCE);
 
             if target.hit {
@@ -3111,7 +3161,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
                 overlay.Draw(projection * view, GL_LINES);
             }
 
-            glDisable(GL_DEPTH_TEST);
+            unsafe { glDisable(GL_DEPTH_TEST); }
             overlay.Begin();
             let (center_x, center_y) = ((width as f32) / 2.0, (height as f32) / 2.0);
             overlay.Rectangle(center_x - 1.0, center_y - 9.0, 2.0, 18.0, -1.0, Vector4(1.0, 1.0, 1.0, 0.85));
@@ -3133,13 +3183,16 @@ fn Main(args: &mut Vector<String>) -> i32 {
             }
 
             overlay.Draw(Orthographic(0.0, width as f32, 0.0, height as f32, -1.0, 1.0), GL_TRIANGLES);
-            glEnable(GL_DEPTH_TEST);
-            glDisable(GL_BLEND);
-            texture_manager.Unbind(0);
-            glfwSwapBuffers(window);
+
+            unsafe {
+                glEnable(GL_DEPTH_TEST);
+                glDisable(GL_BLEND);
+                texture_manager.Unbind(0);
+                glfwSwapBuffers(window);
+            }
         }
 
-        let error = glGetError();
+        let error = unsafe { glGetError() };
 
         if error != 0 {
             Logger::Warning("OpenGL error code: " + String::FromInteger(error as u64) + ".");
@@ -3147,7 +3200,11 @@ fn Main(args: &mut Vector<String>) -> i32 {
     }
 
     player.Save();
-    glfwDestroyWindow(window);
-    glfwTerminate();
+
+    unsafe {
+        glfwDestroyWindow(window);
+        glfwTerminate();
+    }
+
     0
 }

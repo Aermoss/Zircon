@@ -1,0 +1,300 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::set::Set;
+use std::sys::HostUnsigned;
+
+pub enum ArchiveFormat: u8 {
+    GNU, COFF, Darwin
+}
+
+const SIGNATURE: &[u8] = b"!<arch>\n";
+const HEADER_LENGTH: usize = 60;
+const NAME_LENGTH: usize = 16;
+
+pub class ArchiveMember {
+    pub name: String,
+    pub data: Vector<u8>,
+    pub symbols: Vector<String>;
+
+    ArchiveMember(&mut this, name: String, data: Vector<u8>, symbols: Vector<String>) {
+        (this.name, this.data, this.symbols) = (name, data, symbols);
+    }
+}
+
+pub class ArchiveWriter {
+    format: ArchiveFormat,
+    members: Vector<ArchiveMember>,
+    symbols = Vector<(String, usize)>(),
+    offsets = Vector<usize>(),
+    names = Vector<u8>(),
+    output = Vector<u8>();
+
+    ArchiveWriter(&mut this, format: ArchiveFormat, members: Vector<ArchiveMember>) {
+        (this.format, this.members) = (format, members);
+    }
+
+    pub fn Write(&mut this) -> Vector<u8> {
+        this.CollectSymbols();
+        this.CollectNames();
+        this.PlaceMembers();
+        this.PutBytes(SIGNATURE);
+
+        match this.format {
+            ArchiveFormat::Darwin => { this.WriteDarwinIndex(); },
+            ArchiveFormat::GNU => { this.WriteIndex(); },
+            ArchiveFormat::COFF => {
+                this.WriteIndex();
+                this.WriteSortedIndex();
+            }
+        }
+
+        if !this.names.Empty() {
+            this.PutHeader("//", "", this.names.Length());
+            for i in 0..this.names.Length() { this.output.PushBack(this.names[i]); }
+            this.Pad(2, b'\n');
+        }
+
+        for i in 0..this.members.Length() { this.WriteMember(i); }
+        this.output.Copy()
+    }
+
+    fn CollectSymbols(&mut this) {
+        let mut known = Set<String>();
+
+        for i in 0..this.members.Length() {
+            for symbol in this.members[i].symbols {
+                if this.format == ArchiveFormat::COFF && known.Contains(symbol) { continue; }
+                known.Insert(symbol.Copy());
+                this.symbols.PushBack((symbol.Copy(), i));
+            }
+        }
+    }
+
+    fn CollectNames(&mut this) {
+        if this.format == ArchiveFormat::Darwin { return; }
+
+        for i in 0..this.members.Length() {
+            let name = this.members[i].name.Copy();
+            if name.Length() < NAME_LENGTH { continue; }
+            this.members[i].name = "/" + this.names.Length().ToString();
+            for byte in name.AsBytes() { this.names.PushBack(*byte); }
+
+            if this.format == ArchiveFormat::COFF {
+                this.names.PushBack(0);
+            } else {
+                this.names.PushBack(b'/');
+                this.names.PushBack(b'\n');
+            }
+        }
+    }
+
+    fn PlaceMembers(&mut this) {
+        let mut position = SIGNATURE.Length() + HEADER_LENGTH + this.IndexLength();
+        if this.format == ArchiveFormat::COFF { position += HEADER_LENGTH + this.SortedIndexLength(); }
+        if !this.names.Empty() { position += HEADER_LENGTH + this.Align(this.names.Length(), 2); }
+
+        for member in this.members {
+            this.offsets.PushBack(position);
+            position += HEADER_LENGTH;
+
+            if this.format == ArchiveFormat::Darwin {
+                position = this.Align(position + member.name.Length(), 8) + this.Align(member.data.Length(), 8);
+            } else {
+                position = this.Align(position + member.data.Length(), 2);
+            }
+        }
+    }
+
+    fn TextLength(&this) -> usize {
+        let mut length: usize = 0;
+        for symbol in this.symbols { length += symbol.0.Length() + 1; }
+        length
+    }
+
+    fn IndexLength(&this) -> usize {
+        if this.format != ArchiveFormat::Darwin { return this.Align(4 + this.symbols.Length() * 4 + this.TextLength(), 2); }
+        this.DarwinNameLength("__.SYMDEF", SIGNATURE.Length()) + this.Align(8 + this.symbols.Length() * 8 + this.TextLength(), 8)
+    }
+
+    fn SortedIndexLength(&this) -> usize {
+        this.Align(8 + this.members.Length() * 4 + this.symbols.Length() * 2 + this.TextLength(), 2)
+    }
+
+    fn WriteIndex(&mut this) {
+        this.PutHeader("/", "0", this.IndexLength());
+        this.PutBig(this.symbols.Length());
+        for i in 0..this.symbols.Length() { this.PutBig(this.offsets[this.symbols[i].1]); }
+        this.PutSymbolNames();
+        this.Pad(2, 0);
+    }
+
+    fn WriteSortedIndex(&mut this) {
+        this.symbols.Sort();
+        this.PutHeader("/", "0", this.SortedIndexLength());
+        this.PutLittle(this.offsets.Length(), 4);
+        for i in 0..this.offsets.Length() { this.PutLittle(this.offsets[i], 4); }
+        this.PutLittle(this.symbols.Length(), 4);
+        for i in 0..this.symbols.Length() { this.PutLittle(this.symbols[i].1 + 1, 2); }
+        this.PutSymbolNames();
+        this.Pad(2, 0);
+    }
+
+    fn WriteDarwinIndex(&mut this) {
+        let text_length = this.Align(8 + this.symbols.Length() * 8 + this.TextLength(), 8) - 8 - this.symbols.Length() * 8;
+        this.PutDarwinHeader(&"__.SYMDEF".ToString(), "0", 8 + this.symbols.Length() * 8 + text_length);
+        this.PutLittle(this.symbols.Length() * 8, 4);
+        let mut position: usize = 0;
+
+        for i in 0..this.symbols.Length() {
+            this.PutLittle(position, 4);
+            this.PutLittle(this.offsets[this.symbols[i].1], 4);
+            position += this.symbols[i].0.Length() + 1;
+        }
+
+        this.PutLittle(text_length, 4);
+        this.PutSymbolNames();
+        this.Pad(8, 0);
+    }
+
+    fn WriteMember(&mut this, index: usize) {
+        let (name, length) = (this.members[index].name.Copy(), this.members[index].data.Length());
+
+        if this.format == ArchiveFormat::Darwin {
+            this.PutDarwinHeader(&name, "644", this.Align(length, 8));
+        } else {
+            this.PutHeader(if name.StartsWith("/") { name } else { name + "/" }, "644", length);
+        }
+
+        for i in 0..length { this.output.PushBack(this.members[index].data[i]); }
+        this.Pad(if this.format == ArchiveFormat::Darwin { 8 } else { 2 }, b'\n');
+    }
+
+    fn DarwinNameLength(&this, name: &str, position: usize) -> usize {
+        let start = position + HEADER_LENGTH;
+        this.Align(start + name.Length(), 8) - start
+    }
+
+    fn PutDarwinHeader(&mut this, name: &String, mode: &str, length: usize) {
+        let name_length = this.DarwinNameLength(name, this.output.Length());
+        this.PutHeader("#1/" + name_length.ToString(), mode, name_length + length);
+        this.PutBytes(name.AsBytes());
+        this.Pad(8, 0);
+    }
+
+    fn PutHeader(&mut this, name: &str, mode: &str, length: usize) {
+        let owner = if mode.Empty() { "" } else { "0" };
+        this.PutField(name, NAME_LENGTH);
+        this.PutField(owner, 12);
+        this.PutField(owner, 6);
+        this.PutField(owner, 6);
+        this.PutField(mode, 8);
+        this.PutField(length.ToString(), 10);
+        this.PutBytes(b"`\n");
+    }
+
+    fn PutField(&mut this, text: &str, width: usize) {
+        this.PutBytes(text.AsBytes());
+        for _ in text.Length()..width { this.output.PushBack(b' '); }
+    }
+
+    fn PutSymbolNames(&mut this) {
+        for i in 0..this.symbols.Length() {
+            let name = this.symbols[i].0.Copy();
+            this.PutBytes(name.AsBytes());
+            this.output.PushBack(0);
+        }
+    }
+
+    fn PutBytes(&mut this, bytes: &[u8]) {
+        for byte in bytes { this.output.PushBack(*byte); }
+    }
+
+    fn PutBig(&mut this, value: usize) {
+        for shift in [24usize, 16, 8, 0] { this.output.PushBack((value >> *shift) as u8); }
+    }
+
+    fn PutLittle(&mut this, value: usize, size: usize) {
+        for i in 0..size { this.output.PushBack((value >> (i * 8)) as u8); }
+    }
+
+    fn Align(&this, value: usize, alignment: usize) -> usize {
+        (value + alignment - 1) / alignment * alignment
+    }
+
+    fn Pad(&mut this, alignment: usize, byte: u8) {
+        while this.output.Length() % alignment != 0 { this.output.PushBack(byte); }
+    }
+}
+
+pub class ArchiveReader {
+    bytes: Vector<u8>,
+    names: &[u8] = b"",
+    position: usize;
+
+    ArchiveReader(&mut this, bytes: Vector<u8>) {
+        (this.bytes, this.position) = (bytes, SIGNATURE.Length());
+    }
+
+    pub fn Valid(&this) -> bool {
+        this.bytes.Length() >= SIGNATURE.Length() && this.bytes.AsSlice()[..SIGNATURE.Length()] == SIGNATURE
+    }
+
+    pub fn Finished(&this) -> bool {
+        this.position == this.bytes.Length()
+    }
+
+    pub fn Next(&mut this) -> Option<(&[u8], &[u8])> {
+        let rest = this.bytes.AsSlice()[this.position..];
+        if rest.Length() < HEADER_LENGTH || rest[58..HEADER_LENGTH] != b"`\n" { return None; }
+        let length = this.Field(rest[48..58])? as usize;
+        if length > rest.Length() - HEADER_LENGTH { return None; }
+        let mut name = this.Trim(rest[..NAME_LENGTH]);
+        let mut data = rest[HEADER_LENGTH..HEADER_LENGTH + length];
+
+        if name.Length() > 3 && name[..3] == b"#1/" {
+            let name_length = this.Field(name[3..])? as usize;
+            if name_length > length { return None; }
+            (name, data) = (data[..name_length], data[name_length..]);
+            while name.Length() != 0 && name[name.Length() - 1] == 0 { name = name[..name.Length() - 1]; }
+        } else if name == b"//" {
+            this.names = data;
+        } else if name.Length() > 1 && name[0] == b'/' {
+            name = this.LongName(this.Field(name[1..])? as usize)?;
+        } else if name.Length() > 1 && name[name.Length() - 1] == b'/' {
+            name = name[..name.Length() - 1];
+        }
+
+        this.position += HEADER_LENGTH + length + (length & 1);
+        if this.position > this.bytes.Length() { return None; }
+        Some((name, data))
+    }
+
+    fn LongName(&this, start: usize) -> Option<&[u8]> {
+        let mut end = start;
+        while end < this.names.Length() && this.names[end] != 0 && this.names[end] != b'/' { end += 1; }
+        if end >= this.names.Length() { None } else { Some(this.names[start..end]) }
+    }
+
+    fn Trim(&this, mut field: &[u8]) -> &[u8] {
+        while field.Length() != 0 && field[field.Length() - 1] == b' ' { field = field[..field.Length() - 1]; }
+        field
+    }
+
+    fn Field(&this, field: &[u8]) -> Option<HostUnsigned> {
+        String::FromBytes(this.Trim(field)).ToUnsignedInteger()
+    }
+}

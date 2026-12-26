@@ -14,144 +14,68 @@
  * limitations under the License.
  */
 
-#[include "std/io", "std/file", "std/time", "std/std", "src/Lexer.zir", "src/Preprocessor.zir", "src/Parser.zir", "src/Target.zir",
-    "src/HIRLowerer.zir", "src/MIRLowerer.zir", "src/MIRPasses.zir", "src/LIRLowerer.zir", "src/LIRAllocator.zir", "src/SvarogEmitter.zir", "src/Logger.zir" : *]
+use std::file::*;
+use std::io::WriteLine;
+use std::path::Path;
+use std::proc::Command;
+use std::set::Set;
+use std::sys::HostSigned;
+use std::time::Instant;
+use src::HIR::HIRModule;
+use src::HIRLowerer::HIRLowerer;
+use src::LIRAllocator::LIRAllocator;
+use src::LIRLowerer::LIRLowerer;
+use src::Loader::Loader;
+use src::Logger::{LogSeverity, Logger};
+use src::MIRLowerer::MIRLowerer;
+use src::MIRPasses::{MIRPassKind, MIRPassManager};
+use src::Module::LibraryUse;
+use src::Parser::Parser;
+use src::SvarogEmitter::SvarogEmitter;
+use src::Target::{Target, TargetBackend};
+
+#[if !SVAROG && !TRIGLAV]
+use std::ptr::Shared;
+use std::thrd::Thread;
+#[endif]
 
 #[if !SVAROG]
-#[include "vendor/llvm-c/Core.zir", "vendor/llvm-c/IRReader.zir", "vendor/llvm-c/BitReader.zir", "vendor/llvm-c/BitWriter.zir", "vendor/llvm-c/Transforms/PassBuilder.zir", "src/LLVMLowerer.zir", "src/Assembler.zir" : *]
+use std::str::FromC;
+use std::sys::Exit;
+use src::Assembler::Assembler;
+use src::LLVMLowerer::LLVMLowerer;
+use src::Package::Package;
+use vendor::llvm_c::Analysis::*;
+use vendor::llvm_c::BitReader::*;
+use vendor::llvm_c::BitWriter::*;
+use vendor::llvm_c::Core::*;
+use vendor::llvm_c::IRReader::*;
+use vendor::llvm_c::Target::*;
+use vendor::llvm_c::TargetMachine::*;
 #[endif]
 
-#[if WINDOWS]
-const INFINITE: u32 = 0xFFFFFFFF;
-
-class STARTUPINFOA {
-    pub cb: u32,
-    pub lpReserved: *mut i8,
-    pub lpDesktop: *mut i8,
-    pub lpTitle: *mut i8,
-    pub dwX: u32,
-    pub dwY: u32,
-    pub dwXSize: u32,
-    pub dwYSize: u32,
-    pub dwXCountChars: u32,
-    pub dwYCountChars: u32,
-    pub dwFillAttribute: u32,
-    pub dwFlags: u32,
-    pub wShowWindow: u16,
-    pub cbReserved2: u16,
-    pub lpReserved2: *mut u8,
-    pub hStdInput: *mut void,
-    pub hStdOutput: *mut void,
-    pub hStdError: *mut void
-}
-
-type LPSTARTUPINFOA = *mut STARTUPINFOA;
-
-class PROCESS_INFORMATION {
-    pub hProcess: *mut void,
-    pub hThread: *mut void,
-    pub dwProcessId: u32,
-    pub dwThreadId: u32
-}
-
-type LPPROCESS_INFORMATION = *mut PROCESS_INFORMATION;
-#[elif !TRIGLAV]
-class _SHArgs {
-    pub sh: *i8,
-    pub flag: *i8,
-    pub cmd: *i8,
-    pub end: *i8
-}
-#[endif]
-
-#[if !TRIGLAV]
-extern "C" {
-#[if WINDOWS]
-    fn CreateProcessA(lpApplicationName: *i8, lpCommandLine: *i8, lpProcessAttributes: *mut void, lpThreadAttributes: *mut void, bInheritHandles: i32, dwCreationFlags: u32, lpEnvironment: *mut void, lpCurrentDirectory: *i8, lpStartupInfo: LPSTARTUPINFOA, lpProcessInformation: LPPROCESS_INFORMATION) -> i32;
-    fn WaitForSingleObject(hHandle: *mut void, dwMilliseconds: u32) -> u32;
-    fn GetExitCodeProcess(hProcess: *mut void, lpExitCode: *mut u32) -> i32;
-#[else]
-    fn fork() -> i32;
-    fn execv(path: *i8, argv: **i8) -> i32;
-    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
-#[endif]
-}
-#[endif]
-
-fn ProgramName(command: *i8) -> String {
-    let line = String(command);
-    let quoted = line.StartsWith('"');
-    let rest = if quoted { line.SubString(1) } else { line };
-
-    match rest.Find(if quoted { '"' } else { ' ' }) {
-        Option<usize>::Some(index) => rest.SubString(0, index),
-        Option<usize>::None => rest
+fn Execute(command: &Command) -> Option<i32> {
+    match command.Run() {
+        Ok(code) => Some(code),
+        Err(error) => {
+            Logger::Log("Failed to run '" + command.ToString() + "': " + error.ToString() + ".", LogSeverity::Error);
+            None
+        }
     }
 }
 
-fn Execute(command: *i8) -> HostUnsigned {
-#[if TRIGLAV]
-    let path = ProgramName(command);
-    let mut status = 0;
-    let error = TriglavExecute(path.Data(), command, &mut status);
-
-    if error != 0 {
-        let reason = match error {
-            20 => "it crashed".ToString(),
-            21 => "it was killed".ToString(),
-            _ => TriglavError(error).ToString()
-        };
-
-        WriteLine("\x1b[31mFailed to create process: " + reason + ".\x1b[0m");
-        return 1;
-    }
-
-    status as HostUnsigned
-#[elif WINDOWS]
-    let mut startup_info: STARTUPINFOA = undefined;
-    unsafe { memset(&mut startup_info, 0, size_of(startup_info)); }
-    startup_info.cb = size_of(startup_info) as u32;
-    let mut process_info: PROCESS_INFORMATION = undefined;
-
-    if CreateProcessA(null, command, null, null, 0, 0, null, null, &mut startup_info, &mut process_info) == 0 {
-        WriteLine("\x1b[31mFailed to create process: " + String::FromInteger(GetLastError() as u64) + ".\x1b[0m");
-        Exit(1);
-    }
-
-    let mut exit_code: u32 = 0;
-    WaitForSingleObject(process_info.hProcess, INFINITE);
-
-    if GetExitCodeProcess(process_info.hProcess, &mut exit_code) == 0 {
-        WriteLine("\x1b[31mFailed to get process exit code: " + String::FromInteger(GetLastError() as u64) + ".\x1b[0m");
-    }
-
-    CloseHandle(process_info.hProcess);
-    CloseHandle(process_info.hThread);
-    exit_code as HostUnsigned
-#[else]
-    let mut shargs: _SHArgs = undefined;
-    shargs.sh = "/bin/sh";
-    shargs.flag = "-c";
-    shargs.cmd = command;
-    shargs.end = null;
-    let pid = fork();
-
-    if pid == 0 {
-        unsafe { execv(shargs.sh, &shargs as **i8); }
-        Exit(1);
-    }
-
-    let mut status = 0;
-    waitpid(pid, &mut status, 0);
-    ((status >> 8) & 0xFF) as HostUnsigned
-#[endif]
+fn RunTool(command: &Command, action: &str, verbose: bool) -> bool {
+    if verbose { Logger::Log(action + ": " + command.ToString(), LogSeverity::Info); }
+    let Some(code) = Execute(command) else { return false; };
+    if code != 0 { Logger::Log(action + " failed with exit code " + String::FromInteger(code as HostSigned) + ".", LogSeverity::Error); }
+    code == 0
 }
 
 #[if WINDOWS]
 fn ListFolderOrExit(path: &String, what: &String) -> Vector<FolderEntry> {
     match ListFolder(path) {
-        Result<Vector<FolderEntry>, IOError>::Ok(entries) => entries.Copy(),
-        Result<Vector<FolderEntry>, IOError>::Err(_) => {
+        Ok(entries) => entries.Copy(),
+        Err(_) => {
             WriteLine("\x1b[31mFailed to find " + what + " path.\x1b[0m");
             Exit(1)
         }
@@ -173,7 +97,7 @@ fn NewestVersionFolder(path: &String, count: usize, what: &String) -> String {
     let mut newest_version = Vector<u64>();
 
     for entry in ListFolderOrExit(path, what) {
-        if entry.kind != EntryKind::Folder {
+        if entry.kind == EntryKind::File {
             continue;
         }
 
@@ -181,11 +105,7 @@ fn NewestVersionFolder(path: &String, count: usize, what: &String) -> String {
         let parts = entry.name.Split('.');
 
         for part in parts {
-            let number = part.ToUnsignedInteger();
-
-            if number.IsSome() {
-                version.PushBack(number.Unwrap());
-            }
+            if let Some(number) = part.ToUnsignedInteger() { version.PushBack(number); }
         }
 
         if parts.Length() == count && version.Length() == count && (newest.Empty() || IsNewerVersion(&version, &newest_version)) {
@@ -199,7 +119,7 @@ fn NewestVersionFolder(path: &String, count: usize, what: &String) -> String {
         Exit(1);
     }
 
-    JoinPath(path, &newest)
+    Path(path).Join(&newest).ToString()
 }
 
 fn GetWindowsSDKPath() -> String {
@@ -215,7 +135,7 @@ fn GetMSVCPath() -> String {
     for entry in ListFolderOrExit(&root, &what) {
         let number = entry.name.ToInteger();
 
-        if entry.kind != EntryKind::Folder || number.IsNone() {
+        if entry.kind == EntryKind::File || number.IsNone() {
             continue;
         }
 
@@ -237,13 +157,13 @@ fn GetMSVCPath() -> String {
         Exit(1);
     }
 
-    let installation = JoinPath(&root, &newest);
+    let installation = Path(&root).Join(&newest);
 
-    for entry in ListFolderOrExit(&installation, &what) {
-        let path = JoinPath(JoinPath(&installation, &entry.name), "VC\\Tools\\MSVC".ToString());
+    for entry in ListFolderOrExit(installation.Text(), &what) {
+        let path = installation.Join(&entry.name).Join("VC\\Tools\\MSVC");
 
-        if entry.kind == EntryKind::Folder && FolderExists(&path) {
-            return NewestVersionFolder(&path, 3, "MSVC".ToString());
+        if FolderExists(&path) {
+            return NewestVersionFolder(path.Text(), 3, "MSVC".ToString());
         }
     }
 
@@ -253,16 +173,16 @@ fn GetMSVCPath() -> String {
 #[endif]
 
 fn WriteOutput(path: &String, content: &String) {
-    if let Result<(), IOError>::Err(error) = File::WriteText(path, content) {
+    if let Err(error) = File::WriteText(path, content) {
         Logger::Log(path, "Failed to write file: " + error.ToString() + ".", LogSeverity::Error);
     }
 }
 
 fn PrintVersion() {
 #[if SVAROG]
-    WriteLine("Zircon 10.0 \"Rutile\" (svarog-unknown-triglav)");
+    WriteLine("Zircon 11.0 \"Caldera\" (svarog-unknown-triglav)");
 #[else]
-    WriteLine("Zircon 10.0 \"Rutile\" (" + LLVMGetDefaultTargetTriple().ToString() + ')');
+    WriteLine("Zircon 11.0 \"Caldera\" (" + unsafe { FromC(LLVMGetDefaultTargetTriple()) } + ')');
 #[endif]
     WriteLine("Copyright (c) 2025-2026 Yusuf Rençber.");
     WriteLine("Licensed under the Apache License, Version 2.0.");
@@ -282,6 +202,7 @@ fn PrintUsage(executable: &String) {
     WriteLine("  -g                       Enable debug information");
     WriteLine("  -c                       Only run preprocess, compile, and assemble steps");
     WriteLine("  -S                       Only run preprocess and compilation steps");
+    WriteLine("  -package <name>          Compile a library package, such as 'std', ahead of time");
     WriteLine("  -emit-hir                Emit HIR (High-level intermediate representation)");
     WriteLine("  -emit-mir                Emit MIR (Mid-level intermediate representation)");
     WriteLine("  -emit-lir                Emit LIR (Low-level intermediate representation)");
@@ -303,7 +224,7 @@ fn PrintUsage(executable: &String) {
 
 #[if !SVAROG]
 fn FatalErrorHandler(reason: *i8) {
-    Logger::Log("LLVM", reason, LogSeverity::Fatal);
+    Logger::Log("LLVM", unsafe { FromC(reason) }, LogSeverity::Fatal);
 }
 #[endif]
 
@@ -317,8 +238,31 @@ fn FormatElapsedSeconds(start: &Instant) -> String {
 #[endif]
 }
 
+#[if !SVAROG && !TRIGLAV]
+const COMPILER_STACK_SIZE: usize = 512 * 1024 * 1024;
+
 fn Main(args: &mut Vector<String>) -> i32 {
-    let (_, executable) = SplitPath(args[0].Copy());
+    let arguments = args.Copy();
+    let result = Shared<i32>(1);
+    let output = result.Copy();
+    let mut compiler = Thread::Spawn(move || { **output = Compile(&arguments); }, COMPILER_STACK_SIZE);
+
+    if !compiler.Started() {
+        WriteLine("\x1b[31mFailed to start the compiler thread.\x1b[0m");
+        return 1;
+    }
+
+    compiler.Join();
+    **result
+}
+#[else]
+fn Main(args: &mut Vector<String>) -> i32 {
+    Compile(args)
+}
+#[endif]
+
+fn Compile(args: &Vector<String>) -> i32 {
+    let executable = Path(&args[0]).FileName();
     let _logger = Logger(&executable);
 
     if args.Length() < 2 {
@@ -327,20 +271,22 @@ fn Main(args: &mut Vector<String>) -> i32 {
     }
 
 #[if !SVAROG]
-    LLVMEnablePrettyStackTrace();
-    LLVMInstallFatalErrorHandler(FatalErrorHandler);
+    unsafe {
+        LLVMEnablePrettyStackTrace();
+        LLVMInstallFatalErrorHandler(FatalErrorHandler);
 
-    LLVMInitializeX86TargetInfo();
-    LLVMInitializeX86Target();
-    LLVMInitializeX86TargetMC();
-    LLVMInitializeX86AsmPrinter();
-    LLVMInitializeX86AsmParser();
+        LLVMInitializeX86TargetInfo();
+        LLVMInitializeX86Target();
+        LLVMInitializeX86TargetMC();
+        LLVMInitializeX86AsmPrinter();
+        LLVMInitializeX86AsmParser();
 
-    LLVMInitializeAArch64TargetInfo();
-    LLVMInitializeAArch64Target();
-    LLVMInitializeAArch64TargetMC();
-    LLVMInitializeAArch64AsmPrinter();
-    LLVMInitializeAArch64AsmParser();
+        LLVMInitializeAArch64TargetInfo();
+        LLVMInitializeAArch64Target();
+        LLVMInitializeAArch64TargetMC();
+        LLVMInitializeAArch64AsmPrinter();
+        LLVMInitializeAArch64AsmParser();
+    }
 #[endif]
 
     let (mut input_files, mut output_file) = (Vector<String>(), String());
@@ -351,18 +297,14 @@ fn Main(args: &mut Vector<String>) -> i32 {
 #[if SVAROG]
     include_paths.PushBack("/include".ToString());
 #[else]
-    let root = SplitPath(SplitPath(ExecutablePath().Unwrap()).0.Copy()).0.Copy();
-
-    if !root.Empty() {
-        include_paths.PushBack(JoinPath(&root, "include".ToString()));
-    }
+    include_paths.PushBack(ExecutablePath().Unwrap().Parent().Parent().Join("include").ToString());
 #[endif]
 
     let mut features = String();
 #[if SVAROG]
     let mut triple = "svarog-unknown-triglav".ToString();
 #[else]
-    let mut triple = LLVMGetDefaultTargetTriple().ToString();
+    let mut triple = unsafe { FromC(LLVMGetDefaultTargetTriple()) }.ToString();
     let mut opt_level = LLVMCodeGenOptLevel::LLVMCodeGenLevelNone;
 #[endif]
     let (mut arch, mut code_model) = ("generic".ToString(), "default".ToString());
@@ -370,186 +312,202 @@ fn Main(args: &mut Vector<String>) -> i32 {
     let (mut emit_object, mut emit_asm, mut emit_llvm, mut emit_bc) = (false, false, false, false);
     let (mut run, mut debug, mut verbose, mut check) = (false, false, false, false);
     let (mut freestanding, mut no_red_zone) = (false, false);
-    let mut contents = String();
+    let (mut contents, mut package_name) = (String(), String());
     let mut i: usize = 1;
 
     while i < args.Length() {
         let &arg = args[i];
 
-        if arg == "--help" || arg == "-h" {
-            PrintUsage(&executable);
-            return 0;
-        } else if arg == "--version" {
-            PrintVersion();
-            return 0;
-        } else if arg == "-v" || arg == "--verbose" {
-            verbose = true;
-        } else if arg == "-check" || arg == "-fsyntax-only" {
-            check = true;
-        } else if arg == "--contents" {
-            i += 1;
-
-            if i < args.Length() {
-                contents = args[i].Copy();
-            } else {
-                Logger::Log("Missing argument to '--contents'.", LogSeverity::Error);
-                return 1;
-            }
-        } else if arg == "-g" || arg == "--debug" {
-            debug = true;
-        } else if arg == "-c" {
-            emit_object = true;
-        } else if arg == "-S" {
-            emit_asm = true;
-        } else if arg == "-emit-hir" {
-            emit_hir = true;
-        } else if arg == "-emit-mir" {
-            emit_mir = true;
-        } else if arg == "-emit-lir" {
-            emit_lir = true;
-        } else if arg == "-emit-llvm" {
-            emit_llvm = true;
-        } else if arg == "-emit-bc" {
-            emit_bc = true;
-        } else if arg == "-ffreestanding" {
-            freestanding = true;
-        } else if arg == "-mno-red-zone" {
-            no_red_zone = true;
-        } else if arg == "-mgeneral-regs-only" {
-            if !features.Empty() { features += ","; }
-            features += "+nofp,+nosimd";
-
-            if triple.Contains("aarch64") || triple.Contains("arm64") {
-                features += ",+fixed-x18";
-            }
-        } else if arg == "-r" || arg == "--run" {
-            run = true;
-        } else if arg == "-O0" {
-#[if !SVAROG]
-            opt_level = LLVMCodeGenOptLevel::LLVMCodeGenLevelNone;
-#[endif]
-        } else if arg == "-O1" {
-#[if !SVAROG]
-            opt_level = LLVMCodeGenOptLevel::LLVMCodeGenLevelLess;
-#[endif]
-        } else if arg == "-O2" || arg == "-O" {
-#[if !SVAROG]
-            opt_level = LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault;
-#[endif]
-        } else if arg == "-O3" {
-#[if !SVAROG]
-            opt_level = LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive;
-#[endif]
-        } else if arg == "-o" {
-            i += 1;
-
-            if i < args.Length() {
-                output_file = args[i].Copy();
-            } else {
-                Logger::Log("Missing argument to '-o'.", LogSeverity::Error);
-                return 1;
-            }
-        } else if arg.StartsWith("-I") {
-            let mut path = arg.SubString(2);
-
-            if path.Empty() {
+        match arg {
+            "--help" | "-h" => {
+                PrintUsage(&executable);
+                return 0;
+            },
+            "--version" => {
+                PrintVersion();
+                return 0;
+            },
+            "-v" | "--verbose" => { verbose = true; },
+            "-check" | "-fsyntax-only" => { check = true; },
+            "--contents" => {
                 i += 1;
 
                 if i < args.Length() {
-                    path = args[i].Copy();
+                    contents = args[i].Copy();
                 } else {
-                    Logger::Log("Missing argument to '-I'.", LogSeverity::Error);
+                    Logger::Log("Missing argument to '--contents'.", LogSeverity::Error);
                     return 1;
                 }
-            }
-
-            include_paths.PushBack(path);
-        } else if arg.StartsWith("-L") {
-            let mut path = arg.SubString(2);
-
-            if path.Empty() {
+            },
+            "-package" => {
                 i += 1;
 
                 if i < args.Length() {
-                    path = args[i].Copy();
+                    package_name = args[i].Copy();
                 } else {
-                    Logger::Log("Missing argument to '-L'.", LogSeverity::Error);
+                    Logger::Log("Missing argument to '-package'.", LogSeverity::Error);
                     return 1;
                 }
-            }
+            },
+            "-g" | "--debug" => { debug = true; },
+            "-c" => { emit_object = true; },
+            "-S" => { emit_asm = true; },
+            "-emit-hir" => { emit_hir = true; },
+            "-emit-mir" => { emit_mir = true; },
+            "-emit-lir" => { emit_lir = true; },
+            "-emit-llvm" => { emit_llvm = true; },
+            "-emit-bc" => { emit_bc = true; },
+            "-ffreestanding" => { freestanding = true; },
+            "-mno-red-zone" => { no_red_zone = true; },
+            "-mgeneral-regs-only" => {
+                if !features.Empty() { features += ","; }
+                features += "+nofp,+nosimd";
 
-            lib_paths.PushBack(path);
-        } else if arg.StartsWith("-l") {
-            let mut name = arg.SubString(2);
-
-            if name.Empty() {
+                if triple.Contains("aarch64") || triple.Contains("arm64") {
+                    features += ",+fixed-x18";
+                }
+            },
+            "-r" | "--run" => { run = true; },
+            "-O0" => {
+#[if !SVAROG]
+                opt_level = LLVMCodeGenOptLevel::LLVMCodeGenLevelNone;
+#[endif]
+            },
+            "-O1" => {
+#[if !SVAROG]
+                opt_level = LLVMCodeGenOptLevel::LLVMCodeGenLevelLess;
+#[endif]
+            },
+            "-O2" | "-O" => {
+#[if !SVAROG]
+                opt_level = LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault;
+#[endif]
+            },
+            "-O3" => {
+#[if !SVAROG]
+                opt_level = LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive;
+#[endif]
+            },
+            "-o" => {
                 i += 1;
 
                 if i < args.Length() {
-                    name = args[i].Copy();
+                    output_file = args[i].Copy();
                 } else {
-                    Logger::Log("Missing argument to '-l'.", LogSeverity::Error);
+                    Logger::Log("Missing argument to '-o'.", LogSeverity::Error);
                     return 1;
                 }
-            }
+            },
+            _ if arg.StartsWith("-I") => {
+                let mut path = arg.SubString(2);
 
-            libs.PushBack(name);
-        } else if arg.StartsWith("-D") {
-            let mut define = arg.SubString(2);
+                if path.Empty() {
+                    i += 1;
 
-            if define.Empty() {
+                    if i < args.Length() {
+                        path = args[i].Copy();
+                    } else {
+                        Logger::Log("Missing argument to '-I'.", LogSeverity::Error);
+                        return 1;
+                    }
+                }
+
+                include_paths.PushBack(path);
+            },
+            _ if arg.StartsWith("-L") => {
+                let mut path = arg.SubString(2);
+
+                if path.Empty() {
+                    i += 1;
+
+                    if i < args.Length() {
+                        path = args[i].Copy();
+                    } else {
+                        Logger::Log("Missing argument to '-L'.", LogSeverity::Error);
+                        return 1;
+                    }
+                }
+
+                lib_paths.PushBack(path);
+            },
+            _ if arg.StartsWith("-l") => {
+                let mut name = arg.SubString(2);
+
+                if name.Empty() {
+                    i += 1;
+
+                    if i < args.Length() {
+                        name = args[i].Copy();
+                    } else {
+                        Logger::Log("Missing argument to '-l'.", LogSeverity::Error);
+                        return 1;
+                    }
+                }
+
+                libs.PushBack(name);
+            },
+            _ if arg.StartsWith("-D") => {
+                let mut define = arg.SubString(2);
+
+                if define.Empty() {
+                    i += 1;
+
+                    if i < args.Length() {
+                        define = args[i].Copy();
+                    } else {
+                        Logger::Log("Missing argument to '-D'.", LogSeverity::Error);
+                        return 1;
+                    }
+                }
+
+                defines.Insert(define);
+            },
+            "-target" => {
                 i += 1;
 
                 if i < args.Length() {
-                    define = args[i].Copy();
+                    triple = args[i].Copy();
                 } else {
-                    Logger::Log("Missing argument to '-D'.", LogSeverity::Error);
+                    Logger::Log("Missing argument to '-target'.", LogSeverity::Error);
                     return 1;
                 }
-            }
+            },
+            "-march" => {
+                i += 1;
 
-            defines.Insert(define);
-        } else if arg == "-target" {
-            i += 1;
+                if i < args.Length() {
+                    arch = args[i].Copy();
+                } else {
+                    Logger::Log("Missing argument to '-march'.", LogSeverity::Error);
+                    return 1;
+                }
+            },
+            "-mcmodel" => {
+                i += 1;
 
-            if i < args.Length() {
-                triple = args[i].Copy();
-            } else {
-                Logger::Log("Missing argument to '-target'.", LogSeverity::Error);
+                if i < args.Length() {
+                    code_model = args[i].Copy();
+                } else {
+                    Logger::Log("Missing argument to '-mcmodel'.", LogSeverity::Error);
+                    return 1;
+                }
+            },
+            _ if arg.StartsWith('-') => {
+                Logger::Log("Unknown option '" + arg + "'.", LogSeverity::Error);
                 return 1;
-            }
-        } else if arg == "-march" {
-            i += 1;
-
-            if i < args.Length() {
-                arch = args[i].Copy();
-            } else {
-                Logger::Log("Missing argument to '-march'.", LogSeverity::Error);
-                return 1;
-            }
-        } else if arg == "-mcmodel" {
-            i += 1;
-
-            if i < args.Length() {
-                code_model = args[i].Copy();
-            } else {
-                Logger::Log("Missing argument to '-mcmodel'.", LogSeverity::Error);
-                return 1;
-            }
-        } else if arg.StartsWith('-') {
-            Logger::Log("Unknown option '" + arg + "'.", LogSeverity::Error);
-            return 1;
-        } else {
-            if FileExists(arg) {
-                input_files.PushBack(arg.Copy());
-            } else {
-                Logger::Log("Cannot find '" + arg + "'.", LogSeverity::Error);
-                return 1;
+            },
+            _ => {
+                if FileExists(arg) {
+                    input_files.PushBack(arg.Copy());
+                } else {
+                    Logger::Log("Cannot find '" + arg + "'.", LogSeverity::Error);
+                    return 1;
+                }
             }
         } i += 1;
     }
 
-    if input_files.Empty() {
+    if input_files.Empty() && package_name.Empty() {
         Logger::Log("No input files.", LogSeverity::Error);
         return 1;
     }
@@ -586,21 +544,39 @@ fn Main(args: &mut Vector<String>) -> i32 {
         defines.Insert("LIBC".ToString());
     }
 
+#[if !SVAROG]
+    if !package_name.Empty() { return if Package::Build(&package_name, &triple, &arch, &include_paths, &defines) { 0 } else { 1 }; }
+#[endif]
+
     let start = Instant::Now();
     let mut objects = Vector<String>();
-    let mut temp_files = Vector<String>();
-    let temp_path = TemporaryPath().UnwrapOr(String());
+#[if !SVAROG]
+    let mut library = String();
+    let mut anchors = Vector<String>();
+    let mut library_missing = false;
+#[endif]
+
+    let temporary = match TemporaryFolder::Create("zircon") {
+        Ok(folder) => folder,
+        Err(error) => {
+            Logger::Log("Failed to create a temporary folder: " + error.ToString() + ".", LogSeverity::Error);
+            return 1;
+        }
+    };
+
     let tool_prefix = triple.SubString(0, triple.Find('-').UnwrapOr(triple.Length()));
 #[if WINDOWS]
     let (assembler_exe, linker_exe) = (tool_prefix + "-as.exe", tool_prefix + "-ld.exe");
 #[else]
     let (assembler_exe, linker_exe) = (tool_prefix + "-as", tool_prefix + "-ld");
 #[endif]
-    let mut entry_included = false;
+    let mut entry_found = false;
     let mut failed = false;
 
     for input_file in input_files {
-        let (name, extension) = SplitExtension(input_file.Copy());
+        let input_path = Path(input_file);
+        let (name, extension) = (input_path.WithExtension("").ToString(), input_path.Extension());
+        if extension != "zir" { entry_found = true; }
         let mut asm_input = String();
         let mut direct_object = String();
 
@@ -613,230 +589,246 @@ fn Main(args: &mut Vector<String>) -> i32 {
         let mut assembler = Assembler(&target);
 #[endif]
 
-        if extension == ".zir" {
-            if verbose {
-                Logger::Log("Compiling: '" + input_file + "'.", LogSeverity::Info);
-            }
-
-            let mut preprocessor = Preprocessor();
-            preprocessor.include_paths = include_paths.Copy();
-            preprocessor.defines = defines.Copy();
-
-            let mut source = match File::ReadText(if contents.Empty() { input_file.Copy() } else { contents.Copy() }) {
-                Result<String, IOError>::Ok(source) => source,
-                Result<String, IOError>::Err(error) => {
-                    failed = true;
-                    Logger::Log(input_file, "Failed to read file: " + error.ToString() + ".", LogSeverity::Error);
-                    Logger::Clear();
-                    continue;
-                }
-            };
-
-            if !entry_included && !check && !freestanding {
-                source += "\n#[include \"std/rt\" : *]\n";
-                entry_included = true;
-            }
-
-            let mut lexer = Lexer();
-            let mut tokens = preprocessor.Process(lexer.Lex(&source, input_file), input_file);
-
-            let mut parser = Parser();
-            let ast_start = Instant::Now();
-            let ast_module = parser.Parse(&tokens);
-            tokens.Clear();
-            WriteLine("AST module parsed in " + FormatElapsedSeconds(&ast_start) + " seconds.");
-
-            let mut hir_lowerer = HIRLowerer(target.Info());
-            let hir_start = Instant::Now();
-            let mut hir_module: Option<&HIRModule> = None;
-
-            if !Logger::HasError() {
-                hir_module = Some(hir_lowerer.Lower(ast_module.Unwrap()));
-            }
-
-            if !check && !Logger::HasError() && hir_module.IsSome() {
-                WriteLine("HIR module lowered in " + FormatElapsedSeconds(&hir_start) + " seconds.");
-                if emit_hir { WriteOutput(name + ".hir", hir_module.Unwrap().ToString()); }
-                parser.arena.Clear();
-
-                let mut mir_lowerer = MIRLowerer(target.Info());
-                let mir_start = Instant::Now();
-                let mir_module = mir_lowerer.Lower(hir_module.Unwrap());
-                hir_lowerer.context.arena.Reset();
-                WriteLine("MIR module lowered in " + FormatElapsedSeconds(&mir_start) + " seconds.");
-
-                if target.backend == TargetBackend::Svarog {
-                    let mut pass_manager = MIRPassManager(&mut mir_lowerer.context);
-                    pass_manager.Add(MIRPassKind::InlineFunctions);
-                    pass_manager.Add(MIRPassKind::ReorderBlocks);
-                    pass_manager.Add(MIRPassKind::PromoteAllocas);
-                    pass_manager.Add(MIRPassKind::FoldConstants);
-                    pass_manager.Add(MIRPassKind::ThreadBranches);
-                    pass_manager.Add(MIRPassKind::RemoveRedundantLoads);
-                    pass_manager.Add(MIRPassKind::RemoveDeadCode);
-                    pass_manager.Add(MIRPassKind::ReorderBlocks);
-                    let passes_start = Instant::Now();
-                    pass_manager.Run(mir_module.Unwrap());
-                    WriteLine("MIR passes ran in " + FormatElapsedSeconds(&passes_start) + " seconds.");
-                }
-
-                if emit_mir { WriteOutput(name + ".mir", mir_module.Unwrap().ToString()); }
-
-                if target.backend == TargetBackend::Svarog {
-                    let mut lir_lowerer = LIRLowerer();
-                    let lir_start = Instant::Now();
-                    let lir_module = lir_lowerer.Lower(mir_module.Unwrap());
-                    mir_lowerer.context.arena.Reset();
-                    WriteLine("LIR module lowered in " + FormatElapsedSeconds(&lir_start) + " seconds.");
-                    if emit_lir { WriteOutput(name + ".virtual.lir", lir_module.ToString()); }
-
-                    let mut allocator = LIRAllocator(&mut lir_lowerer.context);
-                    let allocator_start = Instant::Now();
-                    allocator.Allocate(lir_module);
-                    WriteLine("LIR module allocated in " + FormatElapsedSeconds(&allocator_start) + " seconds.");
-                    if emit_lir { WriteOutput(name + ".physical.lir", lir_module.ToString()); }
-
-                    if !Logger::HasError() {
-                        if emit_asm {
-                            let mut emitter = SvarogEmitter();
-                            let assembly = emitter.Emit(lir_module);
-                            let mut asm_name = name + ".s";
-                            if !output_file.Empty() { asm_name = output_file.Copy(); }
-                            WriteOutput(&asm_name, &assembly);
-                        } else {
-                            asm_input = name + ".s";
-
-                            if !temp_path.Empty() {
-                                asm_input = JoinPath(&temp_path, &SplitPath(asm_input).1);
-                            }
-
-                            let mut object_name = name + ".o";
-
-                            if !emit_object {
-                                if !temp_path.Empty() { object_name = JoinPath(&temp_path, &SplitPath(object_name).1); }
-                            } else if !output_file.Empty() {
-                                object_name = output_file.Copy();
-                            }
-
-                            let mut emitter = SvarogEmitter();
-
-                            if !lir_module.assembly.Empty() {
-                                WriteOutput(&asm_input, emitter.Emit(lir_module));
-                            } else {
-                                let emit_start = Instant::Now();
-                                emitter.EmitObject(lir_module);
-
-                                if !Logger::HasError() {
-                                    if emitter.WriteObject(&object_name) {
-                                        direct_object = object_name;
-                                        WriteLine("Object emitted in " + FormatElapsedSeconds(&emit_start) + " seconds.");
-                                    } else {
-                                        Logger::Log(&object_name, "Failed to write file.", LogSeverity::Error);
-                                    }
-                                }
-                            }
-                        }
-                    }
-#[if !SVAROG]
-                } else {
-                    let llvm_start = Instant::Now();
-                    module = llvm_lowerer.Lower(mir_module.Unwrap());
-                    WriteLine("LLVM module lowered in " + FormatElapsedSeconds(&llvm_start) + " seconds.");
-#[endif]
-                }
-            }
-#[if !SVAROG]
-        } else if target.backend == TargetBackend::LLVM && (extension == ".ll" || extension == ".bc") {
-            if verbose {
-                Logger::Log("Compiling: '" + input_file + "'.", LogSeverity::Info);
-            }
-
-            let mut buffer: LLVMMemoryBufferRef = null;
-            let mut message: *mut i8 = null;
-
-            if LLVMCreateMemoryBufferWithContentsOfFile(input_file.Data(), &mut buffer, &mut message) != 0 {
-                let final_message = if message != null { message } else { "Unknown reason." };
-                Logger::Log(input_file, "Failed to read file: " + final_message.ToString(), LogSeverity::Error);
-            }
-
-            if message != null {
-                LLVMDisposeMessage(message);
-                message = null;
-            }
-
-            if buffer != null {
-                if extension == ".ll" {
-                    if LLVMParseIRInContext2(llvm_lowerer.context, buffer, &mut module, &mut message) != 0 {
-                        let final_message = if message != null { message } else { "Unknown reason." };
-                        Logger::Log(input_file, "Failed to parse LLVM IR: " + final_message.ToString(), LogSeverity::Error);
-                    }
-                } else {
-                    if LLVMParseBitcodeInContext(LLVMGetGlobalContext(), buffer, &mut module, &mut message) != 0 {
-                        let final_message = if message != null { message } else { "Unknown reason." };
-                        Logger::Log(input_file, "Failed to parse bitcode: " + final_message.ToString(), LogSeverity::Error);
-                    }
-                }
-
-                if message != null {
-                    LLVMDisposeMessage(message);
-                    message = null;
-                }
-
-                LLVMDisposeMemoryBuffer(buffer);
-            }
-
-            if module != null {
-                LLVMSetSourceFileName(module, input_file.Data(), input_file.Length());
-                LLVMSetModuleDataLayout(module, target.layout);
-                LLVMSetTarget(module, target.triple.Data());
-
-                if LLVMVerifyModule(module, LLVMVerifierFailureAction::LLVMReturnStatusAction, &mut message) != 0 {
-                    let final_message = if message != null { message } else { "Unknown reason." };
-                    Logger::Log(input_file, "Module verification failed: " + final_message.ToString(), LogSeverity::Error);
-                    LLVMDisposeModule(module);
-                    module = null;
-                }
-
-                if message != null {
-                    LLVMDisposeMessage(message);
-                }
-            }
-#[endif]
-        } else if extension == ".asm" || extension == ".s" {
-            if emit_asm {
-                Logger::Log("Skipping input: '" + input_file + "'.", LogSeverity::Warning);
-                continue;
-            }
-
-            if target.backend == TargetBackend::Svarog {
-                asm_input = input_file.Copy();
-#[if !SVAROG]
-            } else {
+        match extension {
+            "zir" => {
                 if verbose {
-                    Logger::Log("Assembling: '" + input_file + "'.", LogSeverity::Info);
+                    Logger::Log("Compiling: '" + input_file + "'.", LogSeverity::Info);
                 }
 
-                match File::ReadText(input_file) {
-                    Result<String, IOError>::Ok(source) => {
-                        module = assembler.Assemble(&source);
-                    },
-                    Result<String, IOError>::Err(error) => {
+                let source = match File::ReadText(if contents.Empty() { input_file.Copy() } else { contents.Copy() }) {
+                    Ok(source) => source,
+                    Err(error) => {
                         failed = true;
                         Logger::Log(input_file, "Failed to read file: " + error.ToString() + ".", LogSeverity::Error);
                         Logger::Clear();
                         continue;
                     }
+                };
+
+                let mut parser = Parser();
+                let mut loader = Loader(&mut parser, include_paths.Copy(), defines.Copy());
+                let ast_start = Instant::Now();
+                let program = loader.Add(&source, input_file, String());
+                let has_main = program.DeclaresFunction("Main");
+                if !freestanding { loader.AddRuntime(has_main); }
+                loader.CheckIncludes();
+                entry_found = entry_found || has_main || program.DeclaresFunction("main") || program.DeclaresFunction("_start");
+                WriteLine("AST module parsed in " + FormatElapsedSeconds(&ast_start) + " seconds.");
+
+                let library_folder = if freestanding { Path() } else { loader.PackageFolder("std".ToString()) };
+                let mut library_use = LibraryUse::Needed;
+
+#[if !SVAROG]
+                let portable = !freestanding && !no_red_zone && features.Empty() && code_model == "default";
+
+                if portable && !check && !emit_object && !emit_asm && target.backend == TargetBackend::LLVM {
+                    let package = Package(&library_folder, &triple);
+                    let linked = package.Link(&loader.modules);
+
+                    library_missing |= linked.Empty();
+
+                    if !linked.Empty() {
+                        library = package.File().ToString();
+                        package.Anchors(&loader.modules, &mut anchors);
+                        library_use = if opt_level == LLVMCodeGenOptLevel::LLVMCodeGenLevelNone { LibraryUse::Linked } else { LibraryUse::Inlined };
+                        llvm_lowerer.Link(&linked);
+                    }
                 }
 #[endif]
-            }
-        } else if extension == ".obj" || extension == ".o" {
-            if emit_object {
-                Logger::Log("Skipping input: '" + input_file + "'.", LogSeverity::Warning);
-            } else {
-                objects.PushBack(input_file.Copy());
-            } continue;
-        } else {
-            Logger::Log(input_file, "Unsupported file extension '" + extension + "'.", LogSeverity::Error);
+
+                let mut hir_lowerer = HIRLowerer(target.Info(), library_use, library_folder);
+                let hir_start = Instant::Now();
+                let mut hir_module: Option<&HIRModule> = None;
+
+                if !Logger::HasError() {
+                    hir_module = Some(hir_lowerer.Lower(&loader.modules));
+                }
+
+                if check && !Logger::HasError() && hir_module.IsSome() { MIRLowerer(target.Info()).Lower(hir_module.Unwrap()); }
+
+                if !check && !Logger::HasError() && hir_module.IsSome() {
+                    WriteLine("HIR module lowered in " + FormatElapsedSeconds(&hir_start) + " seconds.");
+                    if emit_hir { WriteOutput(name + ".hir", hir_module.Unwrap().ToString()); }
+                    let mut mir_lowerer = MIRLowerer(target.Info());
+                    let mir_start = Instant::Now();
+                    let mir_module = mir_lowerer.Lower(hir_module.Unwrap());
+                    parser.arena.Clear();
+                    hir_lowerer.context.arena.Reset();
+                    WriteLine("MIR module lowered in " + FormatElapsedSeconds(&mir_start) + " seconds.");
+
+                    if target.backend == TargetBackend::Svarog {
+                        let mut pass_manager = MIRPassManager(&mut mir_lowerer.context);
+                        pass_manager.Add(MIRPassKind::InlineFunctions);
+                        pass_manager.Add(MIRPassKind::ReorderBlocks);
+                        pass_manager.Add(MIRPassKind::PromoteAllocas);
+                        pass_manager.Add(MIRPassKind::FoldConstants);
+                        pass_manager.Add(MIRPassKind::ThreadBranches);
+                        pass_manager.Add(MIRPassKind::RemoveRedundantLoads);
+                        pass_manager.Add(MIRPassKind::RemoveDeadCode);
+                        pass_manager.Add(MIRPassKind::ReorderBlocks);
+                        let passes_start = Instant::Now();
+                        pass_manager.Run(mir_module.Unwrap());
+                        WriteLine("MIR passes ran in " + FormatElapsedSeconds(&passes_start) + " seconds.");
+                    }
+
+                    if emit_mir { WriteOutput(name + ".mir", mir_module.Unwrap().ToString()); }
+
+                    if target.backend == TargetBackend::Svarog {
+                        let mut lir_lowerer = LIRLowerer();
+                        let lir_start = Instant::Now();
+                        let lir_module = lir_lowerer.Lower(mir_module.Unwrap());
+                        mir_lowerer.context.arena.Reset();
+                        WriteLine("LIR module lowered in " + FormatElapsedSeconds(&lir_start) + " seconds.");
+                        if emit_lir { WriteOutput(name + ".virtual.lir", lir_module.ToString()); }
+
+                        let mut allocator = LIRAllocator(&mut lir_lowerer.context);
+                        let allocator_start = Instant::Now();
+                        allocator.Allocate(lir_module);
+                        WriteLine("LIR module allocated in " + FormatElapsedSeconds(&allocator_start) + " seconds.");
+                        if emit_lir { WriteOutput(name + ".physical.lir", lir_module.ToString()); }
+
+                        if !Logger::HasError() {
+                            if emit_asm {
+                                let mut emitter = SvarogEmitter();
+                                let assembly = emitter.Emit(lir_module);
+                                let mut asm_name = name + ".s";
+                                if !output_file.Empty() { asm_name = output_file.Copy(); }
+                                WriteOutput(&asm_name, &assembly);
+                            } else {
+                                asm_input = temporary.Path().Join(objects.Length().ToString() + '.' + input_path.Stem() + ".s").ToString();
+
+                                let mut object_name = name + ".o";
+
+                                if !emit_object {
+                                    object_name = temporary.Path().Join(objects.Length().ToString() + '.' + input_path.Stem() + ".o").ToString();
+                                } else if !output_file.Empty() {
+                                    object_name = output_file.Copy();
+                                }
+
+                                let mut emitter = SvarogEmitter();
+
+                                if !lir_module.assembly.Empty() {
+                                    WriteOutput(&asm_input, emitter.Emit(lir_module));
+                                } else {
+                                    let emit_start = Instant::Now();
+                                    emitter.EmitObject(lir_module);
+
+                                    if !Logger::HasError() {
+                                        if emitter.WriteObject(&object_name) {
+                                            direct_object = object_name;
+                                            WriteLine("Object emitted in " + FormatElapsedSeconds(&emit_start) + " seconds.");
+                                        } else {
+                                            Logger::Log(&object_name, "Failed to write file.", LogSeverity::Error);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+#[if !SVAROG]
+                    } else {
+                        let llvm_start = Instant::Now();
+                        module = llvm_lowerer.Lower(mir_module.Unwrap());
+                        WriteLine("LLVM module lowered in " + FormatElapsedSeconds(&llvm_start) + " seconds.");
+#[endif]
+                    }
+                }
+#[if !SVAROG]
+            },
+            _ if target.backend == TargetBackend::LLVM && (extension == "ll" || extension == "bc") => {
+                if verbose {
+                    Logger::Log("Compiling: '" + input_file + "'.", LogSeverity::Info);
+                }
+
+                let mut buffer: LLVMMemoryBufferRef = null;
+                let mut message: *mut i8 = null;
+
+                if unsafe { LLVMCreateMemoryBufferWithContentsOfFile(input_file.Data(), &mut buffer, &mut message) != 0 } {
+                    let final_message = if message != null { unsafe { FromC(message) } } else { "Unknown reason." };
+                    Logger::Log(input_file, "Failed to read file: " + final_message, LogSeverity::Error);
+                }
+
+                if message != null {
+                    unsafe { LLVMDisposeMessage(message); }
+                    message = null;
+                }
+
+                unsafe {
+                    if buffer != null {
+                        if extension == "ll" {
+                            if LLVMParseIRInContext2(llvm_lowerer.context, buffer, &mut module, &mut message) != 0 {
+                                let final_message = if message != null { FromC(message) } else { "Unknown reason." };
+                                Logger::Log(input_file, "Failed to parse LLVM IR: " + final_message, LogSeverity::Error);
+                            }
+                        } else {
+                            if LLVMParseBitcodeInContext(LLVMGetGlobalContext(), buffer, &mut module, &mut message) != 0 {
+                                let final_message = if message != null { FromC(message) } else { "Unknown reason." };
+                                Logger::Log(input_file, "Failed to parse bitcode: " + final_message, LogSeverity::Error);
+                            }
+                        }
+
+                        if message != null {
+                            LLVMDisposeMessage(message);
+                            message = null;
+                        }
+
+                        LLVMDisposeMemoryBuffer(buffer);
+                    }
+
+                    if module != null {
+                        LLVMSetSourceFileName(module, input_file.Data(), input_file.Length());
+                        LLVMSetModuleDataLayout(module, target.layout);
+                        LLVMSetTarget(module, target.triple.Data());
+
+                        if LLVMVerifyModule(module, LLVMVerifierFailureAction::LLVMReturnStatusAction, &mut message) != 0 {
+                            let final_message = if message != null { FromC(message) } else { "Unknown reason." };
+                            Logger::Log(input_file, "Module verification failed: " + final_message, LogSeverity::Error);
+                            LLVMDisposeModule(module);
+                            module = null;
+                        }
+
+                        if message != null {
+                            LLVMDisposeMessage(message);
+                        }
+                    }
+                }
+#[endif]
+            },
+            "asm" | "s" => {
+                if emit_asm {
+                    Logger::Log("Skipping input: '" + input_file + "'.", LogSeverity::Warning);
+                    continue;
+                }
+
+                if target.backend == TargetBackend::Svarog {
+                    asm_input = input_file.Copy();
+#[if !SVAROG]
+                } else {
+                    if verbose {
+                        Logger::Log("Assembling: '" + input_file + "'.", LogSeverity::Info);
+                    }
+
+                    match File::ReadText(input_file) {
+                        Ok(source) => {
+                            module = assembler.Assemble(&source);
+                        },
+                        Err(error) => {
+                            failed = true;
+                            Logger::Log(input_file, "Failed to read file: " + error.ToString() + ".", LogSeverity::Error);
+                            Logger::Clear();
+                            continue;
+                        }
+                    }
+#[endif]
+                }
+            },
+            "obj" | "o" => {
+                if emit_object {
+                    Logger::Log("Skipping input: '" + input_file + "'.", LogSeverity::Warning);
+                } else {
+                    objects.PushBack(input_file.Copy());
+                } continue;
+            },
+            _ => { Logger::Log(input_file, "Unsupported file extension '" + extension + "'.", LogSeverity::Error); }
         }
 
         failed |= Logger::HasError();
@@ -853,12 +845,11 @@ fn Main(args: &mut Vector<String>) -> i32 {
             } continue;
         }
 
-        let mut object_name = name + (if triple.Contains("windows") { ".obj" } else { ".o" });
+        let object_extension = if triple.Contains("windows") { ".obj" } else { ".o" };
+        let mut object_name = name + object_extension;
 
         if !emit_object {
-            if !temp_path.Empty() {
-                object_name = JoinPath(&temp_path, &SplitPath(object_name.Copy()).1);
-            }
+            object_name = temporary.Path().Join(objects.Length().ToString() + '.' + input_path.Stem() + object_extension).ToString();
         } else if !output_file.Empty() {
             object_name = output_file.Copy();
         }
@@ -866,7 +857,6 @@ fn Main(args: &mut Vector<String>) -> i32 {
         if target.backend == TargetBackend::Svarog {
             if !direct_object.Empty() {
                 objects.PushBack(direct_object.Copy());
-                if !emit_object { temp_files.PushBack(direct_object.Copy()); }
                 continue;
             }
 
@@ -874,76 +864,52 @@ fn Main(args: &mut Vector<String>) -> i32 {
                 continue;
             }
 
-            let command = assembler_exe + " " + asm_input + " -o " + object_name;
+            let mut command = Command(&assembler_exe);
+            command.Argument(&asm_input);
+            command.Argument("-o");
+            command.Argument(&object_name);
 
-            if verbose {
-                Logger::Log("Assembling: '" + command + "'.", LogSeverity::Info);
-            }
-
-            let result = Execute(command.Data());
-
-            if result != 0 {
+            if !RunTool(&command, "Assembling", verbose) {
                 failed = true;
-                Logger::Log(&asm_input, "Assembling failed with exit code " + String::FromInteger(result) + ".", LogSeverity::Error);
                 Logger::Clear();
                 continue;
             }
 
-            if extension == ".zir" {
-                RemoveFile(&asm_input);
-            }
-
             objects.PushBack(object_name.Copy());
-            if !emit_object { temp_files.PushBack(object_name.Copy()); }
             continue;
         }
 
 #[if !SVAROG]
-        if opt_level != LLVMCodeGenOptLevel::LLVMCodeGenLevelNone && extension == ".zir" {
-            let mut passes = String();
+        if opt_level != LLVMCodeGenOptLevel::LLVMCodeGenLevelNone && extension == "zir" {
+            let passes = match opt_level {
+                LLVMCodeGenOptLevel::LLVMCodeGenLevelLess => "default<O1>",
+                LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault => "default<O2>",
+                _ => "default<O3>"
+            };
 
-            match opt_level {
-                LLVMCodeGenOptLevel::LLVMCodeGenLevelLess => {
-                    passes = "default<O1>";
-                },
-                LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault => {
-                    passes = "default<O2>";
-                },
-                LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive => {
-                    passes = "default<O3>";
-                },
-                _ => {}
-            }
+            let error = target.Optimize(module, passes);
 
-            if passes.Size() > 1 {
-                let pass_options = LLVMCreatePassBuilderOptions();
-                let error = LLVMRunPasses(module, passes.Data(), target.target_machine, pass_options);
-                LLVMDisposePassBuilderOptions(pass_options);
-
-                if error != null {
-                    let message = LLVMGetErrorMessage(error);
-                    Logger::Log(input_file, "Failed to optimize module: " + message.ToString(), LogSeverity::Error);
-                    LLVMDisposeErrorMessage(message);
-                    return 1;
-                }
+            if !error.Empty() {
+                Logger::Log(input_file, "Failed to optimize module: " + error, LogSeverity::Error);
+                return 1;
             }
         }
 
-        if emit_llvm && extension != ".ll" {
+        if emit_llvm && extension != "ll" {
             let mut message: *mut i8 = null;
 
-            if LLVMPrintModuleToFile(module, (name + ".ll").Data(), &mut message) != 0 {
-                let final_message = if message != null { message } else { "Unknown reason." };
-                Logger::Log(input_file, "Failed to emit LLVM IR: " + final_message.ToString(), LogSeverity::Error);
+            if unsafe { LLVMPrintModuleToFile(module, (name + ".ll").Data(), &mut message) != 0 } {
+                let final_message = if message != null { unsafe { FromC(message) } } else { "Unknown reason." };
+                Logger::Log(input_file, "Failed to emit LLVM IR: " + final_message, LogSeverity::Error);
             }
 
             if message != null {
-                LLVMDisposeMessage(message);
+                unsafe { LLVMDisposeMessage(message); }
             }
         }
 
-        if emit_bc && extension != ".bc" {
-            if LLVMWriteBitcodeToFile(module, (name + ".bc").Data()) != 0 {
+        if emit_bc && extension != "bc" {
+            if unsafe { LLVMWriteBitcodeToFile(module, (name + ".bc").Data()) != 0 } {
                 Logger::Log(input_file, "Failed to emit LLVM bitcode.", LogSeverity::Error);
             }
         }
@@ -967,70 +933,67 @@ fn Main(args: &mut Vector<String>) -> i32 {
         }
 
         objects.PushBack(object_name.Copy());
-
-        if !emit_object {
-            temp_files.PushBack(object_name.Copy());
-        }
 #[endif]
     }
 
     if check || failed || emit_object || emit_asm {
-        for temp_file in temp_files {
-            RemoveFile(temp_file);
-        }
-
         return if failed { 1 } else { 0 };
     }
 
+    if !entry_found && !freestanding {
+        Logger::Log("The program has no 'Main' function, add 'fn Main(args: &mut Vector<String>) -> i32'.", LogSeverity::Error);
+        return 1;
+    }
+
+#[if !SVAROG]
+    if !library.Empty() && library_missing {
+        Logger::Log(&library, "The package is out of date for some of the source files, rebuild it with 'zirconc -package std'.", LogSeverity::Error);
+        return 1;
+    }
+
+    if !library.Empty() { objects.PushBack(library.Copy()); }
+#[endif]
+
     if output_file.Empty() {
-        output_file = SplitExtension(input_files[0].Copy()).0.Copy();
+        output_file = Path(&input_files[0]).WithExtension("").ToString();
         if triple.Contains("windows") { output_file += ".exe"; }
     }
 
 #[if WINDOWS]
-    let lld_exe = "ld.lld.exe".ToString();
+    let lld_exe = "ld.lld.exe";
 #[else]
-    let lld_exe = "ld.lld".ToString();
+    let lld_exe = "ld.lld";
 #[endif]
-    let mut command = String();
 #[if WINDOWS || DARWIN]
     let arm64 = triple.Contains("aarch64") || triple.Contains("arm64");
 #[endif]
+    let mut command = Command(&linker_exe);
 
     if triple.StartsWith("svarog") {
-        command = linker_exe + " -o " + output_file;
-        if triple.Contains("triglav") { command += " --format=exe"; }
-
-        for object in objects {
-            command += " " + object;
-        }
+        command.Argument("-o");
+        command.Argument(&output_file);
+        if triple.Contains("triglav") { command.Argument("--format=exe"); }
+        command.Arguments(&objects);
     } else if triple.Contains("windows") {
 #[if WINDOWS]
         let (sdk_path, msvc_path) = (GetWindowsSDKPath(), GetMSVCPath());
         let machine = if arm64 { "arm64" } else { "x64" };
-        command = "\"" + msvc_path + "\\bin\\Hostx64\\x64\\link.exe\" /NOLOGO /SUBSYSTEM:CONSOLE /NODEFAULTLIB /MACHINE:" + machine;
-        if freestanding { command += " /ENTRY:_start"; }
-        if debug { command += " /DEBUG"; }
-        command += " /OUT:" + output_file;
-
-        for object in objects {
-            command += " " + object;
-        }
+        command = Command(msvc_path + "\\bin\\Hostx64\\x64\\link.exe");
+        for option in ["/NOLOGO", "/SUBSYSTEM:CONSOLE", "/NODEFAULTLIB", "/OPT:REF"] { command.Argument(*option); }
+        command.Argument("/MACHINE:" + machine);
+        if freestanding { command.Argument("/ENTRY:_start"); }
+        if debug { command.Argument("/DEBUG"); }
+        command.Argument("/OUT:" + output_file);
+        for anchor in anchors { command.Argument("/INCLUDE:" + anchor); }
+        command.Arguments(&objects);
 
         if !freestanding {
-            command += " \"/LIBPATH:" + msvc_path + "\\lib\\" + machine + "\"";
-            command += " \"/LIBPATH:" + sdk_path + "\\um\\" + machine + "\"";
-            command += " \"/LIBPATH:" + sdk_path + "\\ucrt\\" + machine + "\"";
-
-            for lib_path in lib_paths {
-                command += " \"/LIBPATH:" + lib_path + "\"";
-            }
-
-            command += " user32.lib shell32.lib kernel32.lib msvcrt.lib vcruntime.lib ucrt.lib";
-
-            for lib in libs {
-                command += " " + lib + ".lib";
-            }
+            command.Argument("/LIBPATH:" + msvc_path + "\\lib\\" + machine);
+            command.Argument("/LIBPATH:" + sdk_path + "\\um\\" + machine);
+            command.Argument("/LIBPATH:" + sdk_path + "\\ucrt\\" + machine);
+            for lib_path in lib_paths { command.Argument("/LIBPATH:" + lib_path); }
+            for lib in ["user32", "shell32", "kernel32", "msvcrt", "vcruntime", "ucrt"] { command.Argument(lib + ".lib"); }
+            for lib in libs { command.Argument(lib + ".lib"); }
         }
 #[else]
         Logger::Log("Cannot link to windows from another platform.", LogSeverity::Error);
@@ -1038,80 +1001,68 @@ fn Main(args: &mut Vector<String>) -> i32 {
 #[endif]
     } else if triple.Contains("darwin") || triple.Contains("apple") {
 #[if DARWIN]
-        command = "cc -arch ".ToString() + (if arm64 { "arm64" } else { "x86_64" }) + " -o " + output_file;
-
-        for object in objects {
-            command += " " + object;
-        }
+        command = Command("cc");
+        command.Argument("-arch");
+        command.Argument(if arm64 { "arm64" } else { "x86_64" });
+        command.Argument("-Wl,-dead_strip");
+        for anchor in anchors { command.Argument("-Wl,-u,_" + anchor); }
+        command.Argument("-o");
+        command.Argument(&output_file);
+        command.Arguments(&objects);
 
         for lib_path in lib_paths {
-            command += " -L" + lib_path + " -Wl,-rpath," + lib_path;
+            command.Argument("-L" + lib_path);
+            command.Argument("-Wl,-rpath," + lib_path);
         }
 
-        for lib in libs {
-            command += " -l" + lib;
-        }
+        for lib in libs { command.Argument("-l" + lib); }
 #[else]
         Logger::Log("Cannot link to darwin from another platform.", LogSeverity::Error);
         return 1;
 #[endif]
     } else if triple.Contains("linux") {
         if freestanding {
-            command = lld_exe + " --nostdlib --entry _start -o " + output_file;
+            command = Command(lld_exe);
+            command.Argument("--nostdlib");
+            command.Argument("--entry");
+            command.Argument("_start");
         } else {
 #[if LINUX]
-            command = "cc -no-pie -o " + output_file;
+            command = Command("cc");
+            command.Argument("-no-pie");
+            command.Argument("-Wl,--gc-sections");
+            for anchor in anchors { command.Argument("-Wl,-u," + anchor); }
 #[else]
             Logger::Log("Cannot link to linux from another platform.", LogSeverity::Error);
             return 1;
 #[endif]
         }
 
-        for object in objects {
-            command += " " + object;
-        }
+        command.Argument("-o");
+        command.Argument(&output_file);
+        command.Arguments(&objects);
 
         for lib_path in lib_paths {
-            command += " -L" + lib_path;
-
-            if !freestanding {
-                command += " -Wl,-rpath," + lib_path;
-            }
+            command.Argument("-L" + lib_path);
+            if !freestanding { command.Argument("-Wl,-rpath," + lib_path); }
         }
 
-        for lib in libs {
-            command += " -l" + lib;
-        }
+        for lib in libs { command.Argument("-l" + lib); }
     } else {
         Logger::Log("Invalid target: '" + triple + "'.", LogSeverity::Error);
         return 1;
     }
 
-    if verbose {
-        Logger::Log("Linking: '" + command.Replace("\"", "") + "'.", LogSeverity::Info);
-    }
-
-    let result = Execute(command.Data());
-
-    if result != 0 {
-        Logger::Log("Linking failed with exit code " + String::FromInteger(result) + ".", LogSeverity::Error);
-
-        for temp_file in temp_files {
-            RemoveFile(temp_file);
-        } return 1;
-    }
+    if !RunTool(&command, "Linking", verbose) { return 1; }
 
     WriteLine("Program compiled in " + FormatElapsedSeconds(&start) + " seconds.");
 
-    for temp_file in temp_files {
-        RemoveFile(temp_file);
-    }
-
     if run {
-#[if !WINDOWS && !TRIGLAV]
-        if SplitPath(output_file.Copy()).0.Empty() { output_file = JoinPath(String("."), &output_file); }
+#[if !TRIGLAV]
+        if Path(&output_file).Parent().Empty() { output_file = Path(".").Join(&output_file).ToString(); }
 #[endif]
-        WriteLine("Program finished with exit code: " + String::FromInteger(Execute(output_file.Data())) + ".");
+        let Some(code) = Execute(Command(&output_file)) else { return 1; };
+        WriteLine("Program finished with exit code: " + String::FromInteger(code as HostSigned) + ".");
     }
 
     0

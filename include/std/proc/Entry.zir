@@ -1,0 +1,385 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::file::IOError;
+
+#[if TRIGLAV]
+use std::file::TriglavError;
+use std::sys::TriglavExecute;
+
+const TRIGLAV_CRASHED: u32 = 20;
+const TRIGLAV_KILLED: u32 = 21;
+#[elif WINDOWS]
+use std::file::{ExecutablePath, FileExists, LastError};
+use std::mem::memset;
+use std::path::Path;
+use std::sys::{FromWide, ToWide};
+
+const PATH_LIMIT: usize = 32767;
+const INFINITE: u32 = 0xFFFFFFFF;
+const STARTF_USESTDHANDLES: u32 = 0x100;
+const STD_INPUT_HANDLE: u32 = 0xFFFFFFF6;
+const GENERIC_WRITE: u32 = 0x40000000;
+const FILE_SHARE_READ: u32 = 1;
+const CREATE_ALWAYS: u32 = 2;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const INVALID_HANDLE_VALUE: *mut void = unsafe { -1isize as *mut void };
+
+class SECURITY_ATTRIBUTES {
+    pub nLength: u32,
+    pub lpSecurityDescriptor: *mut void,
+    pub bInheritHandle: i32
+}
+
+class STARTUPINFOW {
+    pub cb: u32,
+    pub lpReserved: *mut u16,
+    pub lpDesktop: *mut u16,
+    pub lpTitle: *mut u16,
+    pub dwX: u32,
+    pub dwY: u32,
+    pub dwXSize: u32,
+    pub dwYSize: u32,
+    pub dwXCountChars: u32,
+    pub dwYCountChars: u32,
+    pub dwFillAttribute: u32,
+    pub dwFlags: u32,
+    pub wShowWindow: u16,
+    pub cbReserved2: u16,
+    pub lpReserved2: *mut u8,
+    pub hStdInput: *mut void,
+    pub hStdOutput: *mut void,
+    pub hStdError: *mut void
+}
+
+class PROCESS_INFORMATION {
+    pub hProcess: *mut void,
+    pub hThread: *mut void,
+    pub dwProcessId: u32,
+    pub dwThreadId: u32
+}
+
+extern "C" {
+    fn CreateProcessW(lpApplicationName: *u16, lpCommandLine: *mut u16, lpProcessAttributes: *mut void, lpThreadAttributes: *mut void, bInheritHandles: i32, dwCreationFlags: u32, lpEnvironment: *mut void, lpCurrentDirectory: *u16, lpStartupInfo: *mut STARTUPINFOW, lpProcessInformation: *mut PROCESS_INFORMATION) -> i32;
+    fn CreateFileW(lpFileName: *u16, dwDesiredAccess: u32, dwShareMode: u32, lpSecurityAttributes: *mut SECURITY_ATTRIBUTES, dwCreationDisposition: u32, dwFlagsAndAttributes: u32, hTemplateFile: *mut void) -> *mut void;
+    fn GetEnvironmentVariableW(lpName: *u16, lpBuffer: *mut u16, nSize: u32) -> u32;
+    fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
+    fn GetStdHandle(nStdHandle: u32) -> *mut void;
+    fn WaitForSingleObject(hHandle: *mut void, dwMilliseconds: u32) -> u32;
+    fn GetExitCodeProcess(hProcess: *mut void, lpExitCode: *mut u32) -> i32;
+    fn CloseHandle(hObject: *mut void) -> i32;
+}
+#[else]
+use std::file::{ErrorFromCode, LastError, LastErrorCode};
+
+const O_WRONLY: i32 = 1;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
+const EINTR: i32 = 4;
+const FILE_PERMISSIONS: u32 = 420;
+#[if DARWIN]
+const O_CREAT: i32 = 512;
+const O_TRUNC: i32 = 1024;
+#[else]
+const O_CREAT: i32 = 64;
+const O_TRUNC: i32 = 512;
+#[endif]
+
+extern "C" {
+    fn fork() -> i32;
+    fn execvp(file: *i8, argv: **i8) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn pipe(descriptors: *mut i32) -> i32;
+    fn fcntl(descriptor: i32, command: i32, ...) -> i32;
+    fn open(pathname: *i8, flags: i32, ...) -> i32;
+    fn dup2(source: i32, destination: i32) -> i32;
+    fn chdir(path: *i8) -> i32;
+    fn read(descriptor: i32, buffer: *mut u8, count: usize) -> isize;
+    fn write(descriptor: i32, buffer: *u8, count: usize) -> isize;
+    fn close(descriptor: i32) -> i32;
+    fn _exit(status: i32) -> !;
+}
+#[endif]
+
+#[if TRIGLAV]
+fn IsValidArgument(argument: &str) -> bool {
+    !argument.Contains('\0') && !argument.Contains('"')
+}
+
+fn QuoteArgument(argument: &str) -> String {
+    if !argument.Empty() && !argument.Contains(' ') { return argument.ToString(); }
+    "\"" + argument + "\""
+}
+#[elif WINDOWS]
+fn IsValidArgument(argument: &str) -> bool {
+    !argument.Contains('\0')
+}
+
+fn HasFolder(program: &str) -> bool {
+    program.Contains('/') || program.Contains('\\') || program.Contains(':')
+}
+
+fn QuoteArgument(argument: &str) -> String {
+    if !argument.Empty() && !argument.Contains(' ') && !argument.Contains('\t') && !argument.Contains('"') { return argument.ToString(); }
+    let mut result = "\"".ToString();
+    let mut slashes: usize = 0;
+
+    for byte in argument.AsBytes() {
+        if *byte == b'\\' {
+            slashes += 1;
+            continue;
+        }
+
+        result += "\\" * (if *byte == b'"' { slashes * 2 + 1 } else { slashes });
+        result.PushByte(*byte);
+        slashes = 0;
+    }
+
+    result + "\\" * (slashes * 2) + "\""
+}
+
+fn IsBatchFile(program: &str) -> bool {
+    let extension = Path(program).Extension().ToLower();
+    extension == "bat" || extension == "cmd"
+}
+
+fn SystemFolder() -> String {
+    let mut buffer: [u16; 260] = undefined;
+    let length = unsafe { GetSystemDirectoryW(&mut buffer[0], 260) } as usize;
+    if length == 0 || length >= 260 { return String(); }
+    FromWide(buffer[0..length])
+}
+
+fn SearchFolders() -> Vector<String> {
+    let mut folders = Vector<String>();
+    if let Ok(executable) = ExecutablePath() { folders.PushBack(executable.Parent().ToString()); }
+    folders.PushBack(SystemFolder());
+    let mut buffer = Vector<u16>();
+    buffer.Resize(PATH_LIMIT);
+    let length = unsafe { GetEnvironmentVariableW(ToWide("PATH").Unwrap().Data(), buffer.Data(), PATH_LIMIT as u32) } as usize;
+    if length == 0 || length >= PATH_LIMIT { return folders; }
+
+    for folder in FromWide(buffer.AsSlice()[0..length]).Split(';') {
+        folders.PushBack(folder.Copy());
+    }
+
+    folders
+}
+
+fn Wide(text: &str) -> Result<Vector<u16>, IOError> {
+    ToWide(text).OkOr(IOError::InvalidInput)
+}
+
+fn FindProgram(program: &str) -> Result<Path, IOError> {
+    let name = if Path(program).Extension().Empty() { program + ".exe" } else { program.ToString() };
+    if IsBatchFile(&name) { return Err(IOError::InvalidInput); }
+    if HasFolder(program) { return if FileExists(&name) { Ok(Path(&name)) } else { Err(IOError::NotFound) }; }
+
+    for folder in SearchFolders() {
+        let path = Path(folder).Join(&name);
+        if path.IsAbsolute() && FileExists(&path) { return Ok(path); }
+    }
+
+    Err(IOError::NotFound)
+}
+#[else]
+fn IsValidArgument(argument: &str) -> bool {
+    !argument.Contains('\0')
+}
+
+fn QuoteArgument(argument: &str) -> String {
+    if !argument.Empty() && !argument.Contains(' ') && !argument.Contains('\'') && !argument.Contains('"') { return argument.ToString(); }
+    "'" + argument.Replace("'", "'\\''") + "'"
+}
+
+unsafe fn RedirectOutput(output: *i8) -> bool {
+    unsafe {
+        let log = open(output, O_WRONLY | O_CREAT | O_TRUNC, FILE_PERMISSIONS);
+        if log < 0 || dup2(log, 1) < 0 || dup2(log, 2) < 0 { return false; }
+        if log > 2 { close(log); }
+    }
+
+    true
+}
+
+unsafe fn ReplaceProcess(arguments: **i8, folder: *i8, output: *i8, status: i32) -> ! {
+    unsafe {
+        if (output == null || RedirectOutput(output)) && (folder == null || chdir(folder) == 0) { execvp(*arguments, arguments); }
+        let error = LastErrorCode();
+        write(status, &error as *i32 as *u8, size_of(error));
+        _exit(127);
+    }
+}
+
+fn WaitProcess(process: i32) -> Result<i32, IOError> {
+    let mut status = 0;
+
+    while unsafe { waitpid(process, &mut status, 0) } < 0 {
+        if LastErrorCode() != EINTR { return Err(LastError()); }
+    }
+
+    Ok(if (status & 0x7F) == 0 { (status >> 8) & 0xFF } else { 128 + (status & 0x7F) })
+}
+#[endif]
+
+pub class Command {
+    program: String,
+    arguments = Vector<String>(),
+    folder = String(),
+    output = String();
+
+    Command(&mut this, program: &str) {
+        this.program = program.ToString();
+    }
+
+    pub fn Argument(&mut this, argument: &str) {
+        this.arguments.PushBack(argument.ToString());
+    }
+
+    pub fn Arguments(&mut this, arguments: &Vector<String>) {
+        for argument in arguments { this.arguments.PushBack(argument.Copy()); }
+    }
+
+    pub fn Folder(&mut this, folder: &str) {
+        this.folder = folder.ToString();
+    }
+
+    pub fn Output(&mut this, path: &str) {
+        this.output = path.ToString();
+    }
+
+    pub fn ToString(&this) -> String {
+        let mut line = QuoteArgument(&this.program);
+        for argument in this.arguments { line += " " + QuoteArgument(argument); }
+        line
+    }
+
+    fn Valid(&this) -> bool {
+        for argument in this.arguments {
+            if !IsValidArgument(argument) { return false; }
+        }
+
+        !this.program.Empty() && IsValidArgument(&this.program) && !this.folder.Contains('\0') && !this.output.Contains('\0')
+    }
+
+#[if TRIGLAV]
+    pub fn Run(&this) -> Result<i32, IOError> {
+        if !this.Valid() || !this.folder.Empty() || !this.output.Empty() { return Err(IOError::InvalidInput); }
+        let line = this.ToString();
+        let mut status = 0;
+
+        let error = unsafe { TriglavExecute(this.program.Data(), line.Data(), &mut status) };
+        if error == TRIGLAV_CRASHED || error == TRIGLAV_KILLED { return Ok(-1); }
+        if error != 0 { return Err(TriglavError(error)); }
+        Ok(status)
+    }
+#[elif WINDOWS]
+    fn OpenOutput(&this) -> Result<*mut void, IOError> {
+        let mut security: SECURITY_ATTRIBUTES = undefined;
+        (security.nLength, security.lpSecurityDescriptor, security.bInheritHandle) = (size_of(security) as u32, null, 1);
+        let path = Wide(&this.output)?;
+        let log = unsafe { CreateFileW(path.Data(), GENERIC_WRITE, FILE_SHARE_READ, &mut security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null) };
+        if log == INVALID_HANDLE_VALUE { return Err(LastError()); }
+        Ok(log)
+    }
+
+    fn Create(&this) -> Result<PROCESS_INFORMATION, IOError> {
+        if !this.Valid() { return Err(IOError::InvalidInput); }
+        let program = FindProgram(&this.program)?;
+        let application = Wide(&program)?;
+        let mut line = Wide(this.ToString())?;
+        let current = Wide(&this.folder)?;
+        let mut startup: STARTUPINFOW = undefined;
+        let mut process: PROCESS_INFORMATION = undefined;
+        unsafe { memset(&mut startup, 0, size_of(startup)); }
+        startup.cb = size_of(startup) as u32;
+        let redirected = !this.output.Empty();
+
+        if redirected {
+            let log = this.OpenOutput()?;
+            startup.dwFlags = STARTF_USESTDHANDLES;
+            (startup.hStdInput, startup.hStdOutput, startup.hStdError) = (unsafe { GetStdHandle(STD_INPUT_HANDLE) }, log, log);
+        }
+
+        let folder: *u16 = if this.folder.Empty() { null } else { current.Data() };
+        let created = unsafe { CreateProcessW(application.Data(), line.Data(), null, null, redirected as i32, 0, null, folder, &mut startup, &mut process) };
+        let error = LastError();
+        if redirected { unsafe { CloseHandle(startup.hStdOutput); } }
+        if created == 0 { return Err(error); }
+        unsafe { CloseHandle(process.hThread); }
+        Ok(process)
+    }
+
+    pub fn Run(&this) -> Result<i32, IOError> {
+        let process = this.Create()?;
+        let mut code: u32 = 0;
+
+        let read = unsafe {
+            WaitForSingleObject(process.hProcess, INFINITE);
+            GetExitCodeProcess(process.hProcess, &mut code)
+        };
+
+        let error = LastError();
+        unsafe { CloseHandle(process.hProcess); }
+        if read == 0 { return Err(error); }
+        Ok(code as i32)
+    }
+
+    pub fn Start(&this) -> Result<(), IOError> {
+        let process = this.Create()?;
+        unsafe { CloseHandle(process.hProcess); }
+        Ok(())
+    }
+#[else]
+    fn Create(&this) -> Result<i32, IOError> {
+        if !this.Valid() { return Err(IOError::InvalidInput); }
+        let mut arguments = Vector<*i8>();
+        arguments.PushBack(this.program.Data());
+        for argument in this.arguments { arguments.PushBack(argument.Data()); }
+        arguments.PushBack(null);
+        let folder: *i8 = if this.folder.Empty() { null } else { this.folder.Data() };
+        let output: *i8 = if this.output.Empty() { null } else { this.output.Data() };
+        let mut status = [0i32; 2];
+        if unsafe { pipe(&mut status[0]) } != 0 { return Err(LastError()); }
+
+        for descriptor in status {
+            unsafe { fcntl(*descriptor, F_SETFD, FD_CLOEXEC); }
+        }
+
+        let process = unsafe { fork() };
+        if process == 0 { unsafe { ReplaceProcess(arguments.Data(), folder, output, status[1]); } }
+        let mut error = if process < 0 { LastErrorCode() } else { 0 };
+        unsafe { close(status[1]); }
+
+        if process > 0 && unsafe { read(status[0], &mut error as *mut i32 as *mut u8, size_of(error)) } != 0 {
+            WaitProcess(process)?;
+        }
+
+        unsafe { close(status[0]); }
+        if error != 0 { return Err(ErrorFromCode(error)); }
+        Ok(process)
+    }
+
+    pub fn Run(&this) -> Result<i32, IOError> {
+        WaitProcess(this.Create()?)
+    }
+
+    pub fn Start(&this) -> Result<(), IOError> {
+        this.Create()?;
+        Ok(())
+    }
+#[endif]
+}

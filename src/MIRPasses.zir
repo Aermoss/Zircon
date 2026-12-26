@@ -14,12 +14,15 @@
  * limitations under the License.
  */
 
-#[include "std/opt", "std/str", "std/vec", "std/map", "src/MIR.zir", "src/MIRAnalysis.zir" : *]
+use std::map::Map;
+use std::sys::{HostSigned, HostUnsigned, SameObject};
+use src::MIR::*;
+use src::MIRAnalysis::{MIRControlFlow, MIROperands, MIRSuccessors, MIR_NO_BLOCK};
 
 const MIR_INLINE_LIMIT: usize = 10;
 const MIR_INLINE_BUDGET: usize = 96;
 
-enum MIRPassKind: u8, Equatable {
+pub enum MIRPassKind: u8, Equatable {
     InlineFunctions, ReorderBlocks, PromoteAllocas, FoldConstants, ThreadBranches, RemoveRedundantLoads, RemoveDeadCode;
 
     pub fn ToString(this) -> String {
@@ -35,7 +38,7 @@ enum MIRPassKind: u8, Equatable {
     }
 }
 
-class MIRPassManager {
+pub class MIRPassManager {
     context: &mut MIRContext,
     passes = Vector<MIRPassKind>();
 
@@ -313,7 +316,7 @@ class MIRPromoteAllocas {
                 worklist.PushBack(store_blocks[i]);
             }
 
-            while let Option<usize>::Some(block) = worklist.PopBack() {
+            while let Some(block) = worklist.PopBack() {
                 for k in this.control_flow.frontier_offsets[block]..this.control_flow.frontier_offsets[block + 1] {
                     let target = this.control_flow.frontier[k];
                     if has_phi[target] { continue; }
@@ -573,7 +576,7 @@ class MIRPromoteAllocas {
             }
         }
 
-        while let Option<usize>::Some(index) = worklist.PopBack() {
+        while let Some(index) = worklist.PopBack() {
             let phi = this.phis[index];
 
             for incoming in phi.incomings {
@@ -848,7 +851,7 @@ class MIRInlineFunctions {
         if callee.kind != MIRValueKind::DeclarationReference { return None; }
         let declaration = (callee as &MIRDeclarationReference).declaration;
         if declaration.kind != MIRDeclarationKind::Function { return None; }
-        Some(declaration as &mut MIRFunctionDeclaration)
+        Some(unsafe { declaration as &mut MIRFunctionDeclaration })
     }
 
     fn IsInlinable(&this, caller: &MIRFunctionDeclaration, call: &MIRCallInstruction, callee: &MIRFunctionDeclaration) -> bool {
@@ -1584,11 +1587,7 @@ class MIRThreadBranches {
     }
 
     fn Branches(&this, block: &MIRBlock, target: &MIRBlock) -> bool {
-        for successor in MIRSuccessors(block) {
-            if SameObject(successor, target) { return true; }
-        }
-
-        false
+        MIRSuccessors(block).Iter().Any(|successor| SameObject(successor, target))
     }
 
     fn OnlyBranchUse(&this, function: &MIRFunctionDeclaration, phi: &MIRValue, merge: &MIRBlock) -> bool {
@@ -1680,31 +1679,30 @@ class MIRThreadBranches {
         let mut changed = false;
 
         for incoming in phi.incomings {
-            let predecessor = this.Mutable(function, incoming.block);
-            let mut known = false;
-
-            if predecessor.IsNone() {
+            let Some(predecessor) = this.Mutable(function, incoming.block) else {
                 kept.PushBack(incoming);
                 continue;
-            }
+            };
 
-            if predecessor.Unwrap().terminator.IsSome() && this.Known(incoming.value, predecessor.Unwrap(), merge, &mut known) {
+            let mut known = false;
+
+            if predecessor.terminator.IsSome() && this.Known(incoming.value, predecessor, merge, &mut known) {
                 let target = if known { then_target } else { else_target };
 
-                if !(this.HasPhis(target) && this.Branches(predecessor.Unwrap(), target)) {
+                if !(this.HasPhis(target) && this.Branches(predecessor, target)) {
                     let constant = this.context.New<MIRConstantInteger>(if known { 1 as HostUnsigned } else { 0 as HostUnsigned }, (phi as &MIRValue)._type);
-                    this.AddIncomings(target, merge, predecessor.Unwrap(), phi as &MIRValue, constant as &MIRValue);
-                    this.Redirect(predecessor.Unwrap(), merge, target);
+                    this.AddIncomings(target, merge, predecessor, phi as &MIRValue, constant as &MIRValue);
+                    this.Redirect(predecessor, merge, target);
                     changed = true;
                     continue;
                 }
-            } else if predecessor.Unwrap().terminator.IsSome() && predecessor.Unwrap().terminator.Unwrap().kind == MIRTerminatorKind::Branch {
-                let blocked = (this.HasPhis(then_target) && this.Branches(predecessor.Unwrap(), then_target)) || (this.HasPhis(else_target) && this.Branches(predecessor.Unwrap(), else_target));
+            } else if predecessor.terminator.IsSome() && predecessor.terminator.Unwrap().kind == MIRTerminatorKind::Branch {
+                let blocked = (this.HasPhis(then_target) && this.Branches(predecessor, then_target)) || (this.HasPhis(else_target) && this.Branches(predecessor, else_target));
 
                 if !blocked {
-                    this.AddIncomings(then_target, merge, predecessor.Unwrap(), phi as &MIRValue, incoming.value);
-                    this.AddIncomings(else_target, merge, predecessor.Unwrap(), phi as &MIRValue, incoming.value);
-                    predecessor.Unwrap().terminator = Some(this.context.New<MIRConditionalBranchInstruction>(incoming.value, then_target, else_target, this.context.VoidType()));
+                    this.AddIncomings(then_target, merge, predecessor, phi as &MIRValue, incoming.value);
+                    this.AddIncomings(else_target, merge, predecessor, phi as &MIRValue, incoming.value);
+                    predecessor.terminator = Some(this.context.New<MIRConditionalBranchInstruction>(incoming.value, then_target, else_target, this.context.VoidType()));
                     changed = true;
                     continue;
                 }

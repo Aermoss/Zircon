@@ -14,70 +14,62 @@
  * limitations under the License.
  */
 
-#[include "std/str" : *]
+const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-class Base64 {
-    fn Encode(string: &String) -> String {
+fn DigitValue(byte: u8) -> Option<u32> {
+    match byte {
+        b'A'..=b'Z' => Some((byte - b'A') as u32),
+        b'a'..=b'z' => Some((byte - b'a') as u32 + 26),
+        b'0'..=b'9' => Some((byte - b'0') as u32 + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None
+    }
+}
+
+pub class Base64 {
+    pub fn Encode(bytes: &[u8]) -> String {
         let mut result = String();
-        let table: *i8 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let length: u64 = string.Length();
-        let mut i: u64 = 0;
+        let mut rest = bytes;
 
-        while i < length {
-            let b0: u64 = (string[i] as u64) & 0xFF;
-            let b1: u64 = if i + 1 < length { (string[i + 1] as u64) & 0xFF } else { 0 };
-            let b2: u64 = if i + 2 < length { (string[i + 2] as u64) & 0xFF } else { 0 };
-            let triple: u64 = (b0 << 16) | (b1 << 8) | b2;
-            result += table[(triple >> 18) & 0x3F];
-            result += table[(triple >> 12) & 0x3F];
+        while rest.Length() > 0 {
+            let count = if rest.Length() < 3 { rest.Length() } else { 3 };
+            let mut group: u32 = 0;
 
-            if i + 1 < length {
-                result += table[(triple >> 6) & 0x3F];
-            } else {
-                result += '=';
+            for i in 0..3usize {
+                group = (group << 8) | (if i < count { rest[i] as u32 } else { 0 });
             }
 
-            if i + 2 < length {
-                result += table[triple & 0x3F];
-            } else {
-                result += '=';
-            } i += 3;
+            for i in 0..4usize {
+                result += if i <= count { ALPHABET[((group >> (18 - i as u32 * 6)) & 0x3F) as usize] as char } else { '=' };
+            }
+
+            rest = rest[count..];
         }
 
         result
     }
 
-    fn GetValue(c: i8) -> u64 {
-        if c >= 'A' && c <= 'Z' { (c - 'A') as u64 }
-        else if c >= 'a' && c <= 'z' { (c - 'a' + 26) as u64 }
-        else if c >= '0' && c <= '9' { (c - '0' + 52) as u64 }
-        else if c == '+' { 62 }
-        else if c == '/' { 63 }
-        else { 0 }
-    }
+    pub fn Decode(text: &str) -> Option<Vector<u8>> {
+        if text.Length() % 4 != 0 { return None; }
+        let mut digits = text;
+        if digits.EndsWith('=') { digits = digits[..digits.Length() - 1]; }
+        if digits.EndsWith('=') { digits = digits[..digits.Length() - 1]; }
+        let mut result = Vector<u8>();
+        let (mut group, mut bits) = (0u32, 0u32);
 
-    fn Decode(string: &String) -> String {
-        let mut result = String();
-        let length: u64 = string.Length();
-        let mut i: u64 = 0;
+        for byte in digits.AsBytes() {
+            group = (group << 6) | DigitValue(byte)?;
+            bits += 6;
 
-        while i < length {
-            let n0: u64 = Base64::GetValue(string[i]);
-            let n1: u64 = if i + 1 < length { Base64::GetValue(string[i + 1]) } else { 0 };
-            let n2: u64 = if i + 2 < length { Base64::GetValue(string[i + 2]) } else { 0 };
-            let n3: u64 = if i + 3 < length { Base64::GetValue(string[i + 3]) } else { 0 };
-            let triple: u64 = (n0 << 18) | (n1 << 12) | (n2 << 6) | n3;
-            result += ((triple >> 16) & 0xFF) as i8;
-
-            if i + 2 < length && string[i + 2] != '=' {
-                result += ((triple >> 8) & 0xFF) as i8;
+            if bits >= 8 {
+                bits -= 8;
+                result.PushBack((group >> bits) as u8);
+                group &= (1u32 << bits) - 1;
             }
-
-            if i + 3 < length && string[i + 3] != '=' {
-                result += (triple & 0xFF) as i8;
-            } i += 4;
         }
 
-        result
+        if group != 0 || bits >= 6 { return None; }
+        Some(result)
     }
 }

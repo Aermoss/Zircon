@@ -14,9 +14,11 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "src/Logger.zir", "src/Token.zir" : *]
+use src::Logger::{LogSeverity, Logger};
+use src::Source::{SourceFile, SourceSpan, Sources};
+use src::Token::{StringToDirective, StringToKeyword, Token, TokenType};
 
-class Lexer {
+pub class Lexer {
     file: Option<&SourceFile> = None,
     file_id: u32 = 0,
     length: usize = 0,
@@ -24,38 +26,22 @@ class Lexer {
     preprocessor = false,
     assembly = false;
 
-    fn IsDigit(&this, character: i8) -> bool {
-        character >= '0' && character <= '9'
+    fn IsAlpha(&this, character: u8) -> bool {
+        character.IsAsciiLetter() || character == b'_'
     }
 
-    fn IsHexDigit(&this, character: i8) -> bool {
-        (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || (character >= 'A' && character <= 'F')
+    fn IsAlphaNum(&this, character: u8) -> bool {
+        character.IsAsciiAlphanumeric() || character == b'_'
     }
 
-    fn IsBinDigit(&this, character: i8) -> bool {
-        character == '0' || character == '1'
-    }
-
-    fn IsOctDigit(&this, character: i8) -> bool {
-        character >= '0' && character <= '7'
-    }
-
-    fn IsAlpha(&this, character: i8) -> bool {
-        (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || character == '_'
-    }
-
-    fn IsAlphaNum(&this, character: i8) -> bool {
-        this.IsAlpha(character) || this.IsDigit(character)
-    }
-
-    fn CurrentChar(&this) -> i8 {
-        if this.index >= this.length { return '\0'; }
+    fn CurrentChar(&this) -> u8 {
+        if this.index >= this.length { return 0; }
         this.file.Unwrap().text[this.index]
     }
 
-    fn PeekChar(&this, offset: usize) -> i8 {
+    fn PeekChar(&this, offset: usize) -> u8 {
         let peek_index = this.index + offset;
-        if peek_index >= this.length { return '\0'; }
+        if peek_index >= this.length { return 0; }
         this.file.Unwrap().text[peek_index]
     }
 
@@ -79,6 +65,21 @@ class Lexer {
         lexer.ScanString(false)
     }
 
+    pub fn UnescapeCharacter(span: SourceSpan) -> Option<char> {
+        let mut lexer = Lexer();
+        lexer.Open(span.file);
+        lexer.index = span.start as usize;
+        let byte = lexer.IsByteLiteral();
+        let start = if byte { 2usize } else { 1usize };
+        let escaped = lexer.PeekChar(start) == b'\\';
+        let unicode = escaped && lexer.PeekChar(start + 1) == b'u';
+        let value = lexer.ScanString(false);
+        if byte { return if value.Length() == 1 && !unicode && (escaped || value[0].IsAscii()) { Some(value[0] as char) } else { None }; }
+        let (character, length) = char::Decode(value.AsBytes())?;
+        if length != value.Length() || (escaped && !unicode && length != 1) { return None; }
+        Some(character)
+    }
+
     pub fn AssemblyCode(span: SourceSpan) -> String {
         let mut lexer = Lexer();
         lexer.Open(span.file);
@@ -87,23 +88,23 @@ class Lexer {
     }
 
     fn SkipWhitespace(&mut this) {
-        while this.CurrentChar() == ' ' || this.CurrentChar() == '\t' || this.CurrentChar() == '\r' {
+        while this.CurrentChar() == b' ' || this.CurrentChar() == b'\t' || this.CurrentChar() == b'\r' {
             this.Advance(1);
         }
     }
 
     fn SkipComment(&mut this) -> bool {
-        if this.CurrentChar() == '/' {
-            if this.PeekChar(1) == '/' {
-                while this.CurrentChar() != '\n' && this.CurrentChar() != '\0' {
+        if this.CurrentChar() == b'/' {
+            if this.PeekChar(1) == b'/' {
+                while this.CurrentChar() != b'\n' && this.CurrentChar() != 0 {
                     this.Advance(1);
                 } return true;
-            } else if this.PeekChar(1) == '*' {
+            } else if this.PeekChar(1) == b'*' {
                 let span = this.Span();
                 this.Advance(2);
 
-                while this.CurrentChar() != '\0' {
-                    if this.CurrentChar() == '*' && this.PeekChar(1) == '/' {
+                while this.CurrentChar() != 0 {
+                    if this.CurrentChar() == b'*' && this.PeekChar(1) == b'/' {
                         this.Advance(2);
                         return true;
                     } this.Advance(1);
@@ -118,34 +119,43 @@ class Lexer {
     }
 
     fn IsRawString(&this) -> bool {
-        if this.CurrentChar() != 'r' { return false; }
-        let mut offset: usize = 1;
+        let mut offset: usize = if this.CurrentChar() == b'b' { 1 } else { 0 };
+        if this.PeekChar(offset) != b'r' { return false; }
+        offset += 1;
 
-        while this.PeekChar(offset) == '#' {
+        while this.PeekChar(offset) == b'#' {
             offset += 1;
         }
 
-        this.PeekChar(offset) == '"'
+        this.PeekChar(offset) == b'"'
+    }
+
+    fn IsByteLiteral(&this) -> bool {
+        this.CurrentChar() == b'b' && this.PeekChar(1) == b'\''
+    }
+
+    fn IsByteString(&this) -> bool {
+        this.CurrentChar() == b'b' && (this.PeekChar(1) == b'"' || this.IsRawString())
     }
 
     fn ScanRawString(&mut this, report: bool) -> String {
         let span = this.Span();
         let mut value = String();
         let mut hashes: usize = 0;
-        this.Advance(1);
+        this.Advance(if this.IsByteString() { 2 } else { 1 });
 
-        while this.CurrentChar() == '#' {
+        while this.CurrentChar() == b'#' {
             hashes += 1;
             this.Advance(1);
         }
 
         this.Advance(1);
 
-        while this.CurrentChar() != '\0' {
-            if this.CurrentChar() == '"' {
+        while this.CurrentChar() != 0 {
+            if this.CurrentChar() == b'"' {
                 let mut count: usize = 0;
 
-                while count < hashes && this.PeekChar(count + 1) == '#' {
+                while count < hashes && this.PeekChar(count + 1) == b'#' {
                     count += 1;
                 }
 
@@ -155,7 +165,7 @@ class Lexer {
                 }
             }
 
-            value += this.CurrentChar();
+            value.PushByte(this.CurrentChar());
             this.Advance(1);
         }
 
@@ -166,143 +176,107 @@ class Lexer {
         value
     }
 
-    fn AppendCodePoint(&this, value: &mut String, code: u32) {
-        if code < 0x80 {
-            value += code as i8;
-        } else if code < 0x800 {
-            value += (0xC0 | (code >> 6)) as i8;
-            value += (0x80 | (code & 0x3F)) as i8;
-        } else if code < 0x10000 {
-            value += (0xE0 | (code >> 12)) as i8;
-            value += (0x80 | ((code >> 6) & 0x3F)) as i8;
-            value += (0x80 | (code & 0x3F)) as i8;
-        } else {
-            value += (0xF0 | (code >> 18)) as i8;
-            value += (0x80 | ((code >> 12) & 0x3F)) as i8;
-            value += (0x80 | ((code >> 6) & 0x3F)) as i8;
-            value += (0x80 | (code & 0x3F)) as i8;
-        }
-    }
-
     fn ScanString(&mut this, report: bool) -> String {
         if this.IsRawString() {
             return this.ScanRawString(report);
         }
 
+        if this.IsByteLiteral() || this.IsByteString() { this.Advance(1); }
         let span = this.Span();
         let quote_char = this.CurrentChar();
         let mut value = String();
         this.Advance(1);
 
-        while this.CurrentChar() != quote_char && this.CurrentChar() != '\n' && this.CurrentChar() != '\0' {
-            if this.CurrentChar() == '\\' {
+        while this.CurrentChar() != quote_char && this.CurrentChar() != b'\n' && this.CurrentChar() != 0 {
+            if this.CurrentChar() == b'\\' {
                 this.Advance(1);
 
-                if this.CurrentChar() != '\0' {
+                if this.CurrentChar() != 0 {
                     let escaped = this.CurrentChar();
 
-                    if escaped == '\'' {
-                        value += "'";
-                    } else if escaped == '"' {
-                        value += "\"";
-                    } else if escaped == '?' {
-                        value += "\?";
-                    } else if escaped == '\\' {
-                        value += "\\";
-                    } else if escaped == 'a' {
-                        value += "\a";
-                    } else if escaped == 'b' {
-                        value += "\b";
-                    } else if escaped == 'f' {
-                        value += "\f";
-                    } else if escaped == 'n' {
-                        value += "\n";
-                    } else if escaped == 'r' {
-                        value += "\r";
-                    } else if escaped == 't' {
-                        value += "\t";
-                    } else if escaped == 'v' {
-                        value += "\v";
-                    } else if escaped == 'x' {
-                        this.Advance(1);
-                        let mut digits = String();
-
-                        while this.IsHexDigit(this.CurrentChar()) {
-                            digits += this.CurrentChar();
+                    match escaped {
+                        _ if escaped == b'\'' => { value += "'"; },
+                        b'"' => { value += "\""; },
+                        b'?' => { value += "\?"; },
+                        b'\\' => { value += "\\"; },
+                        b'a' => { value += "\a"; },
+                        b'b' => { value += "\b"; },
+                        b'f' => { value += "\f"; },
+                        b'n' => { value += "\n"; },
+                        b'r' => { value += "\r"; },
+                        b't' => { value += "\t"; },
+                        b'v' => { value += "\v"; },
+                        b'x' => {
                             this.Advance(1);
-                        } else {
-                            if report { Logger::Log("Invalid hexadecimal escape sequence.", span, LogSeverity::Error); }
-                        }
+                            let mut digits = String();
 
-                        if report && digits.Size() > 3 {
-                            Logger::Log("Hexadecimal escape sequence too long.", span, LogSeverity::Error);
-                        }
-
-                        if !digits.Empty() {
-                            value += digits.ToUnsignedInteger(16).Unwrap() as i8;
-                        }
-
-                        this.index -= 1;
-                    } else if escaped == 'u' {
-                        this.Advance(1);
-                        let mut digits = String();
-                        let mut valid = this.CurrentChar() == '{';
-
-                        if valid {
-                            this.Advance(1);
-
-                            while this.IsHexDigit(this.CurrentChar()) {
-                                digits += this.CurrentChar();
+                            while digits.Length() < 2 && this.CurrentChar().IsAsciiHexDigit() {
+                                digits.PushByte(this.CurrentChar());
                                 this.Advance(1);
                             }
 
-                            valid = this.CurrentChar() == '}' && !digits.Empty() && digits.Size() <= 7;
-                        }
+                            if report && digits.Empty() { Logger::Log("Invalid hexadecimal escape sequence.", span, LogSeverity::Error); }
 
-                        let code: u32 = if valid { digits.ToUnsignedInteger(16).Unwrap() as u32 } else { 0 };
+                            if !digits.Empty() {
+                                value.PushByte(digits.ToUnsignedInteger(16).Unwrap() as u8);
+                            }
 
-                        if valid && (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
-                            valid = false;
-                        }
-
-                        if valid {
-                            this.AppendCodePoint(&mut value, code);
-                        } else {
-                            if report { Logger::Log("Invalid Unicode escape sequence, expected '\\u{...}' with 1 to 6 hexadecimal digits of a valid code point.", span, LogSeverity::Error); }
-                            if this.CurrentChar() != '}' { this.index -= 1; }
-                        }
-                    } else if !this.IsOctDigit(escaped) {
-                        if report {
-                            let mut message = "Unknown escape sequence '\\".ToString();
-                            message += escaped;
-                            message += "'.";
-                            Logger::Log(&message, span, LogSeverity::Error);
-                        }
-
-                        this.index -= 1;
-                    } else {
-                        let mut digits = String();
-
-                        while this.IsOctDigit(this.CurrentChar()) {
-                            digits += this.CurrentChar();
+                            this.index -= 1;
+                        },
+                        b'u' => {
                             this.Advance(1);
-                        } else {
-                            if report { Logger::Log("Invalid octal escape sequence.", span, LogSeverity::Error); }
-                        }
+                            let mut digits = String();
+                            let mut valid = this.CurrentChar() == b'{';
 
-                        if report && digits.Size() > 4 {
-                            Logger::Log("Octal escape sequence too long.", span, LogSeverity::Error);
-                        }
+                            if valid {
+                                this.Advance(1);
 
-                        if !digits.Empty() {
-                            value += digits.ToUnsignedInteger(8).Unwrap() as i8;
-                        }
+                                while this.CurrentChar().IsAsciiHexDigit() {
+                                    digits.PushByte(this.CurrentChar());
+                                    this.Advance(1);
+                                }
 
-                        this.index -= 1;
+                                valid = this.CurrentChar() == b'}' && !digits.Empty() && digits.Size() <= 7;
+                            }
+
+                            let character = if valid { char::FromCodePoint(digits.ToUnsignedInteger(16).Unwrap() as u32) } else { None };
+
+                            if let Some(character) = character {
+                                value += character;
+                            } else {
+                                if report { Logger::Log("Invalid Unicode escape sequence, expected '\\u{...}' with 1 to 6 hexadecimal digits of a valid code point.", span, LogSeverity::Error); }
+                                if this.CurrentChar() != b'}' { this.index -= 1; }
+                            }
+                        },
+                        _ if !escaped.ToDigit(8).IsSome() => {
+                            if report {
+                                let mut message = "Unknown escape sequence '\\".ToString();
+                                message.PushByte(escaped);
+                                message += "'.";
+                                Logger::Log(&message, span, LogSeverity::Error);
+                            }
+
+                            this.index -= 1;
+                        },
+                        _ => {
+                            let mut digits = String();
+
+                            while digits.Length() < 3 && this.CurrentChar().ToDigit(8).IsSome() {
+                                digits.PushByte(this.CurrentChar());
+                                this.Advance(1);
+                            }
+
+                            let code = digits.ToUnsignedInteger(8).UnwrapOr(0);
+                            if report && digits.Empty() { Logger::Log("Invalid octal escape sequence.", span, LogSeverity::Error); }
+                            if report && code > 0xFF { Logger::Log("Octal escape sequence '\\" + digits + "' does not fit in a byte.", span, LogSeverity::Error); }
+                            if !digits.Empty() { value.PushByte(code as u8); }
+
+                            this.index -= 1;
+                        }
                     } this.Advance(1);
                 }
             } else {
-                value += this.CurrentChar();
+                value.PushByte(this.CurrentChar());
                 this.Advance(1);
             }
         }
@@ -317,15 +291,34 @@ class Lexer {
     }
 
     fn LexString(&mut this) -> Token {
-        let mut token: Token = undefined;
+        let mut token = Token(TokenType::Unknown, this.Span());
         token.span = this.Span();
-        token._type = if this.CurrentChar() == '\'' { TokenType::Character } else { TokenType::String };
+        token._type = if this.IsByteLiteral() { TokenType::Byte } else if this.IsByteString() { TokenType::ByteString } else if this.CurrentChar() == b'\'' { TokenType::Character } else { TokenType::String };
         this.ScanString(true);
+        if token._type == TokenType::ByteString { this.CheckByteString(token.span.start as usize); }
         token
     }
 
+    fn CheckByteString(&this, start: usize) {
+        let text = this.file.Unwrap().text[start..this.index];
+        let raw = text[1] == b'r';
+        let mut i: usize = 0;
+
+        while i < text.Length() {
+            let unicode = !raw && text[i] == b'\\' && i + 1 < text.Length() && text[i + 1] == b'u';
+
+            if unicode || !text[i].IsAscii() {
+                let span = SourceSpan { file: this.file_id, start: (start + i) as u32, end: (start + i + 1) as u32 };
+                Logger::Log("A byte string can only hold ASCII characters and bytes such as '\\xFF'; write other text as '\"...\".AsBytes()'.", span, LogSeverity::Error);
+                return;
+            }
+
+            i += if !raw && text[i] == b'\\' { 2 } else { 1 };
+        }
+    }
+
     fn IsLabel(&this) -> bool {
-        if this.CurrentChar() != '\'' || !this.IsAlpha(this.PeekChar(1)) {
+        if this.CurrentChar() != b'\'' || !this.IsAlpha(this.PeekChar(1)) {
             return false;
         }
 
@@ -335,11 +328,11 @@ class Lexer {
             offset += 1;
         }
 
-        this.PeekChar(offset) != '\''
+        this.PeekChar(offset) != b'\''
     }
 
     fn LexLabel(&mut this) -> Token {
-        let mut token: Token = undefined;
+        let mut token = Token(TokenType::Unknown, this.Span());
         (token._type, token.span) = (TokenType::Label, this.Span());
         this.Advance(1);
 
@@ -351,75 +344,75 @@ class Lexer {
     }
 
     fn LexNumber(&mut this) -> Token {
-        let mut token: Token = undefined;
+        let mut token = Token(TokenType::Unknown, this.Span());
         token.span = this.Span();
         token._type = TokenType::Integer;
 
-        if this.CurrentChar() == '0' {
+        if this.CurrentChar() == b'0' {
             this.Advance(1);
 
-            if this.CurrentChar() == 'x' || this.CurrentChar() == 'X' {
+            if this.CurrentChar() == b'x' || this.CurrentChar() == b'X' {
                 this.Advance(1);
 
-                while this.IsHexDigit(this.CurrentChar()) || (this.CurrentChar() == '_' && this.IsHexDigit(this.PeekChar(1))) {
+                while this.CurrentChar().IsAsciiHexDigit() || (this.CurrentChar() == b'_' && this.PeekChar(1).IsAsciiHexDigit()) {
                     this.Advance(1);
                 }
-            } else if this.CurrentChar() == 'b' || this.CurrentChar() == 'B' {
+            } else if this.CurrentChar() == b'b' || this.CurrentChar() == b'B' {
                 this.Advance(1);
 
-                while this.IsBinDigit(this.CurrentChar()) || (this.CurrentChar() == '_' && this.IsBinDigit(this.PeekChar(1))) {
+                while this.CurrentChar().ToDigit(2).IsSome() || (this.CurrentChar() == b'_' && this.PeekChar(1).ToDigit(2).IsSome()) {
                     this.Advance(1);
                 }
-            } else if this.CurrentChar() == 'o' || this.CurrentChar() == 'O' {
+            } else if this.CurrentChar() == b'o' || this.CurrentChar() == b'O' {
                 this.Advance(1);
 
-                while this.IsOctDigit(this.CurrentChar()) || (this.CurrentChar() == '_' && this.IsOctDigit(this.PeekChar(1))) {
+                while this.CurrentChar().ToDigit(8).IsSome() || (this.CurrentChar() == b'_' && this.PeekChar(1).ToDigit(8).IsSome()) {
                     this.Advance(1);
                 }
             } else {
-                while this.IsDigit(this.CurrentChar()) || (this.CurrentChar() == '_' && this.IsDigit(this.PeekChar(1))) {
+                while this.CurrentChar().IsAsciiDigit() || (this.CurrentChar() == b'_' && this.PeekChar(1).IsAsciiDigit()) {
                     this.Advance(1);
                 }
             }
         } else {
-            while this.IsDigit(this.CurrentChar()) || (this.CurrentChar() == '_' && this.IsDigit(this.PeekChar(1))) {
+            while this.CurrentChar().IsAsciiDigit() || (this.CurrentChar() == b'_' && this.PeekChar(1).IsAsciiDigit()) {
                 this.Advance(1);
             }
         }
 
-        if this.CurrentChar() == '.' && this.IsDigit(this.PeekChar(1)) {
+        if this.CurrentChar() == b'.' && this.PeekChar(1).IsAsciiDigit() {
             token._type = TokenType::Float;
             this.Advance(1);
 
-            while this.IsDigit(this.CurrentChar()) || (this.CurrentChar() == '_' && this.IsDigit(this.PeekChar(1))) {
+            while this.CurrentChar().IsAsciiDigit() || (this.CurrentChar() == b'_' && this.PeekChar(1).IsAsciiDigit()) {
                 this.Advance(1);
             }
         }
 
-        if this.CurrentChar() == 'e' || this.CurrentChar() == 'E' {
+        if this.CurrentChar() == b'e' || this.CurrentChar() == b'E' {
             token._type = TokenType::Float;
             this.Advance(1);
 
-            if this.CurrentChar() == '+' || this.CurrentChar() == '-' {
+            if this.CurrentChar() == b'+' || this.CurrentChar() == b'-' {
                 this.Advance(1);
             }
 
-            while this.IsDigit(this.CurrentChar()) || (this.CurrentChar() == '_' && this.IsDigit(this.PeekChar(1))) {
+            while this.CurrentChar().IsAsciiDigit() || (this.CurrentChar() == b'_' && this.PeekChar(1).IsAsciiDigit()) {
                 this.Advance(1);
             }
         }
 
-        if this.CurrentChar() == 'i' || this.CurrentChar() == 'u' {
+        if this.CurrentChar() == b'i' || this.CurrentChar() == b'u' {
             this.Advance(1);
 
             while this.IsAlphaNum(this.CurrentChar()) {
                 this.Advance(1);
             }
-        } else if this.CurrentChar() == 'f' {
+        } else if this.CurrentChar() == b'f' {
             token._type = TokenType::Float;
             this.Advance(1);
 
-            while this.IsDigit(this.CurrentChar()) || (this.CurrentChar() == '_' && this.IsDigit(this.PeekChar(1))) {
+            while this.CurrentChar().IsAsciiDigit() || (this.CurrentChar() == b'_' && this.PeekChar(1).IsAsciiDigit()) {
                 this.Advance(1);
             }
         }
@@ -428,20 +421,20 @@ class Lexer {
     }
 
     fn LexIdentifier(&mut this) -> Token {
-        let mut token: Token = undefined;
+        let mut token = Token(TokenType::Unknown, this.Span());
         token.span = this.Span();
         let start = this.index;
 
         loop {
-            let byte = this.CurrentChar() as u8;
+            let byte = this.CurrentChar();
 
-            if byte > 0x7F {
+            if !byte.IsAscii() {
                 this.Advance(if (byte & 0xE0) == 0xC0 { 2 } else if (byte & 0xF0) == 0xE0 { 3 } else { 4 });
             } else {
                 let accepted = if this.index > start {
-                    this.IsAlphaNum(byte as i8)
+                    this.IsAlphaNum(byte)
                 } else {
-                    this.IsAlpha(byte as i8)
+                    this.IsAlpha(byte)
                 };
 
                 if accepted {
@@ -452,7 +445,7 @@ class Lexer {
             }
         }
 
-        let text = String(&this.file.Unwrap().text, start, this.index - start);
+        let text = this.file.Unwrap().text.SubString(start, this.index - start);
 
         if this.preprocessor {
             token._type = StringToDirective(&text);
@@ -472,199 +465,228 @@ class Lexer {
     }
 
     fn LexSymbol(&mut this) -> Token {
-        let mut token: Token = undefined;
+        let mut token = Token(TokenType::Unknown, this.Span());
         token.span = this.Span();
         let current = this.CurrentChar();
         let next = this.PeekChar(1);
 
-        if current == '@' {
-            token._type = TokenType::At;
-            this.Advance(1);
-        } else if current == '#' && next == '[' {
-            this.preprocessor = true;
-            token._type = TokenType::PreprocessorStart;
-            this.Advance(2);
-        } else if current == '+' {
-            if next == '=' {
-                token._type = TokenType::PlusAssign;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::Plus;
+        match current {
+            b'@' => {
+                token._type = TokenType::At;
                 this.Advance(1);
-            }
-        } else if current == '-' {
-            if next == '=' {
-                token._type = TokenType::MinusAssign;
+            },
+            b'#' if next == b'[' => {
+                this.preprocessor = true;
+                token._type = TokenType::PreprocessorStart;
                 this.Advance(2);
-            } else if next == '>' {
-                token._type = TokenType::Arrow;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::Minus;
-                this.Advance(1);
-            }
-        } else if current == '*' {
-            if next == '=' {
-                token._type = TokenType::MulAssign;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::Mul;
-                this.Advance(1);
-            }
-        } else if current == '/' {
-            if next == '=' {
-                token._type = TokenType::DivAssign;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::Div;
-                this.Advance(1);
-            }
-        } else if current == '%' {
-            if next == '=' {
-                token._type = TokenType::ModAssign;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::Mod;
-                this.Advance(1);
-            }
-        } else if current == '<' {
-            if next == '<' && this.PeekChar(2) == '=' {
-                token._type = TokenType::LeftShiftAssign;
-                this.Advance(3);
-            } else if next == '=' {
-                token._type = TokenType::LessEqual;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::Less;
-                this.Advance(1);
-            }
-        } else if current == '>' {
-            if next == '>' && this.PeekChar(2) == '=' {
-                token._type = TokenType::RightShiftAssign;
-                this.Advance(3);
-            } else if next == '=' {
-                token._type = TokenType::GreaterEqual;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::Greater;
-                this.Advance(1);
-            }
-        } else if current == '&' {
-            if next == '&' {
-                token._type = TokenType::And;
-                this.Advance(2);
-            } else if next == '=' {
-                token._type = TokenType::AndAssign;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::BitwiseAnd;
-                this.Advance(1);
-            }
-        } else if current == '|' {
-            if next == '|' {
-                token._type = TokenType::Or;
-                this.Advance(2);
-            } else if next == '=' {
-                token._type = TokenType::OrAssign;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::BitwiseOr;
-                this.Advance(1);
-            }
-        } else if current == '^' {
-            if next == '=' {
-                token._type = TokenType::XorAssign;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::BitwiseXor;
-                this.Advance(1);
-            }
-        } else if current == '=' {
-            if next == '=' {
-                token._type = TokenType::Equal;
-                this.Advance(2);
-            } else if next == '>' {
-                token._type = TokenType::FatArrow;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::Assign;
-                this.Advance(1);
-            }
-        } else if current == '!' {
-            if next == '=' {
-                token._type = TokenType::NotEqual;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::Not;
-                this.Advance(1);
-            }
-        } else if current == '?' {
-            token._type = TokenType::QuestionMark;
-            this.Advance(1);
-        } else if current == '~' {
-            token._type = TokenType::Tilde;
-            this.Advance(1);
-        } else if current == '.' {
-            if next == '.' {
-                if this.PeekChar(2) == '.' {
-                    token._type = TokenType::ThreeDot;
-                    this.Advance(3);
-                } else {
-                    token._type = TokenType::TwoDot;
+            },
+            b'+' => {
+                if next == b'=' {
+                    token._type = TokenType::PlusAssign;
                     this.Advance(2);
+                } else {
+                    token._type = TokenType::Plus;
+                    this.Advance(1);
                 }
-            } else {
-                token._type = TokenType::Dot;
+            },
+            b'-' => {
+                if next == b'=' {
+                    token._type = TokenType::MinusAssign;
+                    this.Advance(2);
+                } else if next == b'>' {
+                    token._type = TokenType::Arrow;
+                    this.Advance(2);
+                } else {
+                    token._type = TokenType::Minus;
+                    this.Advance(1);
+                }
+            },
+            b'*' => {
+                if next == b'=' {
+                    token._type = TokenType::MulAssign;
+                    this.Advance(2);
+                } else {
+                    token._type = TokenType::Mul;
+                    this.Advance(1);
+                }
+            },
+            b'/' => {
+                if next == b'=' {
+                    token._type = TokenType::DivAssign;
+                    this.Advance(2);
+                } else {
+                    token._type = TokenType::Div;
+                    this.Advance(1);
+                }
+            },
+            b'%' => {
+                if next == b'=' {
+                    token._type = TokenType::ModAssign;
+                    this.Advance(2);
+                } else {
+                    token._type = TokenType::Mod;
+                    this.Advance(1);
+                }
+            },
+            b'<' => {
+                if next == b'<' && this.PeekChar(2) == b'=' {
+                    token._type = TokenType::LeftShiftAssign;
+                    this.Advance(3);
+                } else if next == b'=' {
+                    token._type = TokenType::LessEqual;
+                    this.Advance(2);
+                } else {
+                    token._type = TokenType::Less;
+                    this.Advance(1);
+                }
+            },
+            b'>' => {
+                if next == b'>' && this.PeekChar(2) == b'=' {
+                    token._type = TokenType::RightShiftAssign;
+                    this.Advance(3);
+                } else if next == b'=' {
+                    token._type = TokenType::GreaterEqual;
+                    this.Advance(2);
+                } else {
+                    token._type = TokenType::Greater;
+                    this.Advance(1);
+                }
+            },
+            b'&' => {
+                if next == b'&' {
+                    token._type = TokenType::And;
+                    this.Advance(2);
+                } else if next == b'=' {
+                    token._type = TokenType::AndAssign;
+                    this.Advance(2);
+                } else {
+                    token._type = TokenType::BitwiseAnd;
+                    this.Advance(1);
+                }
+            },
+            b'|' => {
+                if next == b'|' {
+                    token._type = TokenType::Or;
+                    this.Advance(2);
+                } else if next == b'=' {
+                    token._type = TokenType::OrAssign;
+                    this.Advance(2);
+                } else {
+                    token._type = TokenType::BitwiseOr;
+                    this.Advance(1);
+                }
+            },
+            b'^' => {
+                if next == b'=' {
+                    token._type = TokenType::XorAssign;
+                    this.Advance(2);
+                } else {
+                    token._type = TokenType::BitwiseXor;
+                    this.Advance(1);
+                }
+            },
+            b'=' => {
+                if next == b'=' {
+                    token._type = TokenType::Equal;
+                    this.Advance(2);
+                } else if next == b'>' {
+                    token._type = TokenType::FatArrow;
+                    this.Advance(2);
+                } else {
+                    token._type = TokenType::Assign;
+                    this.Advance(1);
+                }
+            },
+            b'!' => {
+                if next == b'=' {
+                    token._type = TokenType::NotEqual;
+                    this.Advance(2);
+                } else {
+                    token._type = TokenType::Not;
+                    this.Advance(1);
+                }
+            },
+            b'?' => {
+                token._type = TokenType::QuestionMark;
                 this.Advance(1);
-            }
-        } else if current == ',' {
-            token._type = TokenType::Comma;
-            this.Advance(1);
-        } else if current == ':' {
-            if next == ':' {
-                token._type = TokenType::DoubleColon;
-                this.Advance(2);
-            } else {
-                token._type = TokenType::Colon;
+            },
+            b'~' => {
+                token._type = TokenType::Tilde;
                 this.Advance(1);
-            }
-        } else if current == ';' {
-            if this.assembly {
-                Logger::Log("Expected an assembly block before the semicolon.", &token, LogSeverity::Error);
-            }
+            },
+            b'.' => {
+                if next == b'.' {
+                    if this.PeekChar(2) == b'.' {
+                        token._type = TokenType::ThreeDot;
+                        this.Advance(3);
+                    } else {
+                        token._type = TokenType::TwoDot;
+                        this.Advance(2);
+                    }
+                } else {
+                    token._type = TokenType::Dot;
+                    this.Advance(1);
+                }
+            },
+            b',' => {
+                token._type = TokenType::Comma;
+                this.Advance(1);
+            },
+            b':' => {
+                if next == b':' {
+                    token._type = TokenType::DoubleColon;
+                    this.Advance(2);
+                } else {
+                    token._type = TokenType::Colon;
+                    this.Advance(1);
+                }
+            },
+            b';' => {
+                if this.assembly {
+                    Logger::Log("Expected an assembly block before the semicolon.", &token, LogSeverity::Error);
+                }
 
-            token._type = TokenType::Semicolon;
-            this.Advance(1);
-        } else if current == '(' {
-            token._type = TokenType::LeftParen;
-            this.Advance(1);
-        } else if current == ')' {
-            token._type = TokenType::RightParen;
-            this.Advance(1);
-        } else if current == '[' {
-            token._type = TokenType::LeftBracket;
-            this.Advance(1);
-        } else if current == ']' {
-            if this.preprocessor {
-                this.preprocessor = false;
-                token._type = TokenType::PreprocessorEnd;
+                token._type = TokenType::Semicolon;
                 this.Advance(1);
-            } else {
-                token._type = TokenType::RightBracket;
+            },
+            b'(' => {
+                token._type = TokenType::LeftParen;
+                this.Advance(1);
+            },
+            b')' => {
+                token._type = TokenType::RightParen;
+                this.Advance(1);
+            },
+            b'[' => {
+                token._type = TokenType::LeftBracket;
+                this.Advance(1);
+            },
+            b']' => {
+                if this.preprocessor {
+                    this.preprocessor = false;
+                    token._type = TokenType::PreprocessorEnd;
+                    this.Advance(1);
+                } else {
+                    token._type = TokenType::RightBracket;
+                    this.Advance(1);
+                }
+            },
+            b'{' => {
+                token._type = TokenType::LeftBrace;
+                this.Advance(1);
+            },
+            b'}' => {
+                token._type = TokenType::RightBrace;
+                this.Advance(1);
+            },
+            b'\\' => {
+                token._type = TokenType::Backslash;
+                this.Advance(1);
+            },
+            _ => {
+                Logger::Log("Invalid symbol '" + (current as char) + "'.", &token, LogSeverity::Error);
                 this.Advance(1);
             }
-        } else if current == '{' {
-            token._type = TokenType::LeftBrace;
-            this.Advance(1);
-        } else if current == '}' {
-            token._type = TokenType::RightBrace;
-            this.Advance(1);
-        } else if current == '\\' {
-            token._type = TokenType::Backslash;
-            this.Advance(1);
-        } else {
-            Logger::Log("Invalid symbol '" + current.ToString() + "'.", &token, LogSeverity::Error);
-            this.Advance(1);
         }
 
         token
@@ -676,18 +698,18 @@ class Lexer {
         let (mut value, mut accumulator) = (String(), String());
         this.Advance(1);
 
-        while this.CurrentChar() != '\0' {
+        while this.CurrentChar() != 0 {
             let mut character = this.CurrentChar();
 
-            if character == '\r' {
-                if this.PeekChar(1) == '\n' {
+            if character == b'\r' {
+                if this.PeekChar(1) == b'\n' {
                     this.Advance(1);
-                } character = '\n';
+                } character = b'\n';
             }
 
-            if character == '{' {
+            if character == b'{' {
                 indent += 1;
-            } else if character == '}' {
+            } else if character == b'}' {
                 indent -= 1;
 
                 if indent == 0 {
@@ -695,17 +717,17 @@ class Lexer {
                 }
             }
 
-            if character != ' ' && character != '\t' && character != '\n' {
+            if character != b' ' && character != b'\t' && character != b'\n' {
                 if !accumulator.Empty() {
                     value += accumulator;
                     accumulator.Clear();
                 }
 
                 state = false;
-                value += character;
+                value.PushByte(character);
             } else if !state {
-                state = character == '\n';
-                accumulator += character;
+                state = character == b'\n';
+                accumulator.PushByte(character);
             } this.Advance(1);
         }
 
@@ -719,7 +741,7 @@ class Lexer {
     }
 
     fn LexAssembly(&mut this) -> Token {
-        let mut token: Token = undefined;
+        let mut token = Token(TokenType::Unknown, this.Span());
         (token._type, token.span) = (TokenType::AssemblyText, this.Span());
         this.ScanAssembly(true);
         token
@@ -730,14 +752,14 @@ class Lexer {
         this.index = 0;
         let mut tokens = Vector<Token>();
 
-        while this.CurrentChar() != '\0' {
+        while this.CurrentChar() != 0 {
             this.SkipWhitespace();
 
-            if this.CurrentChar() == '\0' {
+            if this.CurrentChar() == 0 {
                 break;
             }
 
-            if this.CurrentChar() == '\n' {
+            if this.CurrentChar() == b'\n' {
                 this.Advance(1);
                 continue;
             }
@@ -750,13 +772,13 @@ class Lexer {
 
             let mut token = if this.IsLabel() {
                 this.LexLabel()
-            } else if character == '"' || character == '\'' || this.IsRawString() {
+            } else if character == b'"' || character == b'\'' || this.IsRawString() || this.IsByteLiteral() || this.IsByteString() {
                 this.LexString()
-            } else if this.IsDigit(character) {
+            } else if character.IsAsciiDigit() {
                 this.LexNumber()
-            } else if this.IsAlpha(character) || (character as u8) > 0x7F {
+            } else if this.IsAlpha(character) || !character.IsAscii() {
                 this.LexIdentifier()
-            } else if this.assembly && character == '{' {
+            } else if this.assembly && character == b'{' {
                 this.LexAssembly()
             } else {
                 this.LexSymbol()
@@ -766,9 +788,7 @@ class Lexer {
             tokens.PushBack(token);
         }
 
-        let mut eof: Token = undefined;
-        (eof._type, eof.span) = (TokenType::EndOfFile, this.Span());
-        tokens.PushBack(eof);
+        tokens.PushBack(Token(TokenType::EndOfFile, this.Span()));
         tokens
     }
 }

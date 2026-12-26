@@ -14,11 +14,18 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/set", "std/file", "src/Lexer.zir", "src/Token.zir", "src/Logger.zir" : *]
+use std::file::*;
+use std::path::Path;
+use std::set::Set;
+use src::Lexer::Lexer;
+use src::Logger::{LogSeverity, Logger};
+use src::Source::SourceSpan;
+use src::Token::{Token, TokenType};
 
-class Preprocessor {
+pub class Preprocessor {
     pub defines = Set<String>(),
     pub include_paths = Vector<String>(),
+    pub includes = Vector<(String, SourceSpan)>(),
     included_paths = Set<String>(),
     conditions = Vector<bool>(),
     taken = Vector<bool>(),
@@ -78,11 +85,7 @@ class Preprocessor {
     }
 
     pub fn Condition(&this) -> bool {
-        for condition in this.conditions {
-            if !condition { return false; }
-        }
-
-        true
+        this.conditions.Iter().All(|condition| condition)
     }
 
     fn ProcessPrimary(&mut this) -> bool {
@@ -136,33 +139,33 @@ class Preprocessor {
         this.ProcessOrExpression()
     }
 
-    fn FindModuleIn(&this, directory: &String, name: &String) -> (String, bool) {
-        let mut path = JoinPath(directory, name);
+    fn FindModuleIn(&this, directory: &Path, name: &String) -> (String, bool) {
+        let mut path = directory.Join(name);
 
         if !PathExists(&path) {
             return (String(), false);
         }
 
         if FolderExists(&path) {
-            path = JoinPath(&path, String("Entry.zir"));
+            path = path.Join("Entry.zir");
 
             if !PathExists(&path) {
                 return (String(), true);
             }
         }
 
-        (AbsolutePath(&path).Unwrap(), false)
+        (AbsolutePath(&path).Unwrap().ToString(), false)
     }
 
     fn FindModule(&this, name: &String) -> (String, bool) {
-        let (path, mut missing_entry) = this.FindModuleIn(&SplitPath(this.file.Copy()).0, name);
+        let (path, mut missing_entry) = this.FindModuleIn(&Path(&this.file).Parent(), name);
 
         if !path.Empty() {
             return (path, false);
         }
 
         for include_path in this.include_paths {
-            let (path, missing) = this.FindModuleIn(include_path, name);
+            let (path, missing) = this.FindModuleIn(&Path(include_path), name);
 
             if !path.Empty() {
                 return (path, false);
@@ -178,18 +181,23 @@ class Preprocessor {
         let name = Lexer::Unescape(token.span);
         let (path, missing_entry) = this.FindModule(&name);
 
+        if name.StartsWith("std/") {
+            Logger::Log("'" + name + "' is a module, bring its names with 'use " + name.Replace("/", "::") + "::*;' instead of '#[include]'.", &token, LogSeverity::Error);
+            return;
+        }
+
         if path.Empty() {
             Logger::Log("Module '" + name + (if missing_entry { "' entry point not found." } else { "' not found." }), &token, LogSeverity::Error);
             return;
         }
 
-        if this.included_paths.Contains(path.Copy() #[if WINDOWS || DARWIN] .ToLower() #[endif]) {
-            return;
-        }
+        let key = path.Copy() #[if WINDOWS || DARWIN] .ToLower() #[endif];
+        if this.included_paths.Contains(&key) { return; }
+        this.includes.PushBack((key, token.span));
 
         let source = match File::ReadText(&path) {
-            Result<String, IOError>::Ok(source) => source,
-            Result<String, IOError>::Err(error) => {
+            Ok(source) => source,
+            Err(error) => {
                 Logger::Log("Failed to read module '" + name + "': " + error.ToString() + ".", &token, LogSeverity::Error);
                 return;
             }
@@ -286,7 +294,7 @@ class Preprocessor {
     }
 
     pub fn Process(&mut this, tokens: &Vector<Token>, file: &String) -> Vector<Token> {
-        (this.tokens, this.index, this.file) = (tokens.Copy(), 0, AbsolutePath(file).Unwrap());
+        (this.tokens, this.index, this.file) = (tokens.Copy(), 0, AbsolutePath(file).Unwrap().ToString());
         this.included_paths.Insert(this.file.Copy() #[if WINDOWS || DARWIN] .ToLower() #[endif]);
         let mut result = Vector<Token>();
 

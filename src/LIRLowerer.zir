@@ -14,8 +14,12 @@
  * limitations under the License.
  */
 
-#[include "std/opt", "std/str", "std/vec", "std/map",
-    "src/MIR.zir", "src/MIRAnalysis.zir", "src/LIR.zir", "src/Logger.zir" : *]
+use std::map::Map;
+use std::sys::{HostSigned, HostUnsigned, SameObject};
+use src::LIR::*;
+use src::Logger::{LogSeverity, Logger};
+use src::MIR::*;
+use src::MIRAnalysis::MIROperands;
 
 enum LIRAssemblyKind: u8 {
     Unknown, Branch, Plain, Register, Immediate, Load, Store, Upper, Jump, LoadImmediate, LoadAddress,
@@ -45,27 +49,28 @@ fn LIRAssemblyForm(name: &String) -> (LIROpcode, LIRAssemblyKind, usize) {
     for opcode in atomics { if opcode.ToString() == name { return (opcode, LIRAssemblyKind::Atomic, if opcode == LIROpcode::LrW { 2 } else { 3 }); } }
     for opcode in branches { if opcode.ToString() == name { return (opcode, LIRAssemblyKind::Branch, 0); } }
 
-    if name == "br" { (LIROpcode::Br, LIRAssemblyKind::Jump, 1) }
-    else if name == "li" { (LIROpcode::Li, LIRAssemblyKind::LoadImmediate, 2) }
-    else if name == "la" { (LIROpcode::La, LIRAssemblyKind::LoadAddress, 2) }
-    else if name == "mv" { (LIROpcode::Addi, LIRAssemblyKind::Move, 2) }
-    else if name == "not" { (LIROpcode::Xori, LIRAssemblyKind::Not, 2) }
-    else if name == "neg" { (LIROpcode::Sub, LIRAssemblyKind::ZeroLeft, 2) }
-    else if name == "seqz" { (LIROpcode::Sltiu, LIRAssemblyKind::SetZero, 2) }
-    else if name == "snez" { (LIROpcode::Sltu, LIRAssemblyKind::ZeroLeft, 2) }
-    else if name == "sltz" { (LIROpcode::Slt, LIRAssemblyKind::ZeroRight, 2) }
-    else if name == "sgtz" { (LIROpcode::Slt, LIRAssemblyKind::ZeroLeft, 2) }
-    else if name == "csrr" { (LIROpcode::Csrrs, LIRAssemblyKind::CSRRead, 2) }
-    else if name == "csrw" { (LIROpcode::Csrrw, LIRAssemblyKind::CSRWrite, 2) }
-    else if name == "csrs" { (LIROpcode::Csrrs, LIRAssemblyKind::CSRWrite, 2) }
-    else if name == "csrc" { (LIROpcode::Csrrc, LIRAssemblyKind::CSRWrite, 2) }
-    else if name == "csrwi" { (LIROpcode::Csrrwi, LIRAssemblyKind::CSRWrite, 2) }
-    else if name == "csrsi" { (LIROpcode::Csrrsi, LIRAssemblyKind::CSRWrite, 2) }
-    else if name == "csrci" { (LIROpcode::Csrrci, LIRAssemblyKind::CSRWrite, 2) }
-    else if name == "rdcycle" || name == "rdtime" || name == "rdinstret" { (LIROpcode::Csrrs, LIRAssemblyKind::Counter, 1) }
-    else if name == "beqz" || name == "bnez" || name == "blez" || name == "bgez" || name == "bltz" || name == "bgtz"
-        || name == "bgt" || name == "ble" || name == "bgtu" || name == "bleu" { (LIROpcode::B, LIRAssemblyKind::Branch, 0) }
-    else { (LIROpcode::Nop, LIRAssemblyKind::Unknown, 0) }
+    match name {
+        "br" => (LIROpcode::Br, LIRAssemblyKind::Jump, 1),
+        "li" => (LIROpcode::Li, LIRAssemblyKind::LoadImmediate, 2),
+        "la" => (LIROpcode::La, LIRAssemblyKind::LoadAddress, 2),
+        "mv" => (LIROpcode::Addi, LIRAssemblyKind::Move, 2),
+        "not" => (LIROpcode::Xori, LIRAssemblyKind::Not, 2),
+        "neg" => (LIROpcode::Sub, LIRAssemblyKind::ZeroLeft, 2),
+        "seqz" => (LIROpcode::Sltiu, LIRAssemblyKind::SetZero, 2),
+        "snez" => (LIROpcode::Sltu, LIRAssemblyKind::ZeroLeft, 2),
+        "sltz" => (LIROpcode::Slt, LIRAssemblyKind::ZeroRight, 2),
+        "sgtz" => (LIROpcode::Slt, LIRAssemblyKind::ZeroLeft, 2),
+        "csrr" => (LIROpcode::Csrrs, LIRAssemblyKind::CSRRead, 2),
+        "csrw" => (LIROpcode::Csrrw, LIRAssemblyKind::CSRWrite, 2),
+        "csrs" => (LIROpcode::Csrrs, LIRAssemblyKind::CSRWrite, 2),
+        "csrc" => (LIROpcode::Csrrc, LIRAssemblyKind::CSRWrite, 2),
+        "csrwi" => (LIROpcode::Csrrwi, LIRAssemblyKind::CSRWrite, 2),
+        "csrsi" => (LIROpcode::Csrrsi, LIRAssemblyKind::CSRWrite, 2),
+        "csrci" => (LIROpcode::Csrrci, LIRAssemblyKind::CSRWrite, 2),
+        "rdcycle" | "rdtime" | "rdinstret" => (LIROpcode::Csrrs, LIRAssemblyKind::Counter, 1),
+        "beqz" | "bnez" | "blez" | "bgez" | "bltz" | "bgtz" | "bgt" | "ble" | "bgtu" | "bleu" => (LIROpcode::B, LIRAssemblyKind::Branch, 0),
+        _ => (LIROpcode::Nop, LIRAssemblyKind::Unknown, 0)
+    }
 }
 
 class LIRPhiEdge {
@@ -91,9 +96,9 @@ class LIRConstant {
     }
 }
 
-class LIRLowerer {
+pub class LIRLowerer {
     pub context = LIRContext(),
-    builder: LIRBuilder = undefined,
+    builder: LIRBuilder,
     values = Map<*MIRValue, &LIROperand>(),
     blocks = Map<*MIRBlock, &mut LIRBlock>(),
     edges = Vector<LIRPhiEdge>(),
@@ -105,6 +110,10 @@ class LIRLowerer {
     function: Option<&MIRFunctionDeclaration> = None,
     constant_index: u32 = 0,
     module = LIRModule();
+
+    LIRLowerer(&mut this) {
+        this.builder = LIRBuilder(&mut this.context, &mut this.module);
+    }
 
     pub fn Lower(&mut this, module: &MIRModule) -> &LIRModule {
         this.module = LIRModule();
@@ -139,9 +148,9 @@ class LIRLowerer {
         }
     }
 
-    fn Unsupported(&mut this, feature: *i8) -> &LIROperand {
+    fn Unsupported(&mut this, feature: &str) -> &LIROperand {
         let location = if this.builder.InFunction() { " (in '" + this.builder.GetCurrentFunction().name + "')" } else { String() };
-        Logger::Log(feature.ToString() + " is not supported by the Svarog backend" + location + '.', LogSeverity::Error);
+        Logger::Log(feature + " is not supported by the Svarog backend" + location + '.', LogSeverity::Error);
         this.Zero()
     }
 
@@ -180,7 +189,7 @@ class LIRLowerer {
 
                     for i in 0..string.Length() {
                         if i >= size { break; }
-                        global.data[offset as usize + i] = string[i] as u8;
+                        global.data[offset as usize + i] = string[i];
                     } return;
                 },
                 MIRConstantKind::Array => {
@@ -226,7 +235,7 @@ class LIRLowerer {
         let global = this.builder.BuildGlobal(name.Copy(), false, 1, (value.Length() + 1) as u32);
 
         for i in 0..value.Length() {
-            global.data[i] = value[i] as u8;
+            global.data[i] = value[i];
         }
 
         name
@@ -1751,23 +1760,21 @@ class LIRLowerer {
         if negative { start = 1; }
         let mut base: u32 = 10;
 
-        if text.Length() > start + 2 && text[start] == '0' {
+        if text.Length() > start + 2 && text[start] == b'0' {
             let prefix = text[start + 1];
-            if prefix == 'x' || prefix == 'X' { (base, start) = (16, start + 2); }
-            else if prefix == 'b' || prefix == 'B' { (base, start) = (2, start + 2); }
-            else if prefix == 'o' || prefix == 'O' { (base, start) = (8, start + 2); }
+            match prefix {
+                b'x' | b'X' => { (base, start) = (16, start + 2); },
+                b'b' | b'B' => { (base, start) = (2, start + 2); },
+                b'o' | b'O' => { (base, start) = (8, start + 2); },
+                _ => {}
+            }
         }
 
         if start >= text.Length() { return false; }
         let mut result: u32 = 0;
 
         for i in start..text.Length() {
-            let character = text[i];
-            let digit: u32 = if character >= '0' && character <= '9' { (character - '0') as u32 }
-                else if character >= 'a' && character <= 'f' { (character - 'a') as u32 + 10 }
-                else if character >= 'A' && character <= 'F' { (character - 'A') as u32 + 10 }
-                else { 99 };
-            if digit >= base { return false; }
+            let Some(digit) = text[i].ToDigit(base) else { return false; };
             result = result * base + digit;
         }
 
@@ -1798,15 +1805,7 @@ class LIRLowerer {
     }
 
     fn AssemblySymbol(&mut this, line: &String, text: &String) -> Option<&LIROperand> {
-        let mut valid = !text.Empty() && !(text[0] >= '0' && text[0] <= '9');
-
-        for character in text {
-            if !((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || (character >= '0' && character <= '9') || character == '_' || character == '.') {
-                valid = false;
-            }
-        }
-
-        if !valid {
+        if text.Empty() || text[0].IsAsciiDigit() || !text.AsBytes().Iter().All(|byte| byte.IsAsciiAlphanumeric() || byte == b'_' || byte == b'.') {
             this.AssemblyError(line, "Expected a symbol, found '" + text + "'");
             return None;
         }
@@ -1824,7 +1823,7 @@ class LIRLowerer {
         let mut open = text.Length();
 
         for i in 0..text.Length() {
-            if text[i] == '(' {
+            if text[i] == b'(' {
                 open = i;
                 break;
             }
@@ -1868,7 +1867,7 @@ class LIRLowerer {
         let mut split = line.Length();
 
         for i in 0..line.Length() {
-            if line[i] == ' ' || line[i] == '\t' {
+            if line[i] == b' ' || line[i] == b'\t' {
                 split = i;
                 break;
             }
@@ -2005,7 +2004,7 @@ class LIRLowerer {
             let mut end = raw.Length();
 
             for i in 0..raw.Length() {
-                if raw[i] == ';' {
+                if raw[i] == b';' {
                     end = i;
                     break;
                 }
@@ -2091,11 +2090,11 @@ class LIRLowerer {
     fn LowerReturnInstruction(&mut this, _return: &MIRReturnInstruction) {
         let mut uses = Vector<&LIROperand>();
 
-        if _return.value.IsSome() {
-            let _type = _return.value.Unwrap()._type;
+        if let Some(returned) = _return.value {
+            let _type = returned._type;
 
             if this.Words(_type) == 2 {
-                let memory = this.LegalMemory(this.EnsureMemory(this.LowerValue(_return.value.Unwrap())), 8);
+                let memory = this.LegalMemory(this.EnsureMemory(this.LowerValue(returned)), 8);
                 let low = this.EmitValue(LIROpcode::Lw, &[memory]);
                 let high = this.EmitValue(LIROpcode::Lw, &[this.builder.MemoryOperand(memory.base, memory.offset + 4)]);
                 let (first, second) = (this.Physical(LIR_A0), this.Physical(LIR_A0 + 1));
@@ -2106,7 +2105,7 @@ class LIRLowerer {
             } else if !this.IsScalar(_type) {
                 this.Unsupported(if _type.kind == MIRTypeKind::Float { "Floating point" } else { "Returning this type by value" });
             } else {
-                let mut value = this.LowerValue(_return.value.Unwrap());
+                let mut value = this.LowerValue(returned);
                 if let Some(function) = this.function { value = this.Extend(value, _type, function.return_attributes.extension); }
                 let register = this.Physical(LIR_A0);
                 this.EmitMove(register, this.EnsureRegister(value));

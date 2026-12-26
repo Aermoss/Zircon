@@ -1,0 +1,292 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::file::{CreateFolder, ExecutablePath, File, FolderExists, IOError, RemoveFile, RenamePath};
+use std::hash::Hasher;
+use std::io::WriteLine;
+use std::map::Map;
+use std::path::Path;
+use std::set::Set;
+use std::sys::HostUnsigned;
+use src::Archive::{ArchiveFormat, ArchiveMember, ArchiveReader, ArchiveWriter};
+use src::HIRLowerer::HIRLowerer;
+use src::LLVMLowerer::LLVMLowerer;
+use src::Loader::Loader;
+use src::Logger::{LogSeverity, Logger};
+use src::MIRLowerer::MIRLowerer;
+use src::Module::{LibraryUse, Module};
+use src::Parser::Parser;
+use src::Target::{Target, TargetBackend};
+use vendor::llvm_c::Core::*;
+use vendor::llvm_c::TargetMachine::LLVMCodeGenOptLevel;
+
+const METADATA: &str = "zircon.meta";
+const MAGIC: &[u8] = b"\x89ZAR\r\n\x1A\n";
+
+class MetadataReader {
+    bytes: &[u8],
+    position: usize = 0;
+
+    MetadataReader(&mut this, bytes: &[u8]) {
+        this.bytes = bytes;
+    }
+
+    pub fn Open(&mut this) -> bool {
+        while this.position + MAGIC.Length() <= this.bytes.Length() {
+            this.position += 1;
+            if this.bytes[this.position - 1..this.position - 1 + MAGIC.Length()] != MAGIC { continue; }
+            this.position += MAGIC.Length() - 1;
+            return true;
+        }
+
+        false
+    }
+
+    pub fn Take(&mut this, length: usize) -> Option<&[u8]> {
+        if length > this.bytes.Length() - this.position { return None; }
+        let start = this.position;
+        this.position += length;
+        Some(this.bytes[start..this.position])
+    }
+
+    pub fn Number(&mut this) -> Option<HostUnsigned> {
+        let mut value: HostUnsigned = 0;
+        let bytes = this.Take(8)?;
+        for i in 0usize..8 { value |= (bytes[i] as HostUnsigned) << (i * 8); }
+        Some(value)
+    }
+
+    pub fn Text(&mut this) -> Option<String> {
+        let length = this.Number()?;
+        if length > this.bytes.Length() as HostUnsigned { return None; }
+        Some(String::FromBytes(this.Take(length as usize)?))
+    }
+}
+
+class MetadataWriter {
+    pub bytes = Vector<u8>();
+
+    MetadataWriter(&mut this) {
+        for byte in MAGIC { this.bytes.PushBack(*byte); }
+    }
+
+    pub fn Number(&mut this, value: HostUnsigned) {
+        for i in 0usize..8 { this.bytes.PushBack((value >> (i * 8)) as u8); }
+    }
+
+    pub fn Text(&mut this, text: &str) {
+        this.Number(text.Length() as HostUnsigned);
+        for byte in text.AsBytes() { this.bytes.PushBack(*byte); }
+    }
+}
+
+pub class Package {
+    file: Path,
+    compiler: HostUnsigned,
+    digests = Map<String, HostUnsigned>(),
+    anchored = Set<String>();
+
+    Package(&mut this, folder: &Path, triple: &String) {
+        this.file = folder.Parent().Parent().Join("lib").Join(folder.FileName()).Join(triple).Join(folder.FileName() + ".zar");
+        this.compiler = Package::CompilerDigest();
+        if this.Load().IsNone() { this.digests.Clear(); }
+    }
+
+    pub fn File(&this) -> &Path {
+        &this.file
+    }
+
+    fn CompilerDigest() -> HostUnsigned {
+        let mut hasher = Hasher();
+        let Ok(path) = ExecutablePath() else { return 0; };
+        let Ok(bytes) = File::ReadBytes(&path) else { return 0; };
+
+        unsafe {
+            let words = bytes.Data() as *HostUnsigned;
+            for i in 0..bytes.Length() / 8 { hasher.Write(words[i]); }
+        }
+
+        hasher.Finish()
+    }
+
+    fn Load(&mut this) -> Option<()> {
+        let Ok(bytes) = File::ReadBytes(&this.file) else { return None; };
+        let mut archive = ArchiveReader(bytes);
+        if !archive.Valid() { return None; }
+        let mut members = Set<String>();
+        let mut loaded = false;
+
+        while !archive.Finished() {
+            let (name, data) = archive.Next()?;
+
+            if METADATA.AsBytes() == name {
+                this.LoadMetadata(data)?;
+                loaded = true;
+            } else {
+                members.Insert(String::FromBytes(name));
+            }
+        }
+
+        if !loaded { return None; }
+        for digest in this.digests { if !members.Contains(&Package::MemberName(&digest.0)) { return None; } }
+        Some(())
+    }
+
+    fn LoadMetadata(&mut this, data: &[u8]) -> Option<()> {
+        let mut reader = MetadataReader(data);
+        if !reader.Open() || reader.Number()? != this.compiler { return None; }
+
+        for _ in 0..reader.Number()? {
+            let name = reader.Text()?;
+            this.digests[&name] = reader.Number()?;
+            if reader.Number()? != 0 { this.anchored.Insert(name); }
+        }
+
+        Some(())
+    }
+
+    fn SaveMetadata(&this, modules: &Vector<&mut Module>) -> Vector<u8> {
+        let mut writer = MetadataWriter();
+        writer.Number(this.compiler);
+        writer.Number(modules.Iter().Count(|module| module.packaged) as HostUnsigned);
+
+        for module in modules {
+            if !module.packaged { continue; }
+            writer.Text(&module.name);
+            writer.Number(module.digest);
+            writer.Number(if this.anchored.Contains(&module.name) { 1 } else { 0 });
+        }
+
+        writer.bytes.Copy()
+    }
+
+    pub fn Link(&this, modules: &Vector<&mut Module>) -> Set<String> {
+        let mut linked = Set<String>();
+        if !this.Covers(modules) { return linked; }
+
+        for module in modules {
+            if !module.packaged { continue; }
+            module.linked = true;
+            linked.Insert(module.name.Copy());
+        }
+
+        linked
+    }
+
+    pub fn Anchors(&this, modules: &Vector<&mut Module>, anchors: &mut Vector<String>) {
+        for module in modules {
+            let anchor = Package::AnchorName(&module.name);
+            if module.linked && this.anchored.Contains(&module.name) && !anchors.Contains(&anchor) { anchors.PushBack(anchor); }
+        }
+    }
+
+    fn AnchorName(module: &String) -> String {
+        "zircon." + module.Replace("::", ".")
+    }
+
+    fn Covers(&this, modules: &Vector<&mut Module>) -> bool {
+        if this.digests.Empty() { return false; }
+
+        !modules.Iter().Any(|module| module.packaged && this.digests.Get(&module.name, 0) != module.digest)
+    }
+
+    fn MemberName(module: &String) -> String {
+        module.Replace("::", ".") + ".o"
+    }
+
+    fn CreateFolders(path: &Path) -> Result<(), IOError> {
+        if path.Empty() || FolderExists(path) { return Ok(()); }
+        Package::CreateFolders(&path.Parent())?;
+        CreateFolder(path)
+    }
+
+    fn Save(&this, bytes: &Vector<u8>) -> Result<(), IOError> {
+        Package::CreateFolders(&this.file.Parent())?;
+        let draft = this.file.Text() + ".new";
+        File::WriteBytes(&draft, bytes.AsSlice())?;
+        let result = RenamePath(&draft, &this.file);
+        if result.IsErr() { RemoveFile(&draft); }
+        result
+    }
+
+    pub fn Build(name: &String, triple: &String, arch: &String, include_paths: &Vector<String>, defines: &Set<String>) -> bool {
+        let mut parser = Parser();
+        let mut loader = Loader(&mut parser, include_paths.Copy(), defines.Copy());
+
+        if !loader.LoadPackage(name) {
+            Logger::Log("Package '" + name + "' not found.", LogSeverity::Error);
+            return false;
+        }
+
+        if Logger::HasError() { return false; }
+        let mut package = Package(&loader.PackageFolder(name), triple);
+        let target = Target(triple, arch, "default".ToString(), String(), LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault);
+
+        if target.backend != TargetBackend::LLVM {
+            Logger::Log("Packages cannot be compiled ahead of time for '" + triple + "', its programs compile the library with their own code.", LogSeverity::Error);
+            return false;
+        }
+
+        let mut hir_lowerer = HIRLowerer(target.Info(), LibraryUse::Whole, loader.PackageFolder("std".ToString()));
+        let hir_module = hir_lowerer.Lower(&loader.modules);
+        if Logger::HasError() { return false; }
+        let mut mir_lowerer = MIRLowerer(target.Info());
+        let Some(mir_module) = mir_lowerer.Lower(hir_module) else { return false; };
+        if Logger::HasError() { return false; }
+
+        let mut llvm_lowerer = LLVMLowerer(&target, false, false);
+        let mut members = Vector<ArchiveMember>();
+
+        for module in loader.modules {
+            let unit = llvm_lowerer.LowerUnit(mir_module, &module.name);
+            if Logger::HasError() { return false; }
+
+            if llvm_lowerer.DefinedSymbols().Iter().Any(|symbol| !symbol.Contains("$z")) {
+                llvm_lowerer.AddAnchor(Package::AnchorName(&module.name));
+                package.anchored.Insert(module.name.Copy());
+            }
+
+            let error = target.Optimize(unit, "globaldce,default<O2>");
+            let result = if error.Empty() { target.EmitObject(unit) } else { Err(error) };
+
+            match result {
+                Ok(object) => { members.PushBack(ArchiveMember(Package::MemberName(&module.name), object, llvm_lowerer.DefinedSymbols())); },
+                Err(error) => {
+                    Logger::Log(package.file.Text(), "Failed to build module '" + module.name + "': " + error, LogSeverity::Error);
+                    return false;
+                }
+            }
+        }
+
+        let metadata = package.SaveMetadata(&loader.modules);
+
+        match target.EmitObject(llvm_lowerer.LowerData("zircon", metadata.AsSlice())) {
+            Ok(object) => { members.Insert(0, ArchiveMember(METADATA.ToString(), object, Vector<String>())); },
+            Err(error) => {
+                Logger::Log(package.file.Text(), "Failed to build the package description: " + error, LogSeverity::Error);
+                return false;
+            }
+        }
+
+        if let Err(error) = package.Save(&ArchiveWriter(target.ArchiveFormat(), members).Write()) {
+            Logger::Log(package.file.Text(), "Failed to write the package: " + error.ToString() + ".", LogSeverity::Error);
+            return false;
+        }
+
+        WriteLine("Package '" + name + "' built with " + loader.modules.Length().ToString() + " modules in '" + package.file.Text() + "'.");
+        true
+    }
+}

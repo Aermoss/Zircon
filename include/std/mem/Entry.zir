@@ -15,13 +15,20 @@
  */
 
 #[if TRIGLAV]
-struct TriglavHeap {
+use std::atom::{AtomicCompareExchangeBool32, AtomicExchange32, AtomicLoad32};
+#[endif]
+use std::panic::Panic;
+
+#[if TRIGLAV]
+pub struct TriglavHeap {
     pub bins: [*mut u8; 36],
     pub chunk_ptr: *mut u8,
-    pub chunk_end: *mut u8
+    pub chunk_end: *mut u8,
+    pub next: *mut TriglavHeap
 }
 
 static mut triglav_heap: TriglavHeap;
+static mut triglav_retired_heaps: *mut TriglavHeap = null;
 #[endif]
 
 extern "C" {
@@ -39,7 +46,7 @@ extern "C" {
         result
     }
 
-    fn TriglavFree(ptr: *mut void) {
+    unsafe fn TriglavFree(ptr: *mut void) {
         unsafe {
             volatile asm : a7(2), a0(ptr) -> {
                 ecall
@@ -59,7 +66,7 @@ extern "C" {
         if heap == null { unsafe { &mut triglav_heap as *mut TriglavHeap } } else { heap }
     }
 
-    fn TriglavSetHeap(heap: *mut TriglavHeap) {
+    pub unsafe fn TriglavSetHeap(heap: *mut TriglavHeap) {
         unsafe {
             volatile asm : a0(heap) -> {
                 mv tp, a0
@@ -67,7 +74,33 @@ extern "C" {
         }
     }
 
-    fn TriglavNewHeap() -> *mut TriglavHeap {
+    pub unsafe fn TriglavRetireHeap(heap: *mut TriglavHeap) {
+        unsafe {
+            let head = &mut *(&mut triglav_retired_heaps as *mut *mut TriglavHeap as *mut u32);
+            let mut last = heap;
+            while (*last).next != null { last = (*last).next; }
+
+            loop {
+                let first = AtomicLoad32(head);
+                (*last).next = first as *mut TriglavHeap;
+                if AtomicCompareExchangeBool32(head, first, heap as u32) { return; }
+            }
+        }
+    }
+
+    fn TriglavReuseHeap() -> *mut TriglavHeap {
+        unsafe {
+            let heap = AtomicExchange32(&mut *(&mut triglav_retired_heaps as *mut *mut TriglavHeap as *mut u32), 0) as *mut TriglavHeap;
+            if heap == null || (*heap).next == null { return heap; }
+            TriglavRetireHeap((*heap).next);
+            (*heap).next = null;
+            heap
+        }
+    }
+
+    pub fn TriglavNewHeap() -> *mut TriglavHeap {
+        let retired = TriglavReuseHeap();
+        if retired != null { return retired; }
         let heap = unsafe { &mut *(malloc(size_of<TriglavHeap>()) as *mut TriglavHeap) };
 
         for i in 0usize..36 {
@@ -76,10 +109,11 @@ extern "C" {
 
         heap.chunk_ptr = null;
         heap.chunk_end = null;
+        heap.next = null;
         heap
     }
 
-    fn TriglavAdoptHeap(retired: *mut TriglavHeap) {
+    pub unsafe fn TriglavAdoptHeap(retired: *mut TriglavHeap) {
         let heap = unsafe { &mut *TriglavCurrentHeap() };
 
         for i in 0usize..36 {
@@ -95,10 +129,16 @@ extern "C" {
             heap.bins[i] = first;
         }
 
-        unsafe { free(retired as *mut void); }
+        unsafe {
+            if (*retired).chunk_end as usize - (*retired).chunk_ptr as usize > heap.chunk_end as usize - heap.chunk_ptr as usize {
+                (heap.chunk_ptr, heap.chunk_end) = ((*retired).chunk_ptr, (*retired).chunk_end);
+            }
+
+            free(retired as *mut void);
+        }
     }
 
-    fn TriglavBlock(header: *mut u8, capacity: usize, bin: usize) -> *mut void {
+    unsafe fn TriglavBlock(header: *mut u8, capacity: usize, bin: usize) -> *mut void {
         unsafe {
             let words = header as *mut usize;
             (words[0], words[1]) = (capacity, bin);
@@ -107,7 +147,7 @@ extern "C" {
     }
 
     fn TriglavOutOfMemory() -> ! {
-        let message = "Out of memory.\n";
+        let message: *i8 = "Out of memory.\n";
 
         unsafe {
             volatile asm : a7(4), a0(message), a1(15) -> {
@@ -122,7 +162,7 @@ extern "C" {
         loop {}
     }
 #[else]
-    fn GetProcessHeap() -> *mut void;
+    safe fn GetProcessHeap() -> *mut void;
 
     fn HeapAlloc(hHeap: *mut void, dwFlags: u32, dwBytes: usize) -> *mut void;
     fn HeapSize(hHeap: *mut void, dwFlags: u32, lpMem: *void) -> usize;
@@ -133,7 +173,7 @@ extern "C" {
     fn RtlFillMemory(Destination: *mut void, Length: usize, Fill: u8);
 #[endif]
 
-    fn malloc(size: usize) -> *mut void {
+    pub fn malloc(size: usize) -> *mut void {
 #[if TRIGLAV]
         if size > (-1isize as usize) - 16 { return null; }
         let aligned = if size <= 8 { 8usize } else { (size + 7) & !7usize };
@@ -170,39 +210,39 @@ extern "C" {
 
             let header = heap.chunk_ptr;
             heap.chunk_ptr = header + total;
-            return TriglavBlock(header, capacity, bin);
+            return unsafe { TriglavBlock(header, capacity, bin) };
         }
 
         let header = unsafe { TriglavAllocate(aligned + 8) as *mut u8 };
         if header == null { TriglavOutOfMemory(); }
-        return TriglavBlock(header, aligned, 0xFFFFFFFF);
+        return unsafe { TriglavBlock(header, aligned, 0xFFFFFFFF) };
 #[else]
-        return HeapAlloc(GetProcessHeap(), 0, size);
+        return unsafe { HeapAlloc(GetProcessHeap(), 0, size) };
 #[endif]
     }
 
-    unsafe fn free(ptr: *mut void) {
+    pub unsafe fn free(ptr: *mut void) {
         if ptr == null { return; }
 #[if TRIGLAV]
-        let header = unsafe { ((ptr as *mut u8) - 8) as *mut usize };
-        let bin = unsafe { header[1] };
+        unsafe {
+            let header = ((ptr as *mut u8) - 8) as *mut usize;
+            let bin = header[1];
 
-        if bin < 36 {
-            unsafe {
+            if bin < 36 {
                 let heap = &mut *TriglavCurrentHeap();
                 *(ptr as *mut *mut u8) = heap.bins[bin];
                 heap.bins[bin] = ptr as *mut u8;
+                return;
             }
-            return;
-        }
 
-        TriglavFree(header as *mut void);
+            TriglavFree(header as *mut void);
+        }
 #[else]
-        HeapFree(GetProcessHeap(), 0, ptr);
+        unsafe { HeapFree(GetProcessHeap(), 0, ptr); }
 #[endif]
     }
 
-    unsafe fn memcpy(dst: *mut void, src: *void, size: usize) -> *mut void {
+    pub unsafe fn memcpy(dst: *mut void, src: *void, size: usize) -> *mut void {
         if size == 0 || dst == null || src == null { return dst; }
 #[if TRIGLAV]
         let mut target = unsafe { dst as *mut u8 };
@@ -245,12 +285,12 @@ extern "C" {
             source = source + 1;
         }
 #[else]
-        RtlCopyMemory(dst, src, size);
+        unsafe { RtlCopyMemory(dst, src, size); }
 #[endif]
         return dst;
     }
 
-    unsafe fn memmove(dst: *mut void, src: *void, size: usize) -> *mut void {
+    pub unsafe fn memmove(dst: *mut void, src: *void, size: usize) -> *mut void {
         if size == 0 || dst == null || src == null { return dst; }
 #[if TRIGLAV]
         if (dst as usize) <= (src as usize) {
@@ -264,12 +304,12 @@ extern "C" {
             }
         }
 #[else]
-        RtlMoveMemory(dst, src, size);
+        unsafe { RtlMoveMemory(dst, src, size); }
 #[endif]
         return dst;
     }
 
-    unsafe fn memset(ptr: *mut void, value: i32, num: usize) -> *mut void {
+    pub unsafe fn memset(ptr: *mut void, value: i32, num: usize) -> *mut void {
         if num == 0 || ptr == null { return ptr; }
 #[if TRIGLAV]
         let byte = value as u8;
@@ -305,15 +345,13 @@ extern "C" {
             target = target + 1;
         }
 #[else]
-        RtlFillMemory(ptr, num, value as u8);
+        unsafe { RtlFillMemory(ptr, num, value as u8); }
 #[endif]
         return ptr;
     }
 
-    fn calloc(nmemb: usize, size: usize) -> *mut void {
-#[if TRIGLAV]
+    pub fn calloc(nmemb: usize, size: usize) -> *mut void {
         if size != 0 && nmemb > (-1isize as usize) / size { return null; }
-#[endif]
         let total = nmemb * size;
         let ptr = malloc(total);
         if ptr == null { return null; }
@@ -321,14 +359,14 @@ extern "C" {
         return ptr;
     }
 
-    unsafe fn realloc(ptr: *mut void, size: usize) -> *mut void {
+    pub unsafe fn realloc(ptr: *mut void, size: usize) -> *mut void {
         if ptr == null { return malloc(size); }
         if size == 0 { unsafe { free(ptr); } return null; }
 #[if TRIGLAV]
         let header = unsafe { ((ptr as *mut u8) - 8) as *usize };
         let old_size = unsafe { header[0] };
 #[else]
-        let old_size = HeapSize(GetProcessHeap(), 0, ptr);
+        let old_size = unsafe { HeapSize(GetProcessHeap(), 0, ptr) };
 #[endif]
         if size <= old_size { return ptr; }
         let new_ptr = malloc(size);
@@ -340,12 +378,20 @@ extern "C" {
         return new_ptr;
     }
 #[else]
-    fn malloc(size: usize) -> *mut void;
-    unsafe fn free(ptr: *mut void);
-    unsafe fn memcpy(dst: *mut void, src: *void, size: usize) -> *mut void;
-    unsafe fn memmove(dst: *mut void, src: *void, size: usize) -> *mut void;
-    unsafe fn memset(ptr: *mut void, value: i32, num: usize) -> *mut void;
-    fn calloc(nmemb: usize, size: usize) -> *mut void;
-    unsafe fn realloc(ptr: *mut void, size: usize) -> *mut void;
+    pub safe fn malloc(size: usize) -> *mut void;
+    pub unsafe fn free(ptr: *mut void);
+    pub unsafe fn memcpy(dst: *mut void, src: *void, size: usize) -> *mut void;
+    pub unsafe fn memmove(dst: *mut void, src: *void, size: usize) -> *mut void;
+    pub unsafe fn memset(ptr: *mut void, value: i32, num: usize) -> *mut void;
+    pub safe fn calloc(nmemb: usize, size: usize) -> *mut void;
+    pub unsafe fn realloc(ptr: *mut void, size: usize) -> *mut void;
 #[endif]
+}
+
+pub fn AllocateArray<T>(count: usize) -> *mut T {
+    let size = size_of<T>();
+    if size != 0 && count > !0usize / size { Panic("The requested size does not fit in memory."); }
+    let data = unsafe { malloc(count * size) as *mut T };
+    if data == null && count * size != 0 { Panic("Out of memory."); }
+    data
 }

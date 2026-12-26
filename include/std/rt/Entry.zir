@@ -14,11 +14,98 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/std" : *]
+#[if TRIGLAV]
+use std::sys::Exit;
+#[elif WINDOWS]
+use std::sys::FromWide;
+#[else]
+use std::str::FromC;
+#[endif]
+
+extern "Zircon" {
+    safe fn Main(args: &mut Vector<String>) -> i32;
+}
+
+#[if WINDOWS]
+fn IsBlank(character: u16) -> bool {
+    character == 0x20 || character == 0x09
+}
+
+fn ProgramArgument(line: &[u16]) -> (String, usize) {
+    let mut text = Vector<u16>();
+    let mut quoted = false;
+    let mut i: usize = 0;
+
+    while i < line.Length() && (quoted || !IsBlank(line[i])) {
+        if line[i] == 0x22 { quoted = !quoted; } else { text.PushBack(line[i]); }
+        i += 1;
+    }
+
+    (FromWide(text.AsSlice()), i)
+}
+
+fn NextArgument(line: &[u16]) -> (String, usize) {
+    let mut text = Vector<u16>();
+    let mut quoted = false;
+    let mut slashes: usize = 0;
+    let mut i: usize = 0;
+
+    while i < line.Length() && (quoted || !IsBlank(line[i])) {
+        let character = line[i];
+        i += 1;
+
+        if character == 0x5C {
+            slashes += 1;
+            continue;
+        }
+
+        let kept = if character == 0x22 { slashes / 2 } else { slashes };
+        for _ in 0..kept { text.PushBack(0x5C); }
+
+        if character != 0x22 || slashes % 2 == 1 {
+            text.PushBack(character);
+        } else if quoted && i < line.Length() && line[i] == 0x22 {
+            text.PushBack(0x22);
+            i += 1;
+        } else {
+            quoted = !quoted;
+        }
+
+        slashes = 0;
+    }
+
+    for _ in 0..slashes { text.PushBack(0x5C); }
+    (FromWide(text.AsSlice()), i)
+}
+
+fn ParseCommandLine(mut line: &[u16]) -> Vector<String> {
+    let mut arguments = Vector<String>();
+    let (program, length) = ProgramArgument(line);
+    arguments.PushBack(program);
+    line = line[length..];
+
+    loop {
+        while line.Length() > 0 && IsBlank(line[0]) { line = line[1..]; }
+        if line.Length() == 0 { return arguments; }
+        let (argument, length) = NextArgument(line);
+        arguments.PushBack(argument);
+        line = line[length..];
+    }
+}
+#[endif]
 
 extern "C" {
-#[if TRIGLAV]
-    fn TriglavCommandLine(buffer: *mut i8, capacity: usize) -> usize {
+#[if WINDOWS]
+    safe fn GetCommandLineW() -> *u16;
+
+    fn main(_argc: i32, _argv: **i8) -> i32 {
+        let line = GetCommandLineW();
+        let mut length: usize = 0;
+        while unsafe { line[length] } != 0 { length += 1; }
+        Main(&mut ParseCommandLine(unsafe { slice(line, length) }))
+    }
+#[elif TRIGLAV]
+    unsafe fn TriglavCommandLine(buffer: *mut i8, capacity: usize) -> usize {
         let mut result: usize = 0;
 
         unsafe {
@@ -32,20 +119,20 @@ extern "C" {
 
     fn _start() {
         let mut raw_cmd = [0i8; 128];
-        TriglavCommandLine(&mut raw_cmd[0], 128);
+        unsafe { TriglavCommandLine(&mut raw_cmd[0], 128); }
         let mut args = Vector<String>();
         let mut current = String();
         let mut in_arg = false;
         let mut in_quotes = false;
 
         for i in 0usize..128 {
-            let character = raw_cmd[i];
-            if character == '\0' { break; }
+            let byte = raw_cmd[i] as u8;
+            if byte == 0 { break; }
 
-            if character == '"' {
+            if byte == b'"' {
                 (in_quotes, in_arg) = (!in_quotes, true);
-            } else if character != ' ' || in_quotes {
-                current += character;
+            } else if byte != b' ' || in_quotes {
+                current.PushByte(byte);
                 in_arg = true;
             } else if in_arg {
                 args.PushBack(current);
@@ -63,7 +150,7 @@ extern "C" {
         let mut args = Vector<String>();
 
         for i in 0..argc as usize {
-            args.PushBack(unsafe { argv[i] }.ToString());
+            args.PushBack(unsafe { FromC(argv[i]) }.ToString());
         }
 
         Main(&mut args)

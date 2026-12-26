@@ -14,10 +14,15 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/arena",
-    "src/Scope.zir", "src/Symbol.zir", "src/HIR.zir" : *]
+use std::arena::Arena;
+use std::sys::HostUnsigned;
+use src::AST::*;
+use src::HIR::*;
+use src::Logger::{LogSeverity, Logger};
+use src::Scope::Scope;
+use src::Symbol::Symbol;
 
-class GenericInstance {
+pub class GenericInstance {
     pub generic: &mut GenericDeclaration,
     pub demanded = false,
     pub symbol: Option<&Symbol> = None,
@@ -28,6 +33,7 @@ class GenericInstance {
     pub types: Vector<&HIRType>,
     pub node: Option<&ASTNode>,
     pub rejected: bool,
+    pub canonical = false,
     pub probe: bool;
 
     GenericInstance(&mut this, generic: &mut GenericDeclaration, types: &Vector<&HIRType>, node: Option<&ASTNode>, rejected: bool, probe: bool) {
@@ -35,13 +41,14 @@ class GenericInstance {
     }
 }
 
-class GenericDeclaration {
+pub class GenericDeclaration {
     arena = Arena(),
     instances = Vector<&mut GenericInstance>(),
 
     pub declaration: &ASTDeclaration,
     pub scope: &mut Scope,
     pub _type: Option<&HIRType>,
+    pub inherited = false,
 
     pub name: String,
     pub types: Vector<String>;
@@ -74,8 +81,11 @@ class GenericDeclaration {
     }
 
     pub fn LowerInstances(&mut this) {
-        for instance in this.instances {
-            this.LowerInstance(instance);
+        let mut i: usize = 0;
+
+        while i < this.instances.Length() {
+            this.LowerInstance(this.instances[i]);
+            i += 1;
         }
     }
 
@@ -87,7 +97,7 @@ class GenericDeclaration {
         HIRLowerer::Get().module.probing = instance.probe;
 
         for i in 0..this.types.Length() {
-            HIRLowerer::Get().scope_manager.current.Set(&this.types[i], instance.types[i], Some(this.declaration));
+            HIRLowerer::Get().scope_manager.current.BindParameter(&this.types[i], instance.types[i], this.declaration);
         }
 
         match this.declaration.kind {
@@ -267,6 +277,7 @@ class GenericDeclaration {
             }
         }
 
+        if existing.IsNone() && !HIRLowerer::Get().CheckTypeSize(&this.name, types, node.UnwrapOr(this.declaration)) { return None; }
         let instance = if let Some(instance) = existing { instance } else { this.AddInstance(types, node) };
 
         if instance.active == HIRLoweringPass::None {
@@ -279,11 +290,11 @@ class GenericDeclaration {
     }
 
     fn AddInstance(&mut this, types: &Vector<&HIRType>, node: Option<&ASTNode>) -> &mut GenericInstance {
-        let rejected = !HIRLowerer::Get().CheckBounds(this.declaration, &this.name, types, node.UnwrapOr(this.declaration), this.scope);
+        let rejected = !HIRLowerer::Get().CheckBounds(this, types, node.UnwrapOr(this.declaration));
         let instance = this.arena.New<GenericInstance>(this, types, node, rejected, HIRLowerer::Get().IsProbe(types, this._type));
         this.instances.PushBack(instance);
         instance
     }
 }
 
-#[include "src/HIRLowerer.zir" : *]
+use src::HIRLowerer::{HIRLowerer, HIRLoweringFrame, HIRLoweringPass};

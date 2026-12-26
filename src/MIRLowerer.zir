@@ -14,11 +14,23 @@
  * limitations under the License.
  */
 
-#[include "std/map", "std/set", "std/arena", "src/HIR.zir", "src/MIR.zir", "src/MIRInitialization.zir", "src/Mangler.zir", "src/ABI.zir" : *]
+use std::map::Map;
+use std::set::Set;
+use std::sys::{HostSigned, HostUnsigned, SameObject};
+use src::ABI::{ABIClassifier, ABIFunction, ABIPassMode, ABIValue};
+use src::AST::ASTNode;
+use src::HIR::*;
+use src::Logger::{LogSeverity, Logger};
+use src::MIR::*;
+use src::MIRInitialization::{MIRInitializationAnalysis, MIRInitializationEvent, MIRInitializationMarker, MIRInitializationPlace, MIR_NO_PLACE};
+use src::Mangler::Mangler;
+use src::Target::TargetInfo;
 
-class MIRLowerer {
+const MAX_REPEATED_CONSTANT: usize = 64 * 1024 * 1024;
+
+pub class MIRLowerer {
     pub context = MIRContext(),
-    builder: MIRBuilder = undefined,
+    builder: MIRBuilder,
     target_info: TargetInfo,
     bindings = Map<*HIRIdentifierPattern, &MIRValue>(),
     parameters = Map<*HIRDeclaration, &MIRValue>(),
@@ -26,8 +38,11 @@ class MIRLowerer {
     evaluated = Map<*HIRExpression, &MIRValue>(),
     namespaces = Vector<String>(),
     strings = Map<String, &MIRStaticDeclaration>(),
+    function_statics = Map<*HIRDeclaration, &MIRStaticDeclaration>(),
     vtables = Map<*HIRDeclaration, (&HIRType, &mut MIRStaticDeclaration)>(),
     declarations = Map<*HIRDeclaration, &mut MIRTypedDeclaration>(),
+    linked = Map<String, &mut MIRTypedDeclaration>(),
+    bodiless = Set<String>(),
     types = Map<*HIRType, &mut MIRTypedDeclaration>(),
     runtime_functions = Map<String, &MIRFunctionDeclaration>(),
     break_blocks = Vector<&mut MIRBlock>(),
@@ -45,10 +60,13 @@ class MIRLowerer {
     constructor_this: Option<&HIRDeclaration> = None,
     default_fields = Map<*HIRFieldDeclaration, (&HIRFieldDeclaration, bool)>(),
     field_instance = false,
-    module: Option<&mut MIRModule> = None;
+    shared_owner = false,
+    module: Option<&mut MIRModule>;
 
     MIRLowerer(&mut this, target_info: &TargetInfo) {
         this.target_info = target_info;
+        this.module = Some(this.context.New<MIRModule>());
+        this.builder = MIRBuilder(&mut this.context, this.module.Unwrap());
     }
 
     pub fn Lower(&mut this, module: &HIRModule) -> Option<&MIRModule> {
@@ -227,9 +245,20 @@ class MIRLowerer {
         }
     }
 
+    fn SetOwner(&this, lowered: &mut MIRLinkableDeclaration, declaration: &HIRTypedDeclaration, shared: bool) {
+        lowered.shared = shared;
+        let Some(module) = declaration.module else { return; };
+        (lowered.owner, lowered.library) = (module.name.Copy(), module.library);
+    }
+
+    fn GlobalName(&this, declaration: &HIRTypedDeclaration) -> String {
+        let segments = ModuleSegments(declaration);
+        if segments.Empty() { declaration.name.Copy() } else { Mangler::MangleName(&declaration.name, Vector<&HIRType>(), segments) }
+    }
+
     fn LowerConstantDeclarationFirstPass(&mut this, constant: &HIRConstantDeclaration) {
         let _type = this.LowerType(constant._type);
-        this.declarations[constant] = this.builder.BuildConstant(constant.name.Copy(), _type, this.builder.ConstantUndef(_type));
+        this.declarations[constant] = this.builder.BuildConstant(this.GlobalName(constant), _type, this.builder.ConstantUndef(_type));
     }
 
     fn LowerConstantDeclarationSecondPass(&mut this, constant: &HIRConstantDeclaration) {
@@ -247,14 +276,26 @@ class MIRLowerer {
 
     fn LowerStaticDeclarationFirstPass(&mut this, _static: &HIRStaticDeclaration) {
         let _type = this.LowerType(_static._type);
-        this.declarations[_static] = this.builder.BuildStatic(_static.name.Copy(), _type, _static.mutable, None, this.LowerLinkage(_static.linkage));
+        let external = _static.linkage == HIRDeclarationLinkage::External;
+
+        if external {
+            if let Some(existing) = this.linked.Lookup(&_static.name) {
+                this.declarations[_static] = existing;
+                return;
+            }
+        }
+
+        let declaration = this.builder.BuildStatic(if external { _static.name.Copy() } else { this.GlobalName(_static) }, _type, _static.mutable, None, this.LowerLinkage(_static.linkage));
+        this.SetOwner(declaration, _static, false);
+        this.declarations[_static] = declaration;
+        if external { this.linked[&_static.name] = declaration; }
     }
 
     fn LowerStaticDeclarationSecondPass(&mut this, _static: &HIRStaticDeclaration) {
         let declaration = this.declarations[_static] as &mut MIRStaticDeclaration;
 
-        if _static.initializer.IsSome() {
-            let Some(initializer) = this.LowerConstantExpression(_static.initializer.Unwrap()) else { return; };
+        if let Some(node) = _static.initializer {
+            let Some(initializer) = this.LowerConstantExpression(node) else { return; };
             declaration.initializer = Some(initializer);
         } else if _static.linkage != HIRDeclarationLinkage::External {
             declaration.initializer = Some(this.ZeroConstant(_static._type, _static._type));
@@ -273,11 +314,7 @@ class MIRLowerer {
         } else if _type.IsClass() || _type.IsStructure() {
             if _type.IsClass() && !(_type as &HIRClassType).declaration.vtable.Empty() { return true; }
 
-            for field in _type.Fields() {
-                if this.ContainsVTable(field._type) { return true; }
-            }
-
-            false
+            _type.Fields().Iter().Any(|field| this.ContainsVTable(field._type))
         } else {
             false
         }
@@ -407,7 +444,16 @@ class MIRLowerer {
         if function.abi == HIRDeclarationABI::Native && !function.no_mangle {
             let mut types = Vector<&HIRType>();
             if let Some(instance) = function.instance { types = instance.types.Copy(); }
-            name = Mangler::MangleFunction(&name, function._type, &types, this.namespaces.Copy());
+            name = Mangler::MangleFunction(&name, function._type, &types, if this.namespaces.Empty() { ModuleSegments(function) } else { this.namespaces.Copy() });
+        }
+
+        if function.linkage == HIRDeclarationLinkage::External {
+            if let Some(existing) = this.linked.Lookup(&name) {
+                if function.body.IsNone() || this.bodiless.Remove(&name) {
+                    this.declarations[function] = existing;
+                    return;
+                }
+            }
         }
 
         let abi = this.ClassifyDeclaration(function);
@@ -437,7 +483,15 @@ class MIRLowerer {
 
         let declaration = this.builder.BuildFunction(name, _parameters, _return, this.LowerLinkage(function.linkage), function._type.IsVariadic());
         declaration.return_attributes.extension = abi._return.extension;
+        let implicit = function.node.IsNone() || function.instantiated || function.shared || function.instance.IsSome();
+        this.SetOwner(declaration, function, implicit || this.shared_owner);
+        declaration.mangled = function.abi == HIRDeclarationABI::Native && !function.no_mangle;
         this.declarations[function] = declaration;
+
+        if function.linkage == HIRDeclarationLinkage::External {
+            if function.body.IsNone() { this.bodiless.Insert(declaration.name.Copy()); }
+            this.linked[&declaration.name] = declaration;
+        }
     }
 
     fn LowerFunctionDeclarationSecondPass(&mut this, function: &HIRFunctionDeclaration) {
@@ -600,8 +654,8 @@ class MIRLowerer {
         IsObject(this.constructor_this, declaration)
     }
 
-    fn MarkEscape(&mut this, declaration: &HIRDeclaration) {
-        if !this.IsConstructorParameter(declaration) { return; }
+    fn MarkEscape(&mut this, reference: &HIRDeclarationReference) {
+        if !this.IsConstructorParameter(reference.declaration) { return; }
 
         if this.field_instance {
             this.field_instance = false;
@@ -609,8 +663,8 @@ class MIRLowerer {
         }
 
         for place in 0..this.initialization_places.Length() {
-            if this.initialization_places[place].probe {
-                this.MarkInitialization(MIRInitializationEvent::Use, place, None);
+            if this.initialization_places[place].probe || (this.initialization_places[place].field && reference.node.IsSome()) {
+                this.MarkInitialization(MIRInitializationEvent::Use, place, reference.node);
             }
         }
     }
@@ -659,17 +713,20 @@ class MIRLowerer {
             fields.PushBack(lowered_field);
         }
 
-        (this.types[_class._type]._type as &mut MIRStructureType).SetBody(fields);
+        unsafe { (this.types[_class._type]._type as &mut MIRStructureType).SetBody(fields); }
     }
 
     fn LowerClassDeclarationThirdPass(&mut this, _class: &HIRClassDeclaration) {
         let mut types = Vector<&HIRType>();
         if let Some(instance) = _class.instance { types = instance.types.Copy(); }
-        this.namespaces.PushBack(Mangler::MangleName(&_class.name, &types, this.namespaces.Copy()));
+        this.shared_owner = _class.instance.IsSome();
+        this.namespaces.PushBack(Mangler::MangleName(&_class.name, &types, ModuleSegments(_class)));
 
         if !_class.vtable.Empty() {
             let _type = this.context.ArrayType(this.context.PointerType(this.context.IntegerType(8)), _class.vtable.Length());
-            this.vtables[_class] = (_class._type, this.builder.BuildStatic(Mangler::MangleName("vtable".ToString(), Vector<&HIRType>(), this.namespaces.Copy()), _type, false, None, MIRDeclarationLinkage::Internal));
+            let vtable = this.builder.BuildStatic(Mangler::MangleName("vtable".ToString(), Vector<&HIRType>(), this.namespaces.Copy()), _type, false, None, MIRDeclarationLinkage::External);
+            this.SetOwner(vtable, _class, true);
+            this.vtables[_class] = (_class._type, vtable);
         }
 
         for constructor in _class.constructors {
@@ -684,6 +741,7 @@ class MIRLowerer {
             this.LowerFunctionDeclarationFirstPass(method);
         }
 
+        this.shared_owner = false;
         this.namespaces.PopBack();
     }
 
@@ -694,7 +752,8 @@ class MIRLowerer {
 
             for function in _class.vtable {
                 if function.abstract {
-                    entries.PushBack(this.builder.ConstantNull(pointer));
+                    let handler = this.LowerRuntimeFunction("__zircon_abstract_panic".ToString(), &Vector<&MIRType>(), this.context.VoidType());
+                    entries.PushBack(this.builder.ConstantCast(MIRCastKind::Bitcast, this.builder.ReferenceDeclaration(handler), pointer));
                 } else {
                     entries.PushBack(this.builder.ConstantCast(MIRCastKind::Bitcast, this.builder.ReferenceDeclaration(this.declarations[function]), pointer));
                 }
@@ -728,13 +787,14 @@ class MIRLowerer {
             fields.PushBack(lowered_field);
         }
 
-        (this.types[structure._type]._type as &mut MIRStructureType).SetBody(fields, structure.packed);
+        unsafe { (this.types[structure._type]._type as &mut MIRStructureType).SetBody(fields, structure.packed); }
     }
 
     fn LowerStructureDeclarationThirdPass(&mut this, structure: &HIRStructureDeclaration) {
         let mut types = Vector<&HIRType>();
         if let Some(instance) = structure.instance { types = instance.types.Copy(); }
-        this.namespaces.PushBack(Mangler::MangleName(&structure.name, &types, this.namespaces.Copy()));
+        this.shared_owner = structure.instance.IsSome();
+        this.namespaces.PushBack(Mangler::MangleName(&structure.name, &types, ModuleSegments(structure)));
 
         if let Some(copy_constructor) = structure.copy_constructor {
             this.LowerFunctionDeclarationFirstPass(copy_constructor);
@@ -748,6 +808,7 @@ class MIRLowerer {
             this.LowerFunctionDeclarationFirstPass(method);
         }
 
+        this.shared_owner = false;
         this.namespaces.PopBack();
     }
 
@@ -773,13 +834,14 @@ class MIRLowerer {
         let alignment = variant._type.Alignment();
         let mut fields = Vector<&MIRType>();
         fields.PushBack(this.context.ArrayType(this.context.IntegerType(alignment as u32 * 8), variant._type.Size() / alignment));
-        (this.types[variant._type]._type as &mut MIRStructureType).SetBody(fields);
+        unsafe { (this.types[variant._type]._type as &mut MIRStructureType).SetBody(fields); }
     }
 
     fn LowerVariantDeclarationThirdPass(&mut this, variant: &HIRVariantDeclaration) {
         let mut types = Vector<&HIRType>();
         if let Some(instance) = variant.instance { types = instance.types.Copy(); }
-        this.namespaces.PushBack(Mangler::MangleName(&variant.name, &types, this.namespaces.Copy()));
+        this.shared_owner = variant.instance.IsSome();
+        this.namespaces.PushBack(Mangler::MangleName(&variant.name, &types, ModuleSegments(variant)));
 
         if let Some(copy_constructor) = variant.copy_constructor {
             this.LowerFunctionDeclarationFirstPass(copy_constructor);
@@ -793,6 +855,7 @@ class MIRLowerer {
             this.LowerFunctionDeclarationFirstPass(method);
         }
 
+        this.shared_owner = false;
         this.namespaces.PopBack();
     }
 
@@ -852,11 +915,15 @@ class MIRLowerer {
 
     fn LowerLetStatement(&mut this, _let: &HIRLetStatement) {
         if _let.else_body.IsNone() {
+            if let Some(initializer) = _let.initializer {
+                if _let.pattern.kind != HIRPatternKind::Identifier && !this.IsStablePlace(initializer) { this.LowerScrutinee(initializer); }
+            }
+
             this.BindPattern(_let.pattern);
             return;
         }
 
-        let Some(target) = this.LowerPlaceExpression(_let.initializer.Unwrap()) else { return; };
+        let Some(target) = this.LowerScrutinee(_let.initializer.Unwrap()) else { return; };
         let condition = this.TestPattern(_let.pattern, target);
         let bind_block = this.builder.BuildBlock("let.bind".ToString());
         let else_block = this.builder.BuildBlock("let.else".ToString());
@@ -992,7 +1059,7 @@ class MIRLowerer {
 
     fn LowerCondition(&mut this, condition: &HIRCondition) -> Option<&MIRValue> {
         let Some(pattern) = condition.pattern else { return this.LowerExpression(condition.expression); };
-        Some(this.TestPattern(pattern, this.LowerPlaceExpression(condition.expression)?))
+        Some(this.TestPattern(pattern, this.LowerScrutinee(condition.expression)?))
     }
 
     fn LowerIfExpression(&mut this, _if: &HIRIfExpression, destination: Option<&MIRValue>) {
@@ -1172,6 +1239,14 @@ class MIRLowerer {
         }
 
         this.builder.SetCurrentBlock(step_block);
+
+        if let Some(remaining) = _for.remaining {
+            let Some(remaining) = this.LowerExpression(remaining) else { return; };
+            let next_block = this.builder.BuildBlock("for.next".ToString());
+            this.builder.BuildConditionalBranch(remaining, next_block, end_block);
+            this.builder.SetCurrentBlock(next_block);
+        }
+
         this.LowerExpression(_for.step);
 
         if !this.builder.GetCurrentBlock().HasTerminator() {
@@ -1215,6 +1290,22 @@ class MIRLowerer {
         if masked >= 0x80000000 { return false; }
         values.PushBack(masked);
         true
+    }
+
+    fn HoldsEnumeration(&this, _type: &HIRType) -> bool {
+        if _type.IsReference() { return this.HoldsEnumeration(_type.Pointee()); }
+        if _type.IsArray() || _type.IsSlice() { return this.HoldsEnumeration(_type.Element()); }
+        if !_type.IsTuple() { return _type.IsEnumeration() || _type.IsStructure() || _type.IsVariant(); }
+        for element in (_type as &HIRTupleType).elements { if this.HoldsEnumeration(element) { return true; } }
+        false
+    }
+
+    fn LowerUnmatched(&mut this, _match: &HIRMatchExpression) {
+        if this.HoldsEnumeration(_match.target._type) {
+            this.LowerPanic("__zircon_match_panic".ToString(), Vector<&MIRValue>(), Some(_match.location));
+        } else {
+            this.builder.BuildUnreachable();
+        }
     }
 
     fn LowerSwitchMatch(&mut this, _match: &HIRMatchExpression, target: &MIRValue, destination: Option<&MIRValue>) -> bool {
@@ -1281,7 +1372,7 @@ class MIRLowerer {
             }
         } else if !SameObject(default_block, merge_block) {
             this.builder.SetCurrentBlock(default_block);
-            this.builder.BuildUnreachable();
+            this.LowerUnmatched(_match);
         }
 
         this.builder.SetCurrentBlock(merge_block);
@@ -1289,7 +1380,7 @@ class MIRLowerer {
     }
 
     fn LowerMatchExpression(&mut this, _match: &HIRMatchExpression, destination: Option<&MIRValue>) {
-        let Some(target) = this.LowerPlaceExpression(_match.target) else { return; };
+        let Some(target) = this.LowerScrutinee(_match.target) else { return; };
 
         for destructor in _match.destructors {
             this.LowerExpression(destructor);
@@ -1333,7 +1424,7 @@ class MIRLowerer {
 
         if !this.builder.GetCurrentBlock().HasTerminator() {
             if _match.IsExhaustive() {
-                this.builder.BuildUnreachable();
+                this.LowerUnmatched(_match);
             } else {
                 this.builder.BuildBranch(merge_block);
             }
@@ -1415,6 +1506,26 @@ class MIRLowerer {
         _static
     }
 
+    fn FunctionStatic(&mut this, reference: &HIRDeclarationReference) -> Option<&MIRValue> {
+        let value = this.LowerExpression(reference)?;
+        let key = reference.declaration as *HIRDeclaration;
+
+        if !this.function_statics.Contains(&key) {
+            let name = "function." + String::FromInteger(this.function_statics.Length() as HostUnsigned);
+            this.function_statics[key] = this.builder.BuildStatic(name, this.LowerType(reference._type), false, Some(value), MIRDeclarationLinkage::Private);
+        }
+
+        Some(this.builder.ReferenceDeclaration(this.function_statics[key]))
+    }
+
+    fn TextConstant(&mut this, literal: &HIRStringLiteral) -> &MIRValue {
+        let _type = this.LowerType(literal._type) as &MIRStructureType;
+        let mut fields = Vector<&MIRValue>();
+        fields.PushBack(this.builder.ReferenceDeclaration(this.StringStatic(&literal.value)));
+        fields.PushBack(this.builder.ConstantInteger(literal.value.Length() as HostUnsigned, _type.fields[1]));
+        this.builder.ConstantStruct(fields, _type)
+    }
+
     fn VariantConstant(&mut this, literal: &HIRVariantLiteral) -> &MIRValue {
         let _type = this.LowerType(literal._type);
 
@@ -1438,6 +1549,7 @@ class MIRLowerer {
             let _type = this.LowerType(literal._type);
 
             match literal.kind {
+                HIRLiteralKind::String if literal._type.IsSlice() => { return Some(this.TextConstant(literal as &HIRStringLiteral)); },
                 HIRLiteralKind::String => {
                     if _type.kind == MIRTypeKind::Array {
                         return Some(this.builder.ConstantString((literal as &HIRStringLiteral).value.Copy(), _type));
@@ -1451,6 +1563,11 @@ class MIRLowerer {
 
                     if value.kind == MIRValueKind::Constant && (constant.kind == MIRConstantKind::Null || (constant.kind == MIRConstantKind::Integer && (constant as &MIRConstantInteger).value == 0)) {
                         return Some(this.builder.ConstantNull(_type));
+                    }
+
+                    if literal._type.Size() > MAX_REPEATED_CONSTANT {
+                        Logger::Log("A constant of type '" + literal._type.Name() + "' is too large to store in the program.", LogSeverity::Error);
+                        return None;
                     }
 
                     let mut elements = Vector<&MIRValue>();
@@ -1496,6 +1613,14 @@ class MIRLowerer {
             }
         }
 
+        if expression.kind == HIRExpressionKind::Unary && (expression as &HIRUnaryExpression).kind == HIRUnaryKind::Dereference {
+            let operand = (expression as &HIRUnaryExpression).operand;
+
+            if operand.kind == HIRExpressionKind::Literal && (operand as &HIRLiteral).kind == HIRLiteralKind::String {
+                return Some(this.builder.ConstantString((operand as &HIRStringLiteral).value.Copy(), this.LowerType(expression._type)));
+            }
+        }
+
         this.LowerExpression(expression)
     }
 
@@ -1505,7 +1630,34 @@ class MIRLowerer {
         }
     }
 
+    fn LoadTemporary(&mut this, expression: &HIRExpression) -> Option<&MIRValue> {
+        if expression.shared || !this.temporaries.Contains(&expression) { return None; }
+        Some(this.builder.BuildLoad("load".ToString(), this.temporaries[expression]))
+    }
+
+    fn IsStablePlace(&this, expression: &HIRExpression) -> bool {
+        match expression.kind {
+            HIRExpressionKind::BindingReference | HIRExpressionKind::DeclarationReference | HIRExpressionKind::Literal => true,
+            HIRExpressionKind::TupleAccess => this.IsStablePlace((expression as &HIRTupleAccessExpression).instance),
+            HIRExpressionKind::FieldAccess => this.IsStablePlace((expression as &HIRFieldAccessExpression).instance),
+            HIRExpressionKind::MemberAccess => this.IsStablePlace((expression as &HIRMemberAccessExpression).instance),
+            HIRExpressionKind::Unary => this.IsStablePlace((expression as &HIRUnaryExpression).operand),
+            HIRExpressionKind::Cast => this.IsStablePlace((expression as &HIRCastExpression).value),
+            _ => false
+        }
+    }
+
+    fn LowerScrutinee(&mut this, expression: &HIRExpression) -> Option<&MIRValue> {
+        let place = this.LowerPlaceExpression(expression)?;
+        if !this.IsStablePlace(expression) { this.Remember(expression, place); }
+        Some(place)
+    }
+
     fn LowerPlaceExpression(&mut this, expression: &HIRExpression) -> Option<&MIRValue> {
+        if expression.kind == HIRExpressionKind::DeclarationReference && (expression as &HIRDeclarationReference).declaration.kind == HIRDeclarationKind::Function {
+            return this.FunctionStatic(expression as &HIRDeclarationReference);
+        }
+
         if !expression.shared && this.temporaries.Contains(&expression) {
             return Some(this.temporaries[expression]);
         } else if this.evaluated.Contains(&expression) {
@@ -1532,7 +1684,7 @@ class MIRLowerer {
                 },
                 HIRExpressionKind::DeclarationReference => {
                     let declaration = (expression as &HIRDeclarationReference).declaration;
-                    this.MarkEscape(declaration);
+                    this.MarkEscape(expression as &HIRDeclarationReference);
                     let place = this.tracked_parameters.Get(declaration as &HIRDeclaration, MIR_NO_PLACE);
 
                     if place != MIR_NO_PLACE && !this.moved_references.Contains(&expression) {
@@ -1574,6 +1726,11 @@ class MIRLowerer {
     }
 
     fn LowerExpressionTo(&mut this, expression: &HIRExpression, destination: &MIRValue) {
+        if let Some(value) = this.LoadTemporary(expression) {
+            this.builder.BuildStore(value, destination);
+            return;
+        }
+
         match expression.kind {
             HIRExpressionKind::Literal if (expression as &HIRLiteral).kind == HIRLiteralKind::Array => {
                 this.LowerArrayLiteral(expression as &HIRArrayLiteral, destination);
@@ -1642,10 +1799,15 @@ class MIRLowerer {
 
     fn LowerExpression(&mut this, expression: &HIRExpression) -> Option<&MIRValue> {
         if this.evaluated.Contains(&expression) { return Some(this.evaluated[expression]); }
+        if let Some(value) = this.LoadTemporary(expression) { return Some(value); }
 
         if expression.kind == HIRExpressionKind::DeclarationReference {
             let declaration = (expression as &HIRDeclarationReference).declaration;
-            this.MarkEscape(declaration);
+            this.MarkEscape(expression as &HIRDeclarationReference);
+
+            if declaration.kind == HIRDeclarationKind::Function && this.declarations.Contains(&(declaration as *HIRDeclaration)) {
+                return Some(this.builder.ReferenceDeclaration(this.declarations[declaration]));
+            }
 
             if declaration.kind == HIRDeclarationKind::Parameter && !(declaration as &HIRParameterDeclaration).addressable && !this.IsAggregate((declaration as &HIRParameterDeclaration)._type) {
                 return this.parameters.Lookup(&(declaration as *HIRDeclaration));
@@ -1694,6 +1856,7 @@ class MIRLowerer {
 #[if !SVAROG]
             HIRLiteralKind::Float => Some(this.builder.ConstantFloat((literal as &HIRFloatLiteral).value, _type)),
 #[endif]
+            HIRLiteralKind::String if literal._type.IsSlice() => Some(this.TextConstant(literal as &HIRStringLiteral)),
             HIRLiteralKind::String => {
                 let reference = this.builder.ReferenceDeclaration(this.StringStatic(&(literal as &HIRStringLiteral).value));
                 Some(this.builder.BuildCast("string.cast".ToString(), MIRCastKind::Bitcast, reference, _type))
@@ -1994,6 +2157,11 @@ class MIRLowerer {
             callee = this.LowerVirtualCallee(receiver, _type, function.Unwrap().virtual_index, callee._type);
         }
 
+        if let Some(location) = call.null_check {
+            let failed = this.builder.BuildBinary("call.check".ToString(), MIRBinaryKind::ICmpEq, callee, this.builder.ConstantNull(callee._type), this.context.IntegerType(1));
+            this.LowerBoundsCheck(failed, "__zircon_call_panic".ToString(), Vector<&MIRValue>(), Some(location));
+        }
+
         let result = this.builder.BuildCall("call".ToString(), callee, arguments);
 
         if indirect_return {
@@ -2117,6 +2285,15 @@ class MIRLowerer {
         if alignment > pointer_size { alignment } else { pointer_size }
     }
 
+    fn LargestSize(&this) -> HostUnsigned {
+        if this.target_info.pointer_size == 8 { !(0 as HostUnsigned) } else { 0xFFFFFFFF }
+    }
+
+    fn LowerMemoryCheck(&mut this, memory: &MIRValue, location: &HIRExpression) {
+        let failed = this.builder.BuildBinary("new.failed".ToString(), MIRBinaryKind::ICmpEq, memory, this.builder.ConstantNull(memory._type), this.context.IntegerType(1));
+        this.LowerBoundsCheck(failed, "__zircon_memory_panic".ToString(), Vector<&MIRValue>(), Some(location));
+    }
+
     fn LowerNewExpression(&mut this, _new: &HIRNewExpression) -> Option<&MIRValue> {
         let mut parameters = Vector<&MIRType>();
         let size_type = this.context.IntegerType(this.target_info.pointer_size as u32 * 8);
@@ -2127,12 +2304,21 @@ class MIRLowerer {
 
         if let Some(count) = _new.size {
             let size = this.LowerExpression(count)?;
-            allocation_size = this.builder.BuildBinary("new.size".ToString(), MIRBinaryKind::Mul, size, allocation_size, size_type);
+            let element_size = _new._type.Size() as HostUnsigned;
             let cookie_size = this.ArrayCookieSize(_new._type);
+
+            if element_size != 0 {
+                let largest = this.builder.ConstantInteger((this.LargestSize() - cookie_size) / element_size, size_type);
+                let failed = this.builder.BuildBinary("new.check".ToString(), MIRBinaryKind::ICmpUgt, size, largest, this.context.IntegerType(1));
+                this.LowerBoundsCheck(failed, "__zircon_memory_panic".ToString(), Vector<&MIRValue>(), Some(_new.location));
+            }
+
+            allocation_size = this.builder.BuildBinary("new.size".ToString(), MIRBinaryKind::Mul, size, allocation_size, size_type);
 
             let mut arguments = Vector<&MIRValue>();
             arguments.PushBack(this.builder.BuildBinary("new.size".ToString(), MIRBinaryKind::Add, allocation_size, this.builder.ConstantInteger(cookie_size, size_type), size_type));
             let memory = this.builder.BuildCall("new".ToString(), callee, arguments);
+            this.LowerMemoryCheck(memory, _new.location);
             this.builder.BuildStore(size, this.builder.BuildCast("new.cast".ToString(), MIRCastKind::Bitcast, memory, this.context.PointerType(size_type)));
             let bytes = this.builder.BuildCast("new.cast".ToString(), MIRCastKind::Bitcast, memory, this.context.PointerType(this.context.IntegerType(8)));
             let elements = this.builder.BuildArrayGEP("new.gep".ToString(), bytes, this.builder.ConstantInteger(cookie_size, size_type));
@@ -2166,6 +2352,7 @@ class MIRLowerer {
             let mut arguments = Vector<&MIRValue>();
             arguments.PushBack(allocation_size);
             let memory = this.builder.BuildCall("new".ToString(), callee, arguments);
+            if _new._type.Size() != 0 { this.LowerMemoryCheck(memory, _new.location); }
             let pointer = this.builder.BuildCast("new.cast".ToString(), MIRCastKind::Bitcast, memory, this.context.PointerType(this.LowerType(_new._type)));
 
             if let Some(constructor) = _new.callee {
@@ -2202,7 +2389,7 @@ class MIRLowerer {
             let cookie_size = this.ArrayCookieSize(_delete.value._type.Pointee());
             raw_pointer = this.builder.BuildArrayGEP("delete.gep".ToString(), raw_pointer, this.builder.ConstantInteger(-(cookie_size as HostSigned) as HostUnsigned, size_type));
 
-            if _delete.callee.IsSome() {
+            if let Some(node) = _delete.callee {
                 let size = this.builder.BuildLoad("delete.size".ToString(), this.builder.BuildCast("delete.cast".ToString(), MIRCastKind::Bitcast, raw_pointer, this.context.PointerType(size_type)));
 
                 let alloca = this.builder.BuildAlloca("delete.index".ToString(), size_type);
@@ -2218,7 +2405,7 @@ class MIRLowerer {
                 this.builder.BuildConditionalBranch(condition, loop_block, end_block);
 
                 this.builder.SetCurrentBlock(loop_block);
-                let callee = this.LowerExpression(_delete.callee.Unwrap())?;
+                let callee = this.LowerExpression(node)?;
                 let mut arguments = Vector<&MIRValue>();
                 arguments.PushBack(this.builder.BuildArrayGEP("delete.gep".ToString(), pointer, index));
                 this.builder.BuildCall("delete.destructor".ToString(), callee, arguments);
@@ -2226,8 +2413,8 @@ class MIRLowerer {
                 this.builder.BuildBranch(condition_block);
                 this.builder.SetCurrentBlock(end_block);
             }
-        } else if _delete.callee.IsSome() {
-            let mut callee = this.LowerExpression(_delete.callee.Unwrap())?;
+        } else if let Some(node) = _delete.callee {
+            let mut callee = this.LowerExpression(node)?;
             let _type = _delete.value._type.Pointee();
 
             if this.IsPolymorphic(_type) {
@@ -2346,12 +2533,13 @@ class MIRLowerer {
                 } else if value_type.Width() > target_type.Width() {
                     return Some(this.builder.BuildCast("cast".ToString(), MIRCastKind::Trunc, value, this.LowerType(target_type)));
                 }
+
+                return Some(value);
             }
         } else if value_type.IsInteger() {
             if target_type.IsCharacter() {
-                if value_type.Width() == 8 && !value_type.IsSigned() {
-                    return Some(this.builder.BuildCast("cast".ToString(), MIRCastKind::ZExt, value, this.LowerType(target_type)));
-                }
+                if value_type.Width() == 32 { return Some(value); }
+                return Some(this.builder.BuildCast("cast".ToString(), MIRCastKind::ZExt, value, this.LowerType(target_type)));
             }
 
             if target_type.IsInteger() || target_type.IsEnumeration() {
@@ -2456,11 +2644,16 @@ class MIRLowerer {
         Some(value)
     }
 
-    fn LowerBoundsCheck(&mut this, failed: &MIRValue, name: String, mut arguments: Vector<&MIRValue>, location: Option<&HIRExpression>) {
+    fn LowerBoundsCheck(&mut this, failed: &MIRValue, name: String, arguments: Vector<&MIRValue>, location: Option<&HIRExpression>) {
         let failure_block = this.builder.BuildBlock("bounds.failure".ToString());
         let success_block = this.builder.BuildBlock("bounds.success".ToString());
         this.builder.BuildConditionalBranch(failed, failure_block, success_block);
         this.builder.SetCurrentBlock(failure_block);
+        this.LowerPanic(name, arguments, location);
+        this.builder.SetCurrentBlock(success_block);
+    }
+
+    fn LowerPanic(&mut this, name: String, mut arguments: Vector<&MIRValue>, location: Option<&HIRExpression>) {
         if let Some(place) = this.LowerPlaceExpression(location.Unwrap()) {
             let location_type = this.LowerType(location.Unwrap()._type) as &MIRStructureType;
 
@@ -2479,7 +2672,24 @@ class MIRLowerer {
         let function = this.LowerRuntimeFunction(name, &types, this.context.VoidType());
         this.builder.BuildCall("bounds.panic".ToString(), this.builder.ReferenceDeclaration(function), arguments);
         this.builder.BuildUnreachable();
-        this.builder.SetCurrentBlock(success_block);
+    }
+
+    fn LowerDivisionCheck(&mut this, left: &MIRValue, right: &MIRValue, _type: &HIRType, location: &HIRExpression) {
+        let (boolean, width) = (this.context.IntegerType(1), _type.Width());
+        let zero = this.builder.BuildBinary("division.zero".ToString(), MIRBinaryKind::ICmpEq, right, this.builder.ConstantInteger(0, right._type), boolean);
+        let mut failed = zero;
+
+        if _type.IsSigned() {
+            let limit = this.builder.ConstantInteger((1 as HostUnsigned) << (width - 1), left._type);
+            let lowest = this.builder.BuildBinary("division.lowest".ToString(), MIRBinaryKind::ICmpEq, left, limit, boolean);
+            let negative = this.builder.BuildBinary("division.negative".ToString(), MIRBinaryKind::ICmpEq, right, this.builder.ConstantInteger((-1 as HostSigned) as HostUnsigned, right._type), boolean);
+            let overflow = this.builder.BuildBinary("division.overflow".ToString(), MIRBinaryKind::And, lowest, negative, boolean);
+            failed = this.builder.BuildBinary("division.failed".ToString(), MIRBinaryKind::Or, zero, overflow, boolean);
+        }
+
+        let mut arguments = Vector<&MIRValue>();
+        arguments.PushBack(zero);
+        this.LowerBoundsCheck(failed, "__zircon_division_panic".ToString(), arguments, Some(location));
     }
 
     fn LowerIndexCheck(&mut this, index: &MIRValue, length: &MIRValue, location: Option<&HIRExpression>) {
@@ -2693,6 +2903,14 @@ class MIRLowerer {
             }
         }
 
+        if (binary.kind == HIRBinaryKind::LeftShift || binary.kind == HIRBinaryKind::RightShift) && right.kind != MIRValueKind::Constant {
+            right = this.builder.BuildBinary("shift.amount".ToString(), MIRBinaryKind::And, right, this.builder.ConstantInteger((left_type.Width() - 1) as HostUnsigned, result_type), result_type);
+        }
+
+        if let Some(location) = binary.location {
+            if left_type.IsInteger() { this.LowerDivisionCheck(left, right, left_type, location); }
+        }
+
         if left_type.IsUnit() {
             match binary.kind {
                 HIRBinaryKind::Equal => Some(this.builder.ConstantInteger(1, result_type)),
@@ -2823,7 +3041,36 @@ class MIRLowerer {
         }
     }
 
+    fn TestTextPattern(&mut this, text: &String, target: &MIRValue, _type: &MIRStructureType) -> &MIRValue {
+        let bool_type = this.context.IntegerType(1);
+        let byte_type = this.context.IntegerType(8);
+        let length = this.builder.BuildLoad("text.length".ToString(), this.builder.BuildStructGEP("text.length".ToString(), target, 1, this.context.PointerType(_type.fields[1])));
+        let same = this.builder.BuildBinary("text.same".ToString(), MIRBinaryKind::ICmpEq, length, this.builder.ConstantInteger(text.Length() as HostUnsigned, _type.fields[1]), bool_type);
+        if text.Empty() { return same; }
+
+        let (length_block, bytes_block, end_block) = (this.builder.GetCurrentBlock(), this.builder.BuildBlock("text.bytes".ToString()), this.builder.BuildBlock("text.end".ToString()));
+        this.builder.BuildConditionalBranch(same, bytes_block, end_block);
+        this.builder.SetCurrentBlock(bytes_block);
+        let data = this.builder.BuildLoad("text.data".ToString(), this.builder.BuildStructGEP("text.data".ToString(), target, 0, this.context.PointerType(_type.fields[0])));
+        let mut equal: Option<&MIRValue> = None;
+
+        for i in 0..text.Length() {
+            let place = this.builder.BuildArrayGEP("text.byte".ToString(), data, this.builder.ConstantInteger(i as HostUnsigned, _type.fields[1]));
+            let byte = this.builder.BuildLoad("text.byte".ToString(), place);
+            let test = this.builder.BuildBinary("text.byte.eq".ToString(), MIRBinaryKind::ICmpEq, byte, this.builder.ConstantInteger(text[i] as HostUnsigned, byte_type), bool_type);
+            equal = Some(if let Some(previous) = equal { this.builder.BuildBinary("text.equal".ToString(), MIRBinaryKind::And, previous, test, bool_type) } else { test });
+        }
+
+        this.builder.BuildBranch(end_block);
+        this.builder.SetCurrentBlock(end_block);
+        let phi = this.builder.BuildPhi("text.result".ToString(), bool_type);
+        phi.AddIncoming(this.builder.ConstantInteger(0, bool_type), length_block);
+        phi.AddIncoming(equal.Unwrap(), bytes_block);
+        phi
+    }
+
     fn TestLiteralPattern(&mut this, pattern: &HIRLiteralPattern, target: &MIRValue) -> &MIRValue {
+        if pattern.literal._type.IsSlice() { return this.TestTextPattern(&(pattern.literal as &HIRStringLiteral).value, target, this.LowerType(pattern.literal._type) as &MIRStructureType); }
         let literal = this.LowerExpression(pattern.literal).Unwrap();
         let value = this.builder.BuildLoad("pattern.load".ToString(), target);
         let kind = if pattern.literal._type.IsFloat() { MIRBinaryKind::FCmpEq } else { MIRBinaryKind::ICmpEq };

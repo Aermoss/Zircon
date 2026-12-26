@@ -14,17 +14,23 @@
  * limitations under the License.
  */
 
-#[include "std/str" : *]
-
 #[if !SVAROG]
-#[include "std/io", "std/std", "vendor/llvm-c/Core.zir", "vendor/llvm-c/Target.zir", "vendor/llvm-c/TargetMachine.zir", "src/Logger.zir" : *]
+use std::io::WriteLine;
+use std::str::FromC;
+use std::sys::Exit;
+use src::Archive::ArchiveFormat;
+use vendor::llvm_c::Core::*;
+use vendor::llvm_c::Error::{LLVMDisposeErrorMessage, LLVMGetErrorMessage};
+use vendor::llvm_c::Target::*;
+use vendor::llvm_c::TargetMachine::*;
+use vendor::llvm_c::Transforms::PassBuilder::*;
 #[endif]
 
-enum TargetABI: u8 {
+pub enum TargetABI: u8 {
     Svarog, Win64, SysV64, AAPCS64, DarwinPCS64, WinARM64
 }
 
-class TargetInfo {
+pub class TargetInfo {
     pub pointer_size: usize,
     pub pointer_align: usize,
     pub stack_align: usize,
@@ -32,6 +38,10 @@ class TargetInfo {
 
     TargetInfo(&mut this, pointer_size: usize, pointer_align: usize, stack_align: usize) {
         (this.pointer_size, this.pointer_align, this.stack_align) = (pointer_size, pointer_align, stack_align);
+    }
+
+    pub fn LargestObject(&this) -> usize {
+        (1 as usize) << (if this.pointer_size == 8 { 47 } else { 31 })
     }
 
     pub fn ABIFromTriple(triple: &String) -> TargetABI {
@@ -48,12 +58,12 @@ class TargetInfo {
     }
 }
 
-enum TargetBackend: u8 {
+pub enum TargetBackend: u8 {
     LLVM, Svarog
 }
 
 #[if SVAROG]
-class Target {
+pub class Target {
     pub backend = TargetBackend::Svarog,
     pub triple: String;
 
@@ -66,7 +76,7 @@ class Target {
     }
 }
 #[else]
-class Target {
+pub class Target {
     pub backend = TargetBackend::LLVM,
     pub target: LLVMTargetRef = null,
     pub target_machine: LLVMTargetMachineRef = null,
@@ -79,47 +89,52 @@ class Target {
 
     Target(&mut this, triple: &String, arch: &String, code_model: &String, features: &String, opt_level: LLVMCodeGenOptLevel) {
         (this.triple, this.arch, this.code_model, this.features) = (triple.Copy(), arch.Copy(), code_model.Copy(), features.Copy());
-        if this.triple.Empty() { this.triple = LLVMGetDefaultTargetTriple(); }
+        if this.triple.Empty() { this.triple = unsafe { FromC(LLVMGetDefaultTargetTriple()) }.ToString(); }
 
         if this.triple.StartsWith("svarog") {
             this.backend = TargetBackend::Svarog;
             return;
         }
 
-        if this.arch == "native" { this.arch = LLVMGetHostCPUName(); }
+        if this.arch == "native" { this.arch = unsafe { FromC(LLVMGetHostCPUName()) }.ToString(); }
         if this.arch.Empty() { this.arch = "generic"; }
         let mut message: *mut i8 = null;
 
-        if LLVMGetTargetFromTriple(this.triple.Data(), &mut this.target, &mut message) != 0 {
-            let final_message = if message != null { message } else { "Unknown reason." };
-            WriteLine("\x1b[31mFailed to get target from triple: " + final_message.ToString() + ".\x1b[0m");
-            if message != null { LLVMDisposeMessage(message); }
+        if unsafe { LLVMGetTargetFromTriple(this.triple.Data(), &mut this.target, &mut message) != 0 } {
+            let final_message = if message != null { unsafe { FromC(message) } } else { "Unknown reason." };
+            WriteLine("\x1b[31mFailed to get target from triple: " + final_message + ".\x1b[0m");
+            if message != null { unsafe { LLVMDisposeMessage(message); } }
             Exit(1);
         }
 
         if message != null {
-            LLVMDisposeMessage(message);
+            unsafe { LLVMDisposeMessage(message); }
         }
 
         let mut model = LLVMCodeModel::LLVMCodeModelDefault;
 
-        if code_model == "tiny" { model = LLVMCodeModel::LLVMCodeModelTiny; }
-        else if code_model == "small" { model = LLVMCodeModel::LLVMCodeModelSmall; }
-        else if code_model == "medium" { model = LLVMCodeModel::LLVMCodeModelMedium; }
-        else if code_model == "large" { model = LLVMCodeModel::LLVMCodeModelLarge; }
-        else if code_model == "kernel" { model = LLVMCodeModel::LLVMCodeModelKernel; }
-        else if code_model != "default" {
-            WriteLine("\x1b[31mInvalid code model: '" + code_model + "''.\x1b[0m");
-            Exit(1);
+        match code_model {
+            "tiny" => { model = LLVMCodeModel::LLVMCodeModelTiny; },
+            "small" => { model = LLVMCodeModel::LLVMCodeModelSmall; },
+            "medium" => { model = LLVMCodeModel::LLVMCodeModelMedium; },
+            "large" => { model = LLVMCodeModel::LLVMCodeModelLarge; },
+            "kernel" => { model = LLVMCodeModel::LLVMCodeModelKernel; },
+            _ if code_model != "default" => {
+                WriteLine("\x1b[31mInvalid code model: '" + code_model + "''.\x1b[0m");
+                Exit(1);
+            },
+            _ => {}
         }
 
-        this.target_machine = LLVMCreateTargetMachine(this.target, this.triple.Data(), this.arch.Data(), this.features.Data(), opt_level, LLVMRelocMode::LLVMRelocDefault, model);
-        this.layout = LLVMCreateTargetDataLayout(this.target_machine);
+        unsafe {
+            this.target_machine = LLVMCreateTargetMachine(this.target, this.triple.Data(), this.arch.Data(), this.features.Data(), opt_level, LLVMRelocMode::LLVMRelocDefault, model);
+            this.layout = LLVMCreateTargetDataLayout(this.target_machine);
+        }
     }
 
     ~Target(&mut this) {
         if this.target_machine != null {
-            LLVMDisposeTargetMachine(this.target_machine);
+            unsafe { LLVMDisposeTargetMachine(this.target_machine); }
         }
     }
 
@@ -128,26 +143,71 @@ class Target {
             return TargetInfo(4, 4, 4);
         }
 
-        let mut info = TargetInfo(LLVMPointerSize(this.layout) as usize, LLVMPointerSize(this.layout) as usize, 16);
+        let mut info = unsafe { TargetInfo(LLVMPointerSize(this.layout) as usize, LLVMPointerSize(this.layout) as usize, 16) };
         info.abi = TargetInfo::ABIFromTriple(&this.triple);
         info
+    }
+
+    pub fn Optimize(&this, module: LLVMModuleRef, passes: &str) -> String {
+        unsafe {
+            let options = LLVMCreatePassBuilderOptions();
+            let error = LLVMRunPasses(module, passes.ToString().Data(), this.target_machine, options);
+            LLVMDisposePassBuilderOptions(options);
+            if error == null { return String(); }
+            let message = LLVMGetErrorMessage(error);
+            let result = FromC(message).ToString();
+            LLVMDisposeErrorMessage(message);
+            result
+        }
+    }
+
+    pub fn ArchiveFormat(&this) -> ArchiveFormat {
+        if !this.HasComdat() { return ArchiveFormat::Darwin; }
+        if this.triple.Contains("windows") { ArchiveFormat::COFF } else { ArchiveFormat::GNU }
+    }
+
+    pub fn HasComdat(&this) -> bool {
+        !this.triple.Contains("darwin") && !this.triple.Contains("apple")
+    }
+
+    pub fn EmitObject(&this, module: LLVMModuleRef) -> Result<Vector<u8>, String> {
+        let mut message: *mut i8 = null;
+        let mut buffer: LLVMMemoryBufferRef = null;
+
+        unsafe {
+            if LLVMTargetMachineEmitToMemoryBuffer(this.target_machine, module, LLVMCodeGenFileType::LLVMObjectFile, &mut message, &mut buffer) != 0 {
+                if message == null { return Err("Unknown reason.".ToString()); }
+                let reason = FromC(message).ToString();
+                LLVMDisposeMessage(message);
+                return Err(reason);
+            }
+
+            let bytes = slice(LLVMGetBufferStart(buffer) as *u8, LLVMGetBufferSize(buffer));
+            let mut object = Vector<u8>();
+            object.Reserve(bytes.Length());
+            for byte in bytes { object.PushBack(*byte); }
+            LLVMDisposeMemoryBuffer(buffer);
+            Ok(object)
+        }
     }
 
     pub fn Emit(&this, module: LLVMModuleRef, file_name: &String, file_type: LLVMCodeGenFileType) -> String {
         let mut message: *mut i8 = null;
         let mut result = String();
 
-        if LLVMTargetMachineEmitToFile(this.target_machine, module, file_name.Data(), file_type, &mut message) != 0 {
-            if message != null {
-                result += message;
-                LLVMDisposeMessage(message);
-            } else {
-                result += "Unknown reason.";
-            } return result;
-        }
+        unsafe {
+            if LLVMTargetMachineEmitToFile(this.target_machine, module, file_name.Data(), file_type, &mut message) != 0 {
+                if message != null {
+                    result += FromC(message);
+                    LLVMDisposeMessage(message);
+                } else {
+                    result += "Unknown reason.";
+                } return result;
+            }
 
-        if message != null {
-            LLVMDisposeMessage(message);
+            if message != null {
+                LLVMDisposeMessage(message);
+            }
         }
 
         result

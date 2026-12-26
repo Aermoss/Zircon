@@ -14,9 +14,16 @@
  * limitations under the License.
  */
 
-#[include "std/io", "std/str", "std/vec", "std/mem", "std/std", "src/Token.zir", "src/AST.zir" : *]
+use std::io::WriteLine;
+use std::sys::{Exit, HostUnsigned};
+use src::AST::ASTNode;
+use src::Source::{SourceFile, SourceSpan, Sources};
+use src::Token::Token;
 
 #[if WINDOWS]
+use std::mem::memset;
+use std::str::FromC;
+
 class SYMBOL_INFO {
     pub SizeOfStruct: u32,
     pub TypeIndex: u32,
@@ -49,7 +56,7 @@ class IMAGEHLP_MODULE64 {
 }
 
 extern "C" {
-    fn GetCurrentProcess() -> *mut void;
+    safe fn GetCurrentProcess() -> *mut void;
     fn RtlCaptureStackBackTrace(FramesToSkip: u32, FramesToCapture: u32, BackTrace: *mut *mut void, BackTraceHash: *mut u32) -> u16;
     fn SymInitialize(hProcess: *mut void, UserSearchPath: *i8, fInvadeProcess: i32) -> i32;
     fn SymFromAddr(hProcess: *mut void, Address: u64, Displacement: *mut u64, Symbol: *mut SYMBOL_INFO) -> i32;
@@ -62,13 +69,15 @@ static mut sym_initialized: bool = false;
 fn StackDump() {
 #[if WINDOWS]
     let mut backtrace: [*mut void; 64] = [null; 64];
-    let frames = RtlCaptureStackBackTrace(2, 62, &mut backtrace[0], null);
+    let frames = unsafe { RtlCaptureStackBackTrace(2, 62, &mut backtrace[0], null) };
     let longest = String::FromInteger((frames - 1) as i64).Length();
     let process = GetCurrentProcess();
 
-    if unsafe { !sym_initialized } {
-        SymInitialize(process, null, 1);
-        unsafe { sym_initialized = true; }
+    unsafe {
+        if !sym_initialized {
+            SymInitialize(process, null, 1);
+            sym_initialized = true;
+        }
     }
 
     let mut symbol: SYMBOL_INFO = undefined;
@@ -92,12 +101,14 @@ fn StackDump() {
         for _ in 0..(16 - address_string.Length()) { line += '0'; }
         line += address_string;
 
-        if SymFromAddr(process, address, null, &mut symbol) != 0 {
-            line += " " + String(&symbol.Name[0] as *i8);
-        }
+        unsafe {
+            if SymFromAddr(process, address, null, &mut symbol) != 0 {
+                line += " " + FromC(&symbol.Name[0]);
+            }
 
-        if SymGetModuleInfo64(process, address, &mut module) != 0 {
-            line += " (" + String(&module.ImageName[0] as *i8) + "+0x" + String::FromInteger(address - module.BaseOfImage, 16).ToLower() + ")";
+            if SymGetModuleInfo64(process, address, &mut module) != 0 {
+                line += " (" + FromC(&module.ImageName[0]) + "+0x" + String::FromInteger(address - module.BaseOfImage, 16).ToLower() + ")";
+            }
         }
 
         WriteLine(&line);
@@ -105,7 +116,7 @@ fn StackDump() {
 #[endif]
 }
 
-enum LogSeverity: i32 {
+pub enum LogSeverity: i32 {
     Info, Warning, Error, Fatal
 }
 
@@ -117,7 +128,7 @@ class Log {
     pub severity = LogSeverity::Info
 }
 
-class Logger {
+pub class Logger {
     pub logs = Vector<Log>(),
     has_error = false,
     pub errors: u32 = 0,
@@ -132,11 +143,11 @@ class Logger {
         unsafe { logger = null; }
     }
 
-    pub fn Log(file: *i8, start_row: u32, start_column: u32, end_row: u32, end_column: u32, message: *i8, severity: LogSeverity) {
+    pub fn Log(file: &str, start_row: u32, start_column: u32, end_row: u32, end_column: u32, message: &str, severity: LogSeverity) {
         let mut log = Log();
         log.start = (start_row, start_column);
         log.end = (end_row, end_column);
-        (log.file, log.severity) = (file, severity);
+        (log.file, log.severity) = (file.ToString(), severity);
         log.message += file;
         log.message += ":";
 
@@ -183,31 +194,15 @@ class Logger {
         }
     }
 
-    pub fn Log(message: &String, severity: LogSeverity) {
-        Logger::Log(Logger::Get().executable.Data(), -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message.Data(), severity);
+    pub fn Log(message: &str, severity: LogSeverity) {
+        Logger::Log(&Logger::Get().executable, -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message, severity);
     }
 
-    pub fn Log(message: *i8, severity: LogSeverity) {
-        Logger::Log(Logger::Get().executable.Data(), -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message, severity);
-    }
-
-    pub fn Log(file: &String, message: &String, severity: LogSeverity) {
-        Logger::Log(file.Data(), -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message.Data(), severity);
-    }
-
-    pub fn Log(file: &String, message: *i8, severity: LogSeverity) {
-        Logger::Log(file.Data(), -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message, severity);
-    }
-
-    pub fn Log(file: *i8, message: &String, severity: LogSeverity) {
-        Logger::Log(file, -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message.Data(), severity);
-    }
-
-    pub fn Log(file: *i8, message: *i8, severity: LogSeverity) {
+    pub fn Log(file: &str, message: &str, severity: LogSeverity) {
         Logger::Log(file, -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message, severity);
     }
 
-    pub fn Log(message: *i8, span: SourceSpan, severity: LogSeverity) {
+    pub fn Log(message: &str, span: SourceSpan, severity: LogSeverity) {
         let Some(file) = Sources().File(span.file) else {
             Logger::Log(message, severity);
             return;
@@ -215,35 +210,19 @@ class Logger {
 
         let line = file.Line(span.start);
         let count = Logger::Get().logs.Length();
-        Logger::Log(file.path.Data(), (line + 1) as u32, file.Column(span.start), -1i32 as u32, -1i32 as u32, message, severity);
+        Logger::Log(&file.path, (line + 1) as u32, file.Column(span.start), -1i32 as u32, -1i32 as u32, message, severity);
         if Logger::Get().logs.Length() > count { Logger::Snippet(file, line, span, severity); }
     }
 
-    pub fn Log(message: &String, span: SourceSpan, severity: LogSeverity) {
-        Logger::Log(message.Data(), span, severity);
-    }
-
-    pub fn Log(message: &String, token: &Token, severity: LogSeverity) {
-        Logger::Log(message.Data(), token.span, severity);
-    }
-
-    pub fn Log(message: *i8, token: &Token, severity: LogSeverity) {
+    pub fn Log(message: &str, token: &Token, severity: LogSeverity) {
         Logger::Log(message, token.span, severity);
     }
 
-    pub fn Log(message: &String, node: &ASTNode, severity: LogSeverity) {
-        Logger::Log(message.Data(), node.span, severity);
-    }
-
-    pub fn Log(message: *i8, node: &ASTNode, severity: LogSeverity) {
+    pub fn Log(message: &str, node: &ASTNode, severity: LogSeverity) {
         Logger::Log(message, node.span, severity);
     }
 
-    pub fn Log(message: &String, node: Option<&ASTNode>, severity: LogSeverity) {
-        Logger::Log(message.Data(), node, severity);
-    }
-
-    pub fn Log(message: *i8, node: Option<&ASTNode>, severity: LogSeverity) {
+    pub fn Log(message: &str, node: Option<&ASTNode>, severity: LogSeverity) {
         match node {
             Some(node) => Logger::Log(message, node.span, severity),
             None => Logger::Log(message, severity)
@@ -262,13 +241,13 @@ class Logger {
         let mut marker = String();
 
         for i in 0..start {
-            if text[i] == '\t' { marker += '\t'; } else if (text[i] as u8 & 0xC0) != 0x80 { marker += ' '; }
+            if text[i] == b'\t' { marker += '\t'; } else if (text[i] & 0xC0) != 0x80 { marker += ' '; }
         }
 
         let mut count: usize = 0;
 
         for i in start..end {
-            if (text[i] as u8 & 0xC0) != 0x80 { count += 1; }
+            if (text[i] & 0xC0) != 0x80 { count += 1; }
         }
 
         marker += match severity {

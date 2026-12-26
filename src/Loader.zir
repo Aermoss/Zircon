@@ -1,0 +1,214 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::arena::Arena;
+use std::file::{AbsolutePath, File, FileExists, FolderExists, ListFolder};
+use std::hash::Hasher;
+use std::map::Map;
+use std::path::Path;
+use std::set::Set;
+use std::sys::HostUnsigned;
+use src::AST::ASTUseItem;
+use src::Lexer::Lexer;
+use src::Logger::{LogSeverity, Logger};
+use src::Module::Module;
+use src::Parser::Parser;
+use src::Preprocessor::Preprocessor;
+use src::Source::{SourceSpan, Sources};
+use src::Token::Token;
+
+pub class Loader {
+    arena = Arena(),
+    parser: &mut Parser,
+    include_paths: Vector<String>,
+    defines: Set<String>,
+    found = Map<String, String>(),
+    loaded = Map<String, &mut Module>(),
+    includes = Vector<(String, SourceSpan)>(),
+    prelude: Option<&mut Module> = None,
+    pub modules = Vector<&mut Module>();
+
+    Loader(&mut this, parser: &mut Parser, include_paths: Vector<String>, defines: Set<String>) {
+        (this.parser, this.include_paths, this.defines) = (parser, include_paths, defines);
+    }
+
+    fn FindFile(&this, name: &String) -> String {
+        for directory in this.include_paths {
+            for base in [name.Copy(), name.Replace("_", "-")] {
+                for file in [Path(directory).Join(base + ".zir"), Path(directory).Join(base + "/Entry.zir")] {
+                    if FileExists(file) { return AbsolutePath(file).Unwrap().ToString(); }
+                }
+            }
+        }
+
+        String()
+    }
+
+    fn FileOf(&mut this, path: &Vector<String>, count: usize) -> String {
+        let mut name = path[0].Copy();
+        for i in 1..count { name = name + "/" + path[i]; }
+        if let Some(file) = this.found.Lookup(&name) { return file.Copy(); }
+        let file = this.FindFile(&name);
+        this.found[name] = file.Copy();
+        file
+    }
+
+    fn Key(path: &String) -> String {
+        path.Copy() #[if WINDOWS || DARWIN] .ToLower() #[endif]
+    }
+
+    fn OwnerOf(&mut this, path: &Vector<String>, span: SourceSpan) -> Option<&mut Module> {
+        if path.Length() < 2 { return None; }
+        let file = this.FileOf(path, path.Length() - 1);
+        if file.Empty() { return None; }
+        this.Load(&file, Loader::NameOf(path, path.Length() - 1), span)
+    }
+
+    fn NameOf(path: &Vector<String>, count: usize) -> String {
+        let mut name = path[0].Copy();
+        for i in 1..count { name = name + "::" + path[i]; }
+        name
+    }
+
+    fn Resolve(&mut this, item: &mut ASTUseItem) {
+        let mut count = item.path.Length();
+
+        while count > 0 {
+            let file = this.FileOf(&item.path, count);
+
+            if !file.Empty() {
+                let name = Loader::NameOf(&item.path, count);
+                for i in count..item.path.Length() { item.rest.PushBack(item.path[i].Copy()); }
+                item.module = this.Load(&file, name, item.span);
+                if item.rest.Empty() && !item.glob { item.owner = this.OwnerOf(&item.path, item.span); }
+                return;
+            }
+
+            count -= 1;
+        }
+
+        item.rest = item.path.Copy();
+        if item.rest.Length() == 1 && !item.glob { Logger::Log("Module '" + item.path[0] + "' not found.", item.span, LogSeverity::Error); }
+    }
+
+    fn LoadLibrary(&mut this, name: &str) -> Option<&mut Module> {
+        let mut path = Vector<String>();
+        path.PushBack("std".ToString());
+        path.PushBack(name.ToString());
+        let file = this.FileOf(&path, 2);
+
+        if file.Empty() {
+            Logger::Log("The standard library module 'std::" + name + "' was not found.", LogSeverity::Error);
+            return None;
+        }
+
+        this.Load(&file, "std::" + name, SourceSpan { file: 0, start: 0, end: 0 })
+    }
+
+    pub fn PackageFolder(&this, name: &String) -> Path {
+        for directory in this.include_paths {
+            let folder = Path(directory).Join(name);
+            if FolderExists(&folder) { return AbsolutePath(&folder).Unwrap(); }
+        }
+
+        Path()
+    }
+
+    pub fn LoadPackage(&mut this, name: &String) -> bool {
+        let folder = this.PackageFolder(name);
+        if folder.Empty() { return false; }
+
+        match ListFolder(&folder) {
+            Ok(entries) => {
+                for entry in entries {
+                    let mut path = Vector<String>();
+                    path.PushBack(name.Copy());
+                    path.PushBack(Path(&entry.name).Stem());
+                    let file = this.FileOf(&path, 2);
+                    if !file.Empty() { this.Load(&file, name + "::" + path[1], SourceSpan { file: 0, start: 0, end: 0 }); }
+                }
+            },
+            Err(_) => { return false; }
+        }
+
+        this.AddRuntime(false);
+        true
+    }
+
+    pub fn AddRuntime(&mut this, entry: bool) {
+        this.prelude = this.LoadLibrary("prelude");
+        if entry { this.LoadLibrary("rt"); }
+        for module in this.modules { module.prelude = this.prelude; }
+    }
+
+    pub fn CheckIncludes(&this) {
+        for include in this.includes {
+            let Some(module) = this.loaded.Lookup(&include.0) else { continue; };
+            Logger::Log("This file is also used as the module '" + module.name + "'; use the module instead of including it.", include.1, LogSeverity::Error);
+        }
+    }
+
+    fn Load(&mut this, file: &String, name: String, span: SourceSpan) -> Option<&mut Module> {
+        if let Some(module) = this.loaded.Lookup(Loader::Key(file)) { return Some(module); }
+
+        match File::ReadText(file) {
+            Ok(source) => Some(this.Add(&source, file, name)),
+            Err(error) => {
+                Logger::Log("Failed to read module '" + name + "': " + error.ToString() + ".", span, LogSeverity::Error);
+                None
+            }
+        }
+    }
+
+    fn Digest(&this, tokens: &Vector<Token>) -> HostUnsigned {
+        let mut hasher = Hasher();
+
+        for token in tokens {
+            let &text = Sources().File(token.span.file).Unwrap().text;
+            hasher.Write(token._type as HostUnsigned);
+            for i in token.span.start..token.span.end { hasher.Write(text[i as usize] as HostUnsigned); }
+        }
+
+        hasher.Finish()
+    }
+
+    pub fn Add(&mut this, source: &String, file: &String, name: String) -> &mut Module {
+        let mut preprocessor = Preprocessor();
+        preprocessor.include_paths = this.include_paths.Copy();
+        preprocessor.defines = this.defines.Copy();
+        let mut lexer = Lexer();
+        let tokens = preprocessor.Process(lexer.Lex(source, file), file);
+        this.includes += preprocessor.includes;
+        let mut files = Vector<u32>();
+
+        for token in tokens {
+            if files.Empty() || (files.Back().Unwrap() != token.span.file && !files.Contains(&token.span.file)) { files.PushBack(token.span.file); }
+        }
+
+        let ast = this.parser.Parse(&tokens).Unwrap();
+        let uses = this.parser.uses.Copy();
+        let module = this.arena.New<Module>(name, files, ast.declarations.Copy());
+        if module.packaged { module.digest = this.Digest(&tokens); }
+        this.loaded[Loader::Key(AbsolutePath(file).UnwrapOr(Path(file)).Text())] = module;
+
+        for declaration in uses {
+            for item in declaration.items { this.Resolve(item); }
+        }
+
+        this.modules.PushBack(module);
+        module
+    }
+}

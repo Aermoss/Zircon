@@ -14,14 +14,47 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "src/Scope.zir", "src/Symbol.zir", "src/AST.zir", "src/HIR.zir" : *]
+use std::arena::Arena;
+use std::map::Map;
+use std::sys::SameObject;
+use src::AST::*;
+use src::Generic::{GenericDeclaration, GenericInstance};
+use src::HIR::*;
+use src::Logger::{LogSeverity, Logger};
+use src::Module::{Import, Module};
+use src::Scope::Scope;
+use src::Source::SourceSpan;
+use src::Symbol::{Symbol, SymbolKind};
 
-class ScopeManager {
+class LookupState {
+    pub query: usize = 0,
+    pub count: usize = 0;
+
+    LookupState(&mut this) {}
+
+    pub fn Begin(&mut this) -> usize {
+        let previous = this.query;
+        this.count += 1;
+        this.query = this.count;
+        previous
+    }
+
+    pub fn Visit(&this, module: &mut Module) -> bool {
+        if module.visited == this.query { return false; }
+        module.visited = this.query;
+        true
+    }
+}
+
+pub class ScopeManager {
     pub arena = Arena(),
-    pub lambda_scopes = Vector<&Scope>(),
+    state: &mut LookupState,
+    pub lambdas = Vector<&mut HIRClosure>(),
+    files = Map<u32, &mut Scope>(),
     pub current: &mut Scope;
 
     ScopeManager(&mut this) {
+        this.state = this.arena.New<LookupState>();
         this.current = this.arena.New<Scope>(Option<&mut Scope>::None, String("global"), true);
     }
 
@@ -37,7 +70,367 @@ class ScopeManager {
         this.current = parent;
     }
 
-    fn LookupScope(&this, scope: &Scope, segment: &ASTPathSegment, path: &ASTPath) -> Option<&Scope> {
+    pub fn AddModule(&mut this, module: &mut Module) {
+        let mut root = this.current;
+        while let Some(parent) = root.parent { root = parent; }
+        this.current = root;
+        this.PushScope(&module.name, true);
+        (this.current.module, module.scope) = (Some(module), Some(this.current));
+        for file in module.files { this.files[file] = this.current; }
+
+        for declaration in module.declarations {
+            if declaration.kind == ASTDeclarationKind::Use { this.AddImports(declaration as &ASTUseDeclaration); }
+        }
+    }
+
+    pub fn AddImports(&mut this, declaration: &ASTUseDeclaration) {
+        for item in declaration.items {
+            let import = this.arena.New<Import>(item, declaration, this.current);
+            this.current.imports.PushBack(import);
+            let Some(owner) = item.owner else { continue; };
+            let twin = this.arena.New<Import>(import, owner);
+            twin.path.PushBack(item.path.Back().Unwrap().Copy());
+            (import.twin, twin.twin) = (Some(twin), Some(import));
+            this.current.imports.PushBack(twin);
+        }
+    }
+
+    pub fn AddFile(&mut this, file: u32, scope: &mut Scope) {
+        this.files[file] = scope;
+    }
+
+    pub fn ScopeOf(&this, span: SourceSpan) -> &mut Scope {
+        if let Some(scope) = this.files.Lookup(&span.file) { scope } else { this.Home() }
+    }
+
+    pub fn Home(&this) -> &mut Scope { this.HomeOf(this.current) }
+
+    fn HomeOf(&this, mut scope: &mut Scope) -> &mut Scope {
+        while scope.module.IsNone() {
+            let Some(parent) = scope.parent else { return scope; };
+            scope = parent;
+        }
+
+        scope
+    }
+
+    fn Located(&this, scope: &Scope, span: SourceSpan) -> &Scope {
+        if scope.module.IsNone() { scope } else { this.ScopeOf(span) }
+    }
+
+    fn Merge(&this, symbols: &mut Vector<&Symbol>, found: &Vector<&Symbol>) {
+        let count = symbols.Length();
+
+        for symbol in found {
+            let mut hidden = false;
+            for i in 0..count { hidden = hidden || symbols[i].Hides(symbol); }
+            if !hidden && !HoldsObject(symbols, symbol) { symbols.PushBack(symbol); }
+        }
+    }
+
+    fn HidesOthers(&this, symbols: &Vector<&Symbol>) -> bool {
+        let (mut types, mut values) = (false, false);
+
+        for symbol in symbols {
+            if symbol.IsFunction() { continue; }
+            types = types || symbol.NamesType();
+            values = values || symbol.NamesValue();
+        }
+
+        types && values
+    }
+
+    fn CheckAmbiguity(&this, symbols: &Vector<&Symbol>, start: usize, name: &String, span: SourceSpan) {
+        for i in start..symbols.Length() {
+            for j in start..i {
+                if (symbols[i].IsFunction() && symbols[j].IsFunction()) || !symbols[i].Hides(symbols[j]) { continue; }
+                Logger::Log("'" + name + "' is ambiguous, more than one '*' import brings it; import the one you mean by name.", span, LogSeverity::Error);
+                return;
+            }
+        }
+    }
+
+    pub fn Exported(&this, module: &mut Module, name: &String) -> Vector<&Symbol> {
+        let previous = this.state.Begin();
+        let result = this.ExportedIn(module, name);
+        this.state.query = previous;
+        result
+    }
+
+    fn ExportedIn(&this, module: &mut Module, name: &String) -> Vector<&Symbol> {
+        let mut result = Vector<&Symbol>();
+        if !this.state.Visit(module) { return result; }
+        let scope = module.scope.Unwrap();
+        for symbol in scope.Get(name) { if symbol.IsExported(module, name) { result.PushBack(symbol); } }
+        if this.HidesOthers(&result) { return result; }
+        let mut found = Vector<&Symbol>();
+        for import in scope.imports { if import.public && import.Brings(name) { this.Collect(import, name, &mut found); } }
+        this.Merge(&mut result, &found);
+        result
+    }
+
+    pub fn GenericOf(&this, module: &mut Module, name: &String) -> bool {
+        this.ExportedMember(module, name).IsSome()
+    }
+
+    pub fn OwnerSymbols(&this, import: &mut Import) -> Vector<&Symbol> {
+        let name = &import.path[0];
+        let mut symbols = Vector<&Symbol>();
+        if import.busy { return symbols; }
+        import.busy = true;
+
+        if let Some(module) = import.module {
+            symbols = this.Exported(module, name);
+            import.busy = false;
+            return symbols;
+        }
+
+        let mut cursor: Option<&Scope> = Some(import.scope);
+
+        while let Some(scope) = cursor {
+            symbols = this.Find(scope, name, import.span);
+            if !symbols.Empty() { break; }
+            cursor = scope.Parent();
+        }
+
+        import.busy = false;
+        symbols
+    }
+
+    fn OwnerScope(&this, import: &mut Import) -> Option<&Scope> {
+        for symbol in this.OwnerSymbols(import) {
+            if symbol.kind != SymbolKind::Type || symbol._type.IsNone() { continue; }
+            let _type = symbol._type.Unwrap();
+            if !_type.IsVariant() && !_type.IsEnumeration() { continue; }
+            if let Some(scope) = HIRLowerer::Get().TypeScope(_type) { return Some(scope); }
+        }
+
+        None
+    }
+
+    pub fn OwnerGeneric(&this, import: &mut Import) -> Option<&GenericDeclaration> {
+        for symbol in this.OwnerSymbols(import) {
+            if symbol.kind == SymbolKind::Generic && symbol.generic.Unwrap().declaration.kind == ASTDeclarationKind::Variant { return Some(symbol.generic?); }
+        }
+
+        None
+    }
+
+    fn Collect(&this, import: &mut Import, name: &String, result: &mut Vector<&Symbol>) {
+        if import.NamesModule() { return; }
+        let mut found = Vector<&Symbol>();
+
+        if import.path.Empty() {
+            if let Some(module) = import.module { found = this.ExportedIn(module, name); }
+        } else if import.path.Length() == 1 && !import.glob {
+            found = this.OwnerSymbols(import);
+        } else {
+            let member = if import.glob { name } else { import.path.Back().Unwrap() };
+            HIRLowerer::Get().LowerPendingImport(import);
+
+            if let Some(scope) = this.OwnerScope(import) {
+                for symbol in scope.Get(member) { if symbol.IsMember() { found.PushBack(symbol); } }
+            }
+        }
+
+        if !found.Empty() { import.used = true; }
+        for symbol in found { if !HoldsObject(result, symbol) { result.PushBack(symbol); } }
+    }
+
+    pub fn Find(&this, scope: &Scope, name: &String, span: SourceSpan) -> Vector<&Symbol> {
+        let mut result = scope.Get(name);
+        if (scope.imports.Empty() && scope.module.IsNone()) || this.HidesOthers(&result) { return result; }
+        let (mut named, mut globs) = (Vector<&Symbol>(), Vector<&Symbol>());
+        let previous = this.state.Begin();
+        for import in scope.imports { if !import.glob && import.alias == name { this.Collect(import, name, &mut named); } }
+        this.Merge(&mut result, &named);
+
+        if this.HidesOthers(&result) {
+            this.state.query = previous;
+            return result;
+        }
+
+        for import in scope.imports { if import.glob { this.Collect(import, name, &mut globs); } }
+        this.state.query = previous;
+        let count = result.Length();
+        this.Merge(&mut result, &globs);
+        this.CheckAmbiguity(&result, count, name, span);
+        let Some(module) = scope.module else { return result; };
+        let Some(prelude) = module.prelude else { return result; };
+        if result.Empty() { result = this.Exported(prelude, name); }
+        result
+    }
+
+    fn ExportedMember(&this, module: &mut Module, name: &String) -> Option<&GenericDeclaration> {
+        let previous = this.state.Begin();
+        let result = this.MemberIn(module, name);
+        this.state.query = previous;
+        result
+    }
+
+    fn MemberIn(&this, module: &mut Module, name: &String) -> Option<&GenericDeclaration> {
+        if !this.state.Visit(module) { return None; }
+        let mut found: Option<&GenericDeclaration> = None;
+
+        for import in module.scope.Unwrap().imports {
+            if !import.public || !import.Brings(name) { continue; }
+            found = this.ImportedMember(import, name);
+            if found.IsSome() { break; }
+        }
+
+        found
+    }
+
+    fn ImportedMember(&this, import: &mut Import, name: &String) -> Option<&GenericDeclaration> {
+        if import.NamesModule() { return None; }
+        let member = if import.glob { name } else { import.path.Back().Unwrap() };
+        let mut found: Option<&GenericDeclaration> = None;
+
+        if import.path.Empty() || (import.path.Length() == 1 && !import.glob) {
+            if let Some(module) = import.module { found = if import.glob { this.MemberIn(module, member) } else { this.ExportedMember(module, member) }; }
+        } else if let Some(generic) = this.OwnerGeneric(import) {
+            for candidate in (generic.declaration as &ASTVariantDeclaration).members { if candidate.name == member { found = Some(generic); } }
+        }
+
+        if found.IsSome() { import.used = true; }
+        found
+    }
+
+    pub fn GenericMember(&this, name: &String, span: SourceSpan) -> Option<&GenericDeclaration> {
+        let mut cursor: Option<&Scope> = Some(this.current);
+
+        while let Some(current) = cursor {
+            let scope = this.Located(current, span);
+            let previous = this.state.Begin();
+            let mut found: Option<&GenericDeclaration> = None;
+
+            for glob in [false, true] {
+                for import in scope.imports {
+                    if found.IsNone() && import.glob == glob && import.Brings(name) { found = this.ImportedMember(import, name); }
+                }
+            }
+
+            this.state.query = previous;
+            if found.IsSome() { return found; }
+
+            if let Some(module) = scope.module {
+                if let Some(prelude) = module.prelude { return this.ExportedMember(prelude, name); }
+                return None;
+            }
+
+            cursor = scope.Parent();
+        }
+
+        None
+    }
+
+    pub fn NamesMember(&this, name: &String, span: SourceSpan) -> bool {
+        if this.GenericMember(name, span).IsSome() { return true; }
+        let mut cursor: Option<&Scope> = Some(this.current);
+
+        while let Some(current) = cursor {
+            let scope = this.Located(current, span);
+
+            if !scope.imports.Empty() {
+                for symbol in this.Find(scope, name, span) { if symbol.IsMember() { return true; } }
+            }
+
+            if scope.module.IsSome() { return false; }
+            cursor = scope.Parent();
+        }
+
+        false
+    }
+
+    pub fn NamesConstant(&this, name: &String, span: SourceSpan) -> bool {
+        !this.HasLocal(name) && this.DeclaringScope(name, span, true).IsSome()
+    }
+
+    fn Declares(&this, scope: &Scope, name: &String, constant: bool) -> bool {
+        if constant { scope.constants.Contains(name) } else { scope.types.Contains(name) }
+    }
+
+    fn DeclaredIn(&this, module: &mut Module, name: &String, constant: bool) -> Option<(&mut Scope, String)> {
+        if !this.state.Visit(module) { return None; }
+        if module.exported.Contains(name) && this.Declares(module.scope.Unwrap(), name, constant) { return Some((module.scope.Unwrap(), name.Copy())); }
+        let mut found: Option<(&mut Scope, String)> = None;
+
+        for import in module.scope.Unwrap().imports {
+            if found.IsNone() && import.public && import.Brings(name) { found = this.DeclaredBy(import, name, constant); }
+        }
+
+        found
+    }
+
+    fn DeclaredBy(&this, import: &Import, name: &String, constant: bool) -> Option<(&mut Scope, String)> {
+        let module = import.module?;
+        if import.glob && import.path.Empty() { return this.DeclaredIn(module, name, constant); }
+        if import.glob || import.path.Length() != 1 { return None; }
+        let previous = this.state.Begin();
+        let found = this.DeclaredIn(module, &import.path[0], constant);
+        this.state.query = previous;
+        found
+    }
+
+    pub fn DeclaringScope(&this, name: &String, span: SourceSpan, constant: bool) -> Option<(&mut Scope, String)> {
+        let previous = this.state.Begin();
+        let found = this.FindDeclaring(name, span, constant);
+        this.state.query = previous;
+        found
+    }
+
+    fn FindDeclaring(&this, name: &String, span: SourceSpan, constant: bool) -> Option<(&mut Scope, String)> {
+        let scope = this.ScopeOf(span);
+        if this.Declares(scope, name, constant) { return Some((scope, name.Copy())); }
+
+        for glob in [false, true] {
+            for import in scope.imports {
+                if import.glob != glob || !import.Brings(name) { continue; }
+                let found = this.DeclaredBy(import, name, constant);
+                if found.IsSome() { return found; }
+            }
+        }
+
+        this.DeclaredIn(scope.module?.prelude?, name, constant)
+    }
+
+    pub fn ModuleNamed(&this, scope: &Scope, name: &String) -> Option<&mut Module> {
+        for import in scope.imports {
+            if import.NamesModule() && import.alias == name {
+                import.used = true;
+                return import.module;
+            }
+        }
+
+        None
+    }
+
+    fn Visible(&this, scope: &Scope, name: &String, span: SourceSpan) -> Vector<&Symbol> {
+        if let Some(module) = scope.module { if !SameObject(scope, this.ScopeOf(span)) { return this.Exported(module, name); } }
+        this.Find(scope, name, span)
+    }
+
+    fn HidesScope(&this, scope: &Scope, name: &String, span: SourceSpan) -> bool {
+        let Some(module) = scope.module else { return false; };
+        !SameObject(scope, this.ScopeOf(span)) && !module.exported.Contains(name)
+    }
+
+    pub fn ResolveProtocol(&this, path: &ASTPath) -> Option<&mut HIRProtocol> {
+        let mut symbols = Vector<&Symbol>();
+        if !path.segments.Back().Unwrap().types.Empty() { return None; }
+
+        if path.segments.Length() == 1 {
+            symbols = this.Find(this.ScopeOf(path.span), &path.segments[0].name, path.span);
+        } else if let Some(scope) = this.ResolveScope(path) {
+            symbols = this.Visible(scope, &path.segments.Back().Unwrap().name, path.span);
+        }
+
+        for symbol in symbols { if symbol.kind == SymbolKind::Protocol { return symbol._protocol; } }
+        None
+    }
+
+    fn LookupScope(&this, scope: &Scope, index: usize, path: &ASTPath) -> Option<&Scope> {
+        let &segment = path.segments[index];
         let mut types = Vector<&HIRType>();
 
         for _type in segment.types {
@@ -46,7 +439,8 @@ class ScopeManager {
         }
 
         if !types.Empty() {
-            for symbol in scope.Get(&segment.name, SymbolKind::Generic) {
+            for symbol in this.Visible(scope, &segment.name, path.span) {
+                if symbol.kind != SymbolKind::Generic { continue; }
                 let generic = symbol.generic.Unwrap();
                 if generic.declaration.kind == ASTDeclarationKind::Function { continue; }
                 let instance = generic.Instantiate(&types, Some(path))?;
@@ -54,25 +448,37 @@ class ScopeManager {
                 return Some(instance.scope?);
             }
         } else {
-            for child in scope.children {
-                if child.global && child.name == segment.name {
-                    return Some(child);
+            if !this.HidesScope(scope, &segment.name, path.span) {
+                for child in scope.children {
+                    if child.global && child.name == segment.name { return Some(child); }
                 }
             }
 
-            for symbol in scope.Get(&segment.name, SymbolKind::Type) {
+            let named = this.ModuleNamed(scope, &segment.name);
+            if let Some(module) = named { if module.exported.Contains(&path.segments[index + 1].name) { return Some(module.scope?); } }
+
+            for symbol in this.Visible(scope, &segment.name, path.span) {
+                if symbol.kind != SymbolKind::Type { continue; }
+
                 if let Some(_type) = symbol._type {
+                    if segment.name != "This" { HIRLowerer::Get().CompleteType(_type); }
                     if let Some(owner) = HIRLowerer::Get().TypeScope(_type) { return Some(owner); }
                 }
 
                 if segment.name == "This" && scope.global { return Some(scope); }
             }
+
+            if let Some(module) = named { return Some(module.scope?); }
         }
 
         None
     }
 
     fn LookupSymbol(&this, scope: &Scope, segment: &ASTPathSegment, path: &ASTPath) -> Vector<&Symbol> {
+        this.Applied(this.Visible(scope, &segment.name, path.span), segment, path)
+    }
+
+    fn Applied(&this, candidates: Vector<&Symbol>, segment: &ASTPathSegment, path: &ASTPath) -> Vector<&Symbol> {
         let mut types = Vector<&HIRType>();
 
         for _type in segment.types {
@@ -82,7 +488,7 @@ class ScopeManager {
 
         let mut symbols = Vector<&Symbol>();
 
-        for symbol in scope.Get(&segment.name) {
+        for symbol in candidates {
             if !types.Empty() {
                 if symbol.kind != SymbolKind::Generic { continue; }
                 let generic = symbol.generic.Unwrap();
@@ -103,31 +509,108 @@ class ScopeManager {
         symbols
     }
 
-    pub fn ResolveScope(&this, path: &ASTPath) -> Option<&Scope> {
+    pub fn ResolveScope(&this, path: &ASTPath) -> Option<&Scope> { this.ResolvePrefix(path, path.segments.Length() - 1) }
+
+    fn ResolvePrefix(&this, path: &ASTPath, count: usize) -> Option<&Scope> {
         let mut scope: Option<&Scope> = None;
 
         if path.absolute {
-            let mut root = this.current;
-            while root.parent.IsSome() { root = root.parent.Unwrap(); }
-            if path.segments.Length() == 1 { return Some(root); }
-            scope = this.LookupScope(root, &path.segments[0], path);
+            let root = this.ScopeOf(path.span);
+            if count == 0 { return Some(root); }
+            scope = this.LookupScope(root, 0, path);
         } else {
-            if path.segments.Length() == 1 { return None; }
+            if count == 0 { return None; }
             let mut cursor: Option<&Scope> = Some(this.current);
 
             while let Some(current) = cursor {
-                scope = this.LookupScope(current, &path.segments[0], path);
+                scope = this.LookupScope(this.Located(current, path.span), 0, path);
                 if scope.IsSome() { break; }
                 cursor = current.Parent();
             }
         }
 
-        for i in 1..(path.segments.Length() - 1) {
+        for i in 1..count {
             if scope.IsNone() { break; }
-            scope = this.LookupScope(scope.Unwrap(), &path.segments[i], path);
+            scope = this.LookupScope(scope.Unwrap(), i, path);
         }
 
         scope
+    }
+
+    fn MemberSymbols(&this, path: &ASTPath) -> Vector<&Symbol> {
+        let (lowerer, name) = (HIRLowerer::Get(), &path.segments.Back().Unwrap().name);
+        let mut symbols = Vector<&Symbol>();
+
+        if path.segments.Length() == 2 && !path.absolute {
+            if let Some(_type) = lowerer.PrimitiveType(&path.segments[0], path.span) {
+                symbols = this.ExtensionSymbols(_type, path, false);
+                if !symbols.Empty() { return symbols; }
+            }
+        }
+
+        if let Some(scope) = this.ResolveScope(path) { symbols = this.Visible(scope, name, path.span); }
+
+        if symbols.Empty() || path.segments[0].name == "This" {
+            if let Some(_type) = this.OwnerType(path) {
+                lowerer.InstantiateExtensions(_type, name);
+                this.Merge(&mut symbols, this.ExtensionSymbols(_type, path, false));
+            }
+        }
+
+        symbols
+    }
+
+    fn OwnerType(&this, path: &ASTPath) -> Option<&HIRType> {
+        if path.segments.Length() < 2 { return None; }
+        let index = path.segments.Length() - 2;
+        let owner = &path.segments[index];
+        if !owner.types.Empty() { return None; }
+
+        if index > 0 || path.absolute {
+            let prefix = this.ResolvePrefix(path, index)?;
+            return this.TypeNamed(prefix, &owner.name, path.span);
+        }
+
+        let primitive = HIRLowerer::Get().PrimitiveType(owner, path.span);
+        if primitive.IsSome() { return primitive; }
+        let mut cursor: Option<&Scope> = Some(this.current);
+
+        while let Some(scope) = cursor {
+            let found = this.TypeNamed(this.Located(scope, path.span), &owner.name, path.span);
+            if found.IsSome() { return found; }
+            cursor = scope.Parent();
+        }
+
+        None
+    }
+
+    fn TypeNamed(&this, scope: &Scope, name: &String, span: SourceSpan) -> Option<&HIRType> {
+        for symbol in this.Visible(scope, name, span) { if symbol.kind == SymbolKind::Type { return symbol._type; } }
+        None
+    }
+
+    fn ExtensionSymbols(&this, _type: &HIRType, path: &ASTPath, hidden: bool) -> Vector<&Symbol> {
+        let name = &path.segments.Back().Unwrap().name;
+        let (mut symbols, mut others) = (Vector<&Symbol>(), Vector<&Symbol>());
+
+        for scope in HIRLowerer::Get().extension_registry.Scopes(_type, name) {
+            let local = SameObject(this.HomeOf(scope), this.ScopeOf(path.span));
+
+            for symbol in scope.Get(name) {
+                if local { symbols.PushBack(symbol); } else if hidden || this.IsPublicFunction(symbol) { others.PushBack(symbol); }
+            }
+        }
+
+        this.Merge(&mut symbols, &others);
+        symbols
+    }
+
+    fn IsPublicFunction(&this, symbol: &Symbol) -> bool {
+        match symbol.kind {
+            SymbolKind::Declaration if symbol.declaration.Unwrap().kind == HIRDeclarationKind::Function => (symbol.declaration.Unwrap() as &HIRFunctionDeclaration).public,
+            SymbolKind::Generic if symbol.generic.Unwrap().declaration.kind == ASTDeclarationKind::Function => (symbol.generic.Unwrap().declaration as &ASTFunctionDeclaration).public,
+            _ => false
+        }
     }
 
     pub fn Resolve(&this, path: &ASTPath, test: bool) -> Vector<&Symbol> {
@@ -138,51 +621,168 @@ class ScopeManager {
         if path.segments.Length() == 1 && !path.absolute {
             let mut cursor: Option<&Scope> = Some(this.current);
 
-            while let Some(current) = cursor {
-                let symbols = this.LookupSymbol(current, path.segments.Back().Unwrap(), path);
+            let mut level = this.lambdas.Length();
+
+            while let Some(scope) = cursor {
+                let current = this.Enclosing(scope, &mut level);
+                let symbols = this.LookupSymbol(this.Located(current, path.span), path.segments.Back().Unwrap(), path);
                 if !symbols.Empty() { return symbols; }
                 cursor = current.Parent();
             }
         } else {
-            if let Some(scope) = this.ResolveScope(path) {
-                let symbols = this.LookupSymbol(scope, path.segments.Back().Unwrap(), path);
-                if !symbols.Empty() { return symbols; }
-            }
+            let symbols = this.Applied(this.MemberSymbols(path), path.segments.Back().Unwrap(), path);
+            if !symbols.Empty() { return symbols; }
         }
 
-        if !test {
-            if path.segments.Length() == 1 && !path.absolute && this.IsCaptured(&path.segments[0].name) {
-                Logger::Log("Lambda cannot capture '" + path.segments[0].name + "'; capturing closures are not supported yet.", path, LogSeverity::Error);
-            } else {
-                Logger::Log("Symbol '" + path.segments.Back().Unwrap().name + "' not found.", path, LogSeverity::Error);
-            }
-        }
+        if !test { this.ReportMissing(path); }
 
         Vector<&Symbol>()
     }
 
-    fn IsLocalOf(&this, scope: &Scope, name: &String) -> bool {
-        let mut cursor = Some(scope);
+    fn FailedImport(&this, name: &String, span: SourceSpan) -> Option<&mut Import> {
+        for import in this.ScopeOf(span).imports {
+            if !import.glob && !import.NamesModule() && import.alias == name && !this.ImportError(import).Empty() { return Some(import); }
+        }
 
-        while let Some(current) = cursor {
-            if current.global { return false; }
-            if current.Has(name) { return true; }
+        None
+    }
+
+    fn ReportMissing(&this, path: &ASTPath) {
+        let (first, name) = (&path.segments[0].name, &path.segments.Back().Unwrap().name);
+
+        if let Some(import) = this.FailedImport(first, path.span) {
+            this.ReportImport(import);
+            return;
+        }
+
+        if let Some(module) = this.ModuleNamed(this.ScopeOf(path.span), first) {
+            if path.segments.Length() == 1 {
+                Logger::Log("'" + name + "' is a module, not a value or a type.", path, LogSeverity::Error);
+                return;
+            }
+
+            if path.segments.Length() == 2 {
+                Logger::Log(this.HiddenName(module, name), path, LogSeverity::Error);
+                return;
+            }
+        }
+
+        let owner = this.OwnerType(path);
+
+        if owner.IsSome() || (path.segments.Length() == 2 && !path.absolute && this.ResolveScope(path).IsSome()) {
+            let first = &path.segments[path.segments.Length() - 2].name;
+            let hidden = owner.IsSome() && !this.ExtensionSymbols(owner.Unwrap(), path, true).Empty();
+            Logger::Log(if hidden { "Method '" + name + "' of type '" + first + "' is private." } else { "'" + first + "' has no member '" + name + "'." }, path, LogSeverity::Error);
+            return;
+        }
+
+        let hint = HIRLowerer::Get().MissingHint(first, path.span);
+        Logger::Log("Symbol '" + (if hint.Empty() { name } else { first }) + "' not found." + hint, path, LogSeverity::Error);
+    }
+
+    fn HiddenName(&this, module: &Module, name: &String) -> String {
+        if module.scope.Unwrap().Get(name).Empty() { return "'" + module.name + "' has no public name '" + name + "'."; }
+        "'" + name + "' is private to '" + module.name + "', declare it with 'pub' to use it here."
+    }
+
+    fn ImportError(&this, import: &mut Import) -> String {
+        if import.path.Empty() || import.optional { return String(); }
+        let name = &import.path[0];
+        let used = import.used;
+        let found = !this.OwnerSymbols(import).Empty() || (import.module.IsSome() && this.GenericOf(import.module.Unwrap(), name));
+
+        if !found {
+            let Some(module) = import.module else {
+                let count = if import.glob { import.path.Length() } else { import.path.Length() - 1 };
+                if count < 2 { return "'" + name + "' is neither a module nor a name in this file."; }
+                return "Module '" + import.PathText(count) + "' not found.";
+            };
+
+            return this.HiddenName(module, name);
+        }
+
+        if import.path.Length() == 1 && !import.glob { return String(); }
+        if this.OwnerScope(import).IsNone() && this.OwnerGeneric(import).IsNone() { return "'" + name + "' is not an enum, only the members of an enum can be brought with 'use'."; }
+        if import.path.Length() == 1 { return String(); }
+        let member = import.path.Back().Unwrap();
+        let mut symbols = Vector<&Symbol>();
+        if import.path.Length() == 2 && !import.glob { this.Collect(import, member, &mut symbols); }
+        let missing = symbols.Empty() && (import.path.Length() != 2 || import.glob || this.ImportedMember(import, member).IsNone());
+        import.used = used;
+        if missing { "'" + name + "' has no member '" + member + "'." } else { String() }
+    }
+
+    pub fn ReportImport(&this, import: &mut Import) {
+        if import.reported { return; }
+        let error = this.ImportError(import);
+        if error.Empty() { return; }
+        import.reported = true;
+        Logger::Log(&error, import.span, LogSeverity::Error);
+    }
+
+    fn Conflicts(&this, left: &Vector<&Symbol>, right: &Vector<&Symbol>) -> bool {
+        for first in left {
+            for second in right { if !SameObject(first, second) && !(first.IsFunction() && second.IsFunction()) && first.Hides(second) { return true; } }
+        }
+
+        false
+    }
+
+    pub fn CheckImportedTwice(&this, scope: &Scope) {
+        for i in 0..scope.imports.Length() {
+            let import = scope.imports[i];
+            if import.glob || import.NamesModule() || import.reported { continue; }
+            let used = import.used;
+            let mut symbols = Vector<&Symbol>();
+            this.Collect(import, &import.alias, &mut symbols);
+            import.used = used;
+
+            if this.Conflicts(&symbols, &scope.Get(&import.alias)) {
+                Logger::Log("'" + import.alias + "' is already declared in this file, bring it under another name with 'as'.", import.span, LogSeverity::Error);
+                continue;
+            }
+
+            for j in 0..i {
+                let other = scope.imports[j];
+                if other.glob || other.NamesModule() || other.alias != import.alias { continue; }
+                let other_used = other.used;
+                let mut others = Vector<&Symbol>();
+                this.Collect(other, &other.alias, &mut others);
+                other.used = other_used;
+                if this.Conflicts(&symbols, &others) { Logger::Log("'" + import.alias + "' is brought twice, bring one of them under another name with 'as'.", import.span, LogSeverity::Error); }
+            }
+        }
+    }
+
+    fn Enclosing(&this, mut scope: &Scope, level: &mut usize) -> &Scope {
+        while scope.global && *level > 0 {
+            *level -= 1;
+            scope = this.lambdas[*level].scope;
+        }
+
+        scope
+    }
+
+    fn LocalDepth(&this, name: &String) -> Option<usize> {
+        let mut level = this.lambdas.Length();
+        let mut cursor: Option<&Scope> = Some(this.current);
+
+        while let Some(scope) = cursor {
+            let current = this.Enclosing(scope, &mut level);
+            if current.global { return None; }
+            if current.Has(name) { return Some(this.lambdas.Length() - level); }
             cursor = current.Parent();
         }
 
-        false
+        None
     }
 
     pub fn HasLocal(&this, name: &String) -> bool {
-        this.IsLocalOf(this.current, name)
+        this.LocalDepth(name).IsSome()
     }
 
-    fn IsCaptured(&this, name: &String) -> bool {
-        for scope in this.lambda_scopes {
-            if this.IsLocalOf(scope, name) { return true; }
-        }
-
-        false
+    pub fn CaptureDepth(&this, name: &String) -> usize {
+        this.LocalDepth(name).UnwrapOr(0)
     }
 
     pub fn ResolveType(&this, path: &ASTPath, test: bool) -> Vector<&Symbol> {
@@ -196,7 +796,7 @@ class ScopeManager {
             while let Some(current) = cursor {
                 let mut symbols = Vector<&Symbol>();
 
-                for symbol in this.LookupSymbol(current, path.segments.Back().Unwrap(), path) {
+                for symbol in this.LookupSymbol(this.Located(current, path.span), path.segments.Back().Unwrap(), path) {
                     if symbol.kind == SymbolKind::Type {
                         symbols.PushBack(symbol);
                     }
@@ -219,9 +819,7 @@ class ScopeManager {
             }
         }
 
-        if !test {
-            Logger::Log("Symbol '" + path.segments.Back().Unwrap().name + "' not found.", path, LogSeverity::Error);
-        }
+        if !test { this.ReportMissing(path); }
 
         Vector<&Symbol>()
     }
@@ -241,15 +839,16 @@ class ScopeManager {
         if path.segments.Length() == 1 && !path.absolute {
             let mut cursor: Option<&Scope> = Some(this.current);
 
-            while let Some(current) = cursor {
-                symbols = current.Get(&segment.name);
+            let mut level = this.lambdas.Length();
+
+            while let Some(scope) = cursor {
+                let current = this.Enclosing(scope, &mut level);
+                symbols = this.Find(this.Located(current, path.span), &segment.name, path.span);
                 if !symbols.Empty() { break; }
                 cursor = current.Parent();
             }
         } else {
-            if let Some(scope) = this.ResolveScope(path) {
-                symbols = scope.Get(&segment.name);
-            }
+            symbols = this.MemberSymbols(path);
         }
 
         let mut inference_error = String();
@@ -272,7 +871,7 @@ class ScopeManager {
 
                     if infer {
                         let mut error = String();
-                        types = HIRLowerer::Get().InferTypeArguments(function, values, 0, &mut error);
+                        types = HIRLowerer::Get().InferTypeArguments(function, values, 0, generic.scope, &mut error);
 
                         if types.Empty() {
                             if inference_error.Empty() { inference_error = error; }
@@ -290,7 +889,12 @@ class ScopeManager {
                         let start = if fixed < values.Length() { fixed } else { values.Length() };
 
                         for i in start..values.Length() {
-                            types.PushBack(values[i]._type);
+                            let Some(_type) = HIRLowerer::Get().PackType(values[i], true) else {
+                                HIRLowerer::Get().inference_failed = true;
+                                return result;
+                            };
+
+                            types.PushBack(_type);
                         }
                     }
 
@@ -339,7 +943,7 @@ class ScopeManager {
             if !symbols.Empty() {
                 Logger::Log("Symbol '" + segment.name + "' is not a function.", path, LogSeverity::Error);
             } else {
-                Logger::Log("Symbol '" + segment.name + "' not found.", path, LogSeverity::Error);
+                this.ReportMissing(path);
             }
         }
 
@@ -347,4 +951,4 @@ class ScopeManager {
     }
 }
 
-#[include "src/HIRLowerer.zir" : *]
+use src::HIRLowerer::HIRLowerer;

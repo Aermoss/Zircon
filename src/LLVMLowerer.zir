@@ -14,12 +14,22 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/map", "std/set", "vendor/llvm-c/Core.zir", "vendor/llvm-c/Analysis.zir",
-    "src/Target.zir", "src/MIR.zir", "src/MIRAnalysis.zir", "src/Logger.zir" : *]
+use std::map::Map;
+use std::set::Set;
+use std::str::FromC;
+use std::sys::SameObject;
+use src::Logger::{LogSeverity, Logger};
+use src::MIR::*;
+use src::MIRAnalysis::MIROperands;
+use src::Target::{Target, TargetABI};
+use vendor::llvm_c::Analysis::*;
+use vendor::llvm_c::Comdat::*;
+use vendor::llvm_c::Core::*;
+use vendor::llvm_c::Target::*;
 
 const LARGE_COPY_SIZE: u64 = 128;
 
-class LLVMLowerer {
+pub class LLVMLowerer {
     module: LLVMModuleRef = null,
     builder: LLVMBuilderRef = null,
     pub context: LLVMContextRef,
@@ -34,68 +44,153 @@ class LLVMLowerer {
     values = Map<*MIRValue, LLVMValueRef>(),
 
     freestanding: bool,
-    no_red_zone: bool;
+    no_red_zone: bool,
+    linked = Set<String>(),
+    unit: Option<String> = None;
 
     LLVMLowerer(&mut this, target: &Target, freestanding: bool, no_red_zone: bool) {
         if unsafe { llvm_lowerer != null } {
             Logger::Log("Another instance of 'LLVMLowerer' already exists!", LogSeverity::Fatal);
         }
 
-        unsafe { llvm_lowerer = this; }
-
         (this.freestanding, this.no_red_zone) = (freestanding, no_red_zone);
-        (this.context, this.target) = (LLVMContextCreate(), target);
+        (this.context, this.target) = (unsafe { LLVMContextCreate() }, target);
+        unsafe { llvm_lowerer = this; }
     }
 
     ~LLVMLowerer(&mut this) {
         if this.builder != null {
-            LLVMDisposeBuilder(this.builder);
+            unsafe { LLVMDisposeBuilder(this.builder); }
             this.builder = null;
         }
 
         if this.module != null {
-            LLVMDisposeModule(this.module);
+            unsafe { LLVMDisposeModule(this.module); }
             this.module = null;
         }
 
-        LLVMContextDispose(this.context);
-        unsafe { llvm_lowerer = null; }
+        unsafe {
+            LLVMContextDispose(this.context);
+            llvm_lowerer = null;
+        }
     }
 
-    pub fn Lower(&mut this, module: &MIRModule) -> LLVMModuleRef {
-        if this.builder != null {
-            LLVMDisposeBuilder(this.builder);
-            this.builder = null;
-        }
+    pub fn Link(&mut this, modules: &Set<String>) {
+        this.linked = modules.Copy();
+    }
 
-        if this.module != null {
-            LLVMDisposeModule(this.module);
-            this.module = null;
-        }
+    pub fn LowerUnit(&mut this, module: &MIRModule, unit: &String) -> LLVMModuleRef {
+        this.unit = Some(unit.Copy());
+        this.Lower(module)
+    }
 
-        this.module = LLVMModuleCreateWithNameInContext("zircon", this.context);
-        this.builder = LLVMCreateBuilderInContext(this.context);
-        LLVMSetModuleDataLayout(this.module, this.target.layout);
-        LLVMSetTarget(this.module, this.target.triple.Data());
+    pub fn LowerData(&mut this, name: &str, bytes: &[u8]) -> LLVMModuleRef {
+        this.Reset();
 
-        this.LowerModule(module);
-
-        let mut message: *mut i8 = null;
-
-        if LLVMVerifyModule(this.module, LLVMVerifierFailureAction::LLVMReturnStatusAction, &mut message) != 0 {
-            let final_message = if message != null { message } else { "Unknown reason." };
-            Logger::Log("Module verification failed: " + final_message.ToString(), LogSeverity::Error);
-
-            if message != null {
-                LLVMDisposeMessage(message);
-            } return this.module;
-        }
-
-        if message != null {
-            LLVMDisposeMessage(message);
+        unsafe {
+            let section = if this.target.HasComdat() { "." + name } else { "__DATA,__" + name };
+            let value = LLVMConstStringInContext2(this.context, bytes.Data() as *i8, bytes.Length(), 1);
+            let global = LLVMAddGlobal(this.module, LLVMTypeOf(value), name.ToString().Data());
+            LLVMSetInitializer(global, value);
+            LLVMSetGlobalConstant(global, 1);
+            LLVMSetLinkage(global, LLVMLinkage::LLVMInternalLinkage);
+            LLVMSetSection(global, section.Data());
         }
 
         this.module
+    }
+
+    pub fn AddAnchor(&this, name: String) {
+        unsafe {
+            let _type = LLVMInt8TypeInContext(this.context);
+            let global = LLVMAddGlobal(this.module, _type, name.Data());
+            LLVMSetInitializer(global, LLVMConstInt(_type, 0, 0));
+            LLVMSetGlobalConstant(global, 1);
+        }
+    }
+
+    pub fn DefinedSymbols(&this) -> Vector<String> {
+        let mut symbols = Vector<String>();
+
+        unsafe {
+            let mut value = LLVMGetFirstFunction(this.module);
+
+            while value != null {
+                this.AddSymbol(value, &mut symbols);
+                value = LLVMGetNextFunction(value);
+            }
+
+            value = LLVMGetFirstGlobal(this.module);
+
+            while value != null {
+                this.AddSymbol(value, &mut symbols);
+                value = LLVMGetNextGlobal(value);
+            }
+        }
+
+        symbols
+    }
+
+    fn AddSymbol(&this, value: LLVMValueRef, symbols: &mut Vector<String>) {
+        unsafe {
+            if LLVMIsDeclaration(value) != 0 { return; }
+
+            match LLVMGetLinkage(value) {
+                LLVMLinkage::LLVMPrivateLinkage | LLVMLinkage::LLVMInternalLinkage | LLVMLinkage::LLVMAvailableExternallyLinkage | LLVMLinkage::LLVMAppendingLinkage => {},
+                _ => {
+                    let mut length: usize = 0;
+                    let name = LLVMGetValueName2(value, &mut length);
+                    let layout = FromC(LLVMGetDataLayoutStr(this.module));
+                    let prefix = if layout.Contains("m:o") || layout.Contains("m:x") { "_" } else { "" };
+                    symbols.PushBack(prefix + String::FromBytes(slice(name as *u8, length)));
+                }
+            }
+        }
+    }
+
+    pub fn Lower(&mut this, module: &MIRModule) -> LLVMModuleRef {
+        this.Reset();
+        this.LowerModule(module);
+        this.Verify();
+        this.module
+    }
+
+    fn Reset(&mut this) {
+        if this.builder != null {
+            unsafe { LLVMDisposeBuilder(this.builder); }
+            this.builder = null;
+        }
+
+        if this.module != null {
+            unsafe { LLVMDisposeModule(this.module); }
+            this.module = null;
+        }
+
+        unsafe {
+            this.module = LLVMModuleCreateWithNameInContext("zircon", this.context);
+            this.builder = LLVMCreateBuilderInContext(this.context);
+            LLVMSetModuleDataLayout(this.module, this.target.layout);
+            LLVMSetTarget(this.module, this.target.triple.Data());
+        }
+    }
+
+    fn Verify(&this) {
+        let mut message: *mut i8 = null;
+
+        if unsafe { LLVMVerifyModule(this.module, LLVMVerifierFailureAction::LLVMReturnStatusAction, &mut message) != 0 } {
+            let final_message = if message != null { unsafe { FromC(message) } } else { "Unknown reason." };
+            Logger::Log("Module verification failed: " + final_message, LogSeverity::Error);
+
+            if message != null {
+                unsafe { LLVMDisposeMessage(message); }
+            }
+
+            return;
+        }
+
+        if message != null {
+            unsafe { LLVMDisposeMessage(message); }
+        }
     }
 
     fn LowerModule(&mut this, module: &MIRModule) {
@@ -172,7 +267,7 @@ class LLVMLowerer {
     }
 
     fn LowerTypeDeclarationFirstPass(&mut this, _type: &MIRTypeDeclaration) {
-        this.types[_type._type] = LLVMStructCreateNamed(this.context, _type.name.Data());
+        this.types[_type._type] = unsafe { LLVMStructCreateNamed(this.context, _type.name.Data()) };
     }
 
     fn LowerTypeDeclarationSecondPass(&mut this, _type: &MIRTypeDeclaration) {
@@ -184,7 +279,7 @@ class LLVMLowerer {
             fields.PushBack(lowered_field);
         }
 
-        LLVMStructSetBody(this.types[_type._type], fields.Data(), fields.Length() as u32, if (_type._type as &MIRStructureType).packed { 1 } else { 0 });
+        unsafe { LLVMStructSetBody(this.types[_type._type], fields.Data(), fields.Length() as u32, if (_type._type as &MIRStructureType).packed { 1 } else { 0 }); }
     }
 
     fn LowerFunctionDeclarationFirstPass(&mut this, function: &MIRFunctionDeclaration) {
@@ -199,8 +294,8 @@ class LLVMLowerer {
         let _return = this.LowerType(function._return);
         if _return == null { return; }
         let var_arg = (function._type as &MIRFunctionType).var_arg as i32;
-        let value = LLVMAddFunction(this.module, function.name.Data(), LLVMFunctionType(_return, parameters.Data(), parameters.Length() as u32, var_arg));
-        LLVMSetLinkage(value, this.LowerLinkage(function.linkage));
+        let value = unsafe { LLVMAddFunction(this.module, function.name.Data(), LLVMFunctionType(_return, parameters.Data(), parameters.Length() as u32, var_arg)) };
+        this.SetLinkage(value, function, !function.blocks.Empty());
         this.declarations[function] = value;
 
         for parameter in function.parameters {
@@ -209,19 +304,24 @@ class LLVMLowerer {
 
         this.AddAttributes(value, LLVMAttributeIndex::LLVMAttributeReturnIndex, &function.return_attributes, false);
 
-        if this.freestanding {
-            let attribute = LLVMCreateStringAttribute(this.context, "no-stack-arg-probe", 18, "", 0);
-            LLVMAddAttributeAtIndex(value, LLVMAttributeIndex::LLVMAttributeFunctionIndex, attribute);
-        }
+        unsafe {
+            if this.freestanding {
+                let attribute = LLVMCreateStringAttribute(this.context, "no-stack-arg-probe", 18, "", 0);
+                LLVMAddAttributeAtIndex(value, LLVMAttributeIndex::LLVMAttributeFunctionIndex, attribute);
+            } else if this.target.Info().abi == TargetABI::SysV64 || this.target.Info().abi == TargetABI::AAPCS64 {
+                let attribute = LLVMCreateStringAttribute(this.context, "probe-stack", 11, "inline-asm", 10);
+                LLVMAddAttributeAtIndex(value, LLVMAttributeIndex::LLVMAttributeFunctionIndex, attribute);
+            }
 
-        if this.no_red_zone {
-            let attribute = LLVMCreateEnumAttribute(this.context, LLVMGetEnumAttributeKindForName("noredzone", 9), 0);
-            LLVMAddAttributeAtIndex(value, LLVMAttributeIndex::LLVMAttributeFunctionIndex, attribute);
-        }
+            if this.no_red_zone {
+                let attribute = LLVMCreateEnumAttribute(this.context, LLVMGetEnumAttributeKindForName("noredzone", 9), 0);
+                LLVMAddAttributeAtIndex(value, LLVMAttributeIndex::LLVMAttributeFunctionIndex, attribute);
+            }
 
-        if !this.target.features.Empty() {
-            let attribute = LLVMCreateStringAttribute(this.context, "target-features", 15, this.target.features.Data(), this.target.features.Length() as u32);
-            LLVMAddAttributeAtIndex(value, LLVMAttributeIndex::LLVMAttributeFunctionIndex, attribute);
+            if !this.target.features.Empty() {
+                let attribute = LLVMCreateStringAttribute(this.context, "target-features", 15, this.target.features.Data(), this.target.features.Length() as u32);
+                LLVMAddAttributeAtIndex(value, LLVMAttributeIndex::LLVMAttributeFunctionIndex, attribute);
+            }
         }
     }
 
@@ -231,22 +331,22 @@ class LLVMLowerer {
         this.values.Clear();
 
         for parameter in function.parameters {
-            let lowered_parameter = LLVMGetParam(value, parameter.index);
-            LLVMSetValueName2(lowered_parameter, parameter.name.Data(), parameter.name.Length());
+            let lowered_parameter = unsafe { LLVMGetParam(value, parameter.index) };
+            unsafe { LLVMSetValueName2(lowered_parameter, parameter.name.Data(), parameter.name.Length()); }
             this.values[parameter] = lowered_parameter;
         }
 
         this.blocks.Clear();
 
         for block in function.blocks {
-            this.blocks[block] = LLVMAppendBasicBlockInContext(this.context, value, block.name.Data());
+            this.blocks[block] = unsafe { LLVMAppendBasicBlockInContext(this.context, value, block.name.Data()) };
         }
 
         this.phis.Clear();
         this.FindLargeCopies(function);
 
         for block in function.blocks {
-            LLVMPositionBuilderAtEnd(this.builder, this.blocks[block]);
+            unsafe { LLVMPositionBuilderAtEnd(this.builder, this.blocks[block]); }
 
             for instruction in block.instructions {
                 if !this.copied.Contains(&instruction) { this.values[instruction] = this.LowerInstruction(instruction); }
@@ -263,7 +363,7 @@ class LLVMLowerer {
                 if value == null { continue; }
                 let mut block = this.blocks.Get(&incoming.block, null);
                 if block == null { continue; }
-                LLVMAddIncoming(lowered, &mut value, &mut block, 1);
+                unsafe { LLVMAddIncoming(lowered, &mut value, &mut block, 1); }
             }
         }
     }
@@ -271,43 +371,69 @@ class LLVMLowerer {
     fn LowerConstantDeclarationFirstPass(&mut this, constant: &MIRConstantDeclaration) {
         let _type = this.LowerType(constant._type);
         if _type == null { return; }
-        let global = LLVMAddGlobal(this.module, _type, constant.name.Data());
-        this.declarations[constant] = global;
-        LLVMSetGlobalConstant(global, 1);
+
+        unsafe {
+            let global = LLVMAddGlobal(this.module, _type, constant.name.Data());
+            this.declarations[constant] = global;
+            LLVMSetLinkage(global, LLVMLinkage::LLVMPrivateLinkage);
+            LLVMSetGlobalConstant(global, 1);
+        }
     }
 
     fn LowerConstantDeclarationSecondPass(&mut this, constant: &MIRConstantDeclaration) {
         let initializer = this.LowerValue(constant.initializer);
         if initializer == null { return; }
-        LLVMSetInitializer(this.declarations[constant], initializer);
+        unsafe { LLVMSetInitializer(this.declarations[constant], initializer); }
     }
 
-    fn LowerLinkage(&mut this, linkage: MIRDeclarationLinkage) -> LLVMLinkage {
-        match linkage {
+    fn IsElsewhere(&this, declaration: &MIRLinkableDeclaration) -> bool {
+        if declaration.shared { return false; }
+        if let Some(unit) = &this.unit { declaration.owner != unit } else { this.linked.Contains(&declaration.owner) }
+    }
+
+    fn DefinedLinkage(&this, declaration: &MIRLinkableDeclaration) -> LLVMLinkage {
+        if declaration.shared { return LLVMLinkage::LLVMLinkOnceODRLinkage; }
+        if this.IsElsewhere(declaration) { return LLVMLinkage::LLVMAvailableExternallyLinkage; }
+        if this.unit.IsSome() || declaration.owner.Empty() || !declaration.mangled { LLVMLinkage::LLVMExternalLinkage } else { LLVMLinkage::LLVMLinkOnceODRLinkage }
+    }
+
+    fn SetLinkage(&this, value: LLVMValueRef, declaration: &MIRLinkableDeclaration, defined: bool) {
+        let linkage = match declaration.linkage {
             MIRDeclarationLinkage::Private => LLVMLinkage::LLVMPrivateLinkage,
             MIRDeclarationLinkage::Internal => LLVMLinkage::LLVMInternalLinkage,
+            _ if defined => this.DefinedLinkage(declaration),
             _ => LLVMLinkage::LLVMExternalLinkage
+        };
+
+        unsafe { LLVMSetLinkage(value, linkage); }
+        let separate = defined && this.unit.IsSome() && linkage == LLVMLinkage::LLVMExternalLinkage;
+        if (!separate && linkage != LLVMLinkage::LLVMLinkOnceODRLinkage) || !this.target.HasComdat() { return; }
+
+        unsafe {
+            let comdat = LLVMGetOrInsertComdat(this.module, declaration.name.Data());
+            if separate { LLVMSetComdatSelectionKind(comdat, LLVMComdatSelectionKind::LLVMNoDeduplicateComdatSelectionKind); }
+            LLVMSetComdat(value, comdat);
         }
     }
 
     fn LowerStaticDeclarationFirstPass(&mut this, _static: &MIRStaticDeclaration) {
         let _type = this.LowerType(_static._type);
         if _type == null { return; }
-        let global = LLVMAddGlobal(this.module, _type, _static.name.Data());
-        LLVMSetLinkage(global, this.LowerLinkage(_static.linkage));
-        LLVMSetGlobalConstant(global, if !_static.mutable { 1 } else { 0 });
+        let global = unsafe { LLVMAddGlobal(this.module, _type, _static.name.Data()) };
+        this.SetLinkage(global, _static, _static.initializer.IsSome() && !(this.IsElsewhere(_static) && _static.linkage == MIRDeclarationLinkage::External));
+        unsafe { LLVMSetGlobalConstant(global, if !_static.mutable { 1 } else { 0 }); }
         this.declarations[_static] = global;
     }
 
     fn LowerStaticDeclarationSecondPass(&mut this, _static: &MIRStaticDeclaration) {
-        if _static.initializer.IsNone() { return; }
+        if _static.initializer.IsNone() || (this.IsElsewhere(_static) && _static.linkage == MIRDeclarationLinkage::External) { return; }
         let initializer = this.LowerValue(_static.initializer.Unwrap());
         if initializer == null { return; }
-        LLVMSetInitializer(this.declarations[_static], initializer);
+        unsafe { LLVMSetInitializer(this.declarations[_static], initializer); }
     }
 
     fn LowerAssemblyDeclaration(&mut this, assembly: &MIRAssemblyDeclaration) {
-        LLVMAppendModuleInlineAsm(this.module, assembly.text.Data(), assembly.text.Length());
+        unsafe { LLVMAppendModuleInlineAsm(this.module, assembly.text.Data(), assembly.text.Length()); }
     }
 
     fn LowerValue(&mut this, value: &MIRValue) -> LLVMValueRef {
@@ -318,16 +444,21 @@ class LLVMLowerer {
         }
     }
 
+    fn TruncateToWidth(&this, value: u64, width: u32) -> u64 {
+        if width >= 64 { value } else { value & ((1u64 << width) - 1) }
+    }
+
     fn LowerConstant(&mut this, constant: &MIRConstant) -> LLVMValueRef {
         let _type = this.LowerType(constant._type);
         if _type == null { return null; }
 
         match constant.kind {
-            MIRConstantKind::Integer => LLVMConstInt(_type, (constant as &MIRConstantInteger).value, 0),
-            MIRConstantKind::Float => LLVMConstReal(_type, (constant as &MIRConstantFloat).value),
+            MIRConstantKind::Integer => unsafe { LLVMConstInt(_type, this.TruncateToWidth((constant as &MIRConstantInteger).value, LLVMGetIntTypeWidth(_type)), 0) },
+            MIRConstantKind::Float => unsafe { LLVMConstReal(_type, (constant as &MIRConstantFloat).value) },
             MIRConstantKind::String => {
-                let value = (constant as &MIRConstantString).value.Copy();
-                LLVMConstStringInContext2(this.context, value.Data(), value.Length(), 0)
+                let value = &(constant as &MIRConstantString).value;
+                let exact = constant._type.kind == MIRTypeKind::Array && (constant._type as &MIRArrayType).length == value.Length();
+                unsafe { LLVMConstStringInContext2(this.context, value.Data(), value.Length(), exact as i32) }
             },
             MIRConstantKind::Array => {
                 let mut elements = Vector<LLVMValueRef>();
@@ -340,7 +471,7 @@ class LLVMLowerer {
 
                 let _type = this.LowerType((constant._type as &MIRArrayType).element);
                 if _type == null { return null; }
-                LLVMConstArray2(_type, elements.Data(), elements.Length() as u64)
+                unsafe { LLVMConstArray2(_type, elements.Data(), elements.Length() as u64) }
             },
             MIRConstantKind::Structure => {
                 let mut fields = Vector<LLVMValueRef>();
@@ -351,10 +482,10 @@ class LLVMLowerer {
                     fields.PushBack(lowered_field);
                 }
 
-                LLVMConstNamedStruct(_type, fields.Data(), fields.Length() as u32)
+                unsafe { LLVMConstNamedStruct(_type, fields.Data(), fields.Length() as u32) }
             },
-            MIRConstantKind::Null => LLVMConstNull(_type),
-            MIRConstantKind::Undef => LLVMGetUndef(_type),
+            MIRConstantKind::Null => unsafe { LLVMConstNull(_type) },
+            MIRConstantKind::Undef => unsafe { LLVMGetUndef(_type) },
             MIRConstantKind::Expression => this.LowerConstantExpression(constant as &MIRConstantExpression)
         }
     }
@@ -398,7 +529,7 @@ class LLVMLowerer {
         if pointer == null { return null; }
         let mut index = this.LowerValue(gep.index);
         if index == null { return null; }
-        LLVMBuildGEP2(this.builder, _type, pointer, &mut index, 1, "")
+        unsafe { LLVMBuildGEP2(this.builder, _type, pointer, &mut index, 1, "") }
     }
 
     fn LowerStructGEPExpression(&mut this, gep: &MIRStructGEPExpression) -> LLVMValueRef {
@@ -406,7 +537,7 @@ class LLVMLowerer {
         if _type == null { return null; }
         let pointer = this.LowerValue(gep.pointer);
         if pointer == null { return null; }
-        LLVMBuildStructGEP2(this.builder, _type, pointer, gep.index, "")
+        unsafe { LLVMBuildStructGEP2(this.builder, _type, pointer, gep.index, "") }
     }
 
     fn LowerInstruction(&mut this, instruction: &MIRInstruction) -> LLVMValueRef {
@@ -430,7 +561,7 @@ class LLVMLowerer {
     fn LowerAllocaInstruction(&mut this, alloca: &MIRAllocaInstruction) -> LLVMValueRef {
         let _type = this.LowerType(alloca._type);
         if _type == null { return null; }
-        LLVMBuildAlloca(this.builder, _type, alloca.name.Data())
+        unsafe { LLVMBuildAlloca(this.builder, _type, alloca.name.Data()) }
     }
 
     fn LowerLoadInstruction(&mut this, load: &MIRLoadInstruction) -> LLVMValueRef {
@@ -438,16 +569,16 @@ class LLVMLowerer {
         if _type == null { return null; }
         let pointer = this.LowerValue(load.pointer);
         if pointer == null { return null; }
-        let result = LLVMBuildLoad2(this.builder, _type, pointer, load.name.Data());
-        if load.alignment != 0 { LLVMSetAlignment(result, load.alignment); }
-        if load._volatile { LLVMSetVolatile(result, 1); }
+        let result = unsafe { LLVMBuildLoad2(this.builder, _type, pointer, load.name.Data()) };
+        if load.alignment != 0 { unsafe { LLVMSetAlignment(result, load.alignment); } }
+        if load._volatile { unsafe { LLVMSetVolatile(result, 1); } }
         result
     }
 
     fn IsLargeLoad(&mut this, value: &MIRValue) -> bool {
         if value.kind != MIRValueKind::Instruction || (value as &MIRInstruction).kind != MIRInstructionKind::Load { return false; }
         if value._type.kind != MIRTypeKind::Array && value._type.kind != MIRTypeKind::Structure { return false; }
-        !(value as &MIRLoadInstruction)._volatile && LLVMABISizeOfType(this.target.layout, this.LowerType(value._type)) > LARGE_COPY_SIZE
+        !(value as &MIRLoadInstruction)._volatile && unsafe { LLVMABISizeOfType(this.target.layout, this.LowerType(value._type)) > LARGE_COPY_SIZE }
     }
 
     fn FindLargeCopies(&mut this, function: &MIRFunctionDeclaration) {
@@ -496,9 +627,12 @@ class LLVMLowerer {
         let (source, target) = (this.LowerValue(load.pointer), this.LowerValue(store.pointer));
         if source == null || target == null { return null; }
         let _type = this.LowerType(load._type);
-        let alignment = LLVMABIAlignmentOfType(this.target.layout, _type);
-        let size = LLVMConstInt(LLVMInt64TypeInContext(this.context), LLVMABISizeOfType(this.target.layout, _type), 0);
-        LLVMBuildMemMove(this.builder, target, if store.alignment != 0 { store.alignment } else { alignment }, source, if load.alignment != 0 { load.alignment } else { alignment }, size)
+
+        unsafe {
+            let alignment = LLVMABIAlignmentOfType(this.target.layout, _type);
+            let size = LLVMConstInt(LLVMInt64TypeInContext(this.context), LLVMABISizeOfType(this.target.layout, _type), 0);
+            LLVMBuildMemMove(this.builder, target, if store.alignment != 0 { store.alignment } else { alignment }, source, if load.alignment != 0 { load.alignment } else { alignment }, size)
+        }
     }
 
     fn LowerStoreInstruction(&mut this, store: &MIRStoreInstruction) -> LLVMValueRef {
@@ -507,9 +641,9 @@ class LLVMLowerer {
         if value == null { return null; }
         let pointer = this.LowerValue(store.pointer);
         if pointer == null { return null; }
-        let result = LLVMBuildStore(this.builder, value, pointer);
-        if store.alignment != 0 { LLVMSetAlignment(result, store.alignment); }
-        if store._volatile { LLVMSetVolatile(result, 1); }
+        let result = unsafe { LLVMBuildStore(this.builder, value, pointer) };
+        if store.alignment != 0 { unsafe { LLVMSetAlignment(result, store.alignment); } }
+        if store._volatile { unsafe { LLVMSetVolatile(result, 1); } }
         result
     }
 
@@ -520,7 +654,7 @@ class LLVMLowerer {
         if pointer == null { return null; }
         let mut index = this.LowerValue(gep.index);
         if index == null { return null; }
-        LLVMBuildGEP2(this.builder, _type, pointer, &mut index, 1, gep.name.Data())
+        unsafe { LLVMBuildGEP2(this.builder, _type, pointer, &mut index, 1, gep.name.Data()) }
     }
 
     fn LowerStructGEPInstruction(&mut this, gep: &MIRStructGEPInstruction) -> LLVMValueRef {
@@ -528,7 +662,7 @@ class LLVMLowerer {
         if _type == null { return null; }
         let pointer = this.LowerValue(gep.pointer);
         if pointer == null { return null; }
-        LLVMBuildStructGEP2(this.builder, _type, pointer, gep.index, gep.name.Data())
+        unsafe { LLVMBuildStructGEP2(this.builder, _type, pointer, gep.index, gep.name.Data()) }
     }
 
     fn LowerUnaryInstruction(&mut this, unary: &MIRUnaryInstruction) -> LLVMValueRef {
@@ -538,10 +672,12 @@ class LLVMLowerer {
     }
 
     fn LowerResolvedUnary(&mut this, kind: MIRUnaryKind, operand: LLVMValueRef, name: *i8) -> LLVMValueRef {
-        match kind {
-            MIRUnaryKind::Neg => LLVMBuildNeg(this.builder, operand, name),
-            MIRUnaryKind::FNeg => LLVMBuildFNeg(this.builder, operand, name),
-            MIRUnaryKind::Not => LLVMBuildNot(this.builder, operand, name)
+        unsafe {
+            match kind {
+                MIRUnaryKind::Neg => LLVMBuildNeg(this.builder, operand, name),
+                MIRUnaryKind::FNeg => LLVMBuildFNeg(this.builder, operand, name),
+                MIRUnaryKind::Not => LLVMBuildNot(this.builder, operand, name)
+            }
         }
     }
 
@@ -554,41 +690,43 @@ class LLVMLowerer {
     }
 
     fn LowerResolvedBinary(&mut this, kind: MIRBinaryKind, left: LLVMValueRef, right: LLVMValueRef, name: *i8) -> LLVMValueRef {
-        match kind {
-            MIRBinaryKind::Add => LLVMBuildAdd(this.builder, left, right, name),
-            MIRBinaryKind::Sub => LLVMBuildSub(this.builder, left, right, name),
-            MIRBinaryKind::Mul => LLVMBuildMul(this.builder, left, right, name),
-            MIRBinaryKind::SDiv => LLVMBuildSDiv(this.builder, left, right, name),
-            MIRBinaryKind::UDiv => LLVMBuildUDiv(this.builder, left, right, name),
-            MIRBinaryKind::SRem => LLVMBuildSRem(this.builder, left, right, name),
-            MIRBinaryKind::URem => LLVMBuildURem(this.builder, left, right, name),
-            MIRBinaryKind::And => LLVMBuildAnd(this.builder, left, right, name),
-            MIRBinaryKind::Or => LLVMBuildOr(this.builder, left, right, name),
-            MIRBinaryKind::Xor => LLVMBuildXor(this.builder, left, right, name),
-            MIRBinaryKind::Shl => LLVMBuildShl(this.builder, left, right, name),
-            MIRBinaryKind::LShr => LLVMBuildLShr(this.builder, left, right, name),
-            MIRBinaryKind::AShr => LLVMBuildAShr(this.builder, left, right, name),
-            MIRBinaryKind::FAdd => LLVMBuildFAdd(this.builder, left, right, name),
-            MIRBinaryKind::FSub => LLVMBuildFSub(this.builder, left, right, name),
-            MIRBinaryKind::FMul => LLVMBuildFMul(this.builder, left, right, name),
-            MIRBinaryKind::FDiv => LLVMBuildFDiv(this.builder, left, right, name),
-            MIRBinaryKind::FRem => LLVMBuildFRem(this.builder, left, right, name),
-            MIRBinaryKind::ICmpEq => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntEQ, left, right, name),
-            MIRBinaryKind::ICmpNe => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntNE, left, right, name),
-            MIRBinaryKind::ICmpSlt => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntSLT, left, right, name),
-            MIRBinaryKind::ICmpSgt => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntSGT, left, right, name),
-            MIRBinaryKind::ICmpSle => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntSLE, left, right, name),
-            MIRBinaryKind::ICmpSge => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntSGE, left, right, name),
-            MIRBinaryKind::ICmpUlt => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntULT, left, right, name),
-            MIRBinaryKind::ICmpUgt => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntUGT, left, right, name),
-            MIRBinaryKind::ICmpUle => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntULE, left, right, name),
-            MIRBinaryKind::ICmpUge => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntUGE, left, right, name),
-            MIRBinaryKind::FCmpEq => LLVMBuildFCmp(this.builder, LLVMRealPredicate::LLVMRealOEQ, left, right, name),
-            MIRBinaryKind::FCmpNe => LLVMBuildFCmp(this.builder, LLVMRealPredicate::LLVMRealUNE, left, right, name),
-            MIRBinaryKind::FCmpLt => LLVMBuildFCmp(this.builder, LLVMRealPredicate::LLVMRealOLT, left, right, name),
-            MIRBinaryKind::FCmpGt => LLVMBuildFCmp(this.builder, LLVMRealPredicate::LLVMRealOGT, left, right, name),
-            MIRBinaryKind::FCmpLe => LLVMBuildFCmp(this.builder, LLVMRealPredicate::LLVMRealOLE, left, right, name),
-            MIRBinaryKind::FCmpGe => LLVMBuildFCmp(this.builder, LLVMRealPredicate::LLVMRealOGE, left, right, name)
+        unsafe {
+            match kind {
+                MIRBinaryKind::Add => LLVMBuildAdd(this.builder, left, right, name),
+                MIRBinaryKind::Sub => LLVMBuildSub(this.builder, left, right, name),
+                MIRBinaryKind::Mul => LLVMBuildMul(this.builder, left, right, name),
+                MIRBinaryKind::SDiv => LLVMBuildSDiv(this.builder, left, right, name),
+                MIRBinaryKind::UDiv => LLVMBuildUDiv(this.builder, left, right, name),
+                MIRBinaryKind::SRem => LLVMBuildSRem(this.builder, left, right, name),
+                MIRBinaryKind::URem => LLVMBuildURem(this.builder, left, right, name),
+                MIRBinaryKind::And => LLVMBuildAnd(this.builder, left, right, name),
+                MIRBinaryKind::Or => LLVMBuildOr(this.builder, left, right, name),
+                MIRBinaryKind::Xor => LLVMBuildXor(this.builder, left, right, name),
+                MIRBinaryKind::Shl => LLVMBuildShl(this.builder, left, right, name),
+                MIRBinaryKind::LShr => LLVMBuildLShr(this.builder, left, right, name),
+                MIRBinaryKind::AShr => LLVMBuildAShr(this.builder, left, right, name),
+                MIRBinaryKind::FAdd => LLVMBuildFAdd(this.builder, left, right, name),
+                MIRBinaryKind::FSub => LLVMBuildFSub(this.builder, left, right, name),
+                MIRBinaryKind::FMul => LLVMBuildFMul(this.builder, left, right, name),
+                MIRBinaryKind::FDiv => LLVMBuildFDiv(this.builder, left, right, name),
+                MIRBinaryKind::FRem => LLVMBuildFRem(this.builder, left, right, name),
+                MIRBinaryKind::ICmpEq => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntEQ, left, right, name),
+                MIRBinaryKind::ICmpNe => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntNE, left, right, name),
+                MIRBinaryKind::ICmpSlt => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntSLT, left, right, name),
+                MIRBinaryKind::ICmpSgt => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntSGT, left, right, name),
+                MIRBinaryKind::ICmpSle => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntSLE, left, right, name),
+                MIRBinaryKind::ICmpSge => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntSGE, left, right, name),
+                MIRBinaryKind::ICmpUlt => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntULT, left, right, name),
+                MIRBinaryKind::ICmpUgt => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntUGT, left, right, name),
+                MIRBinaryKind::ICmpUle => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntULE, left, right, name),
+                MIRBinaryKind::ICmpUge => LLVMBuildICmp(this.builder, LLVMIntPredicate::LLVMIntUGE, left, right, name),
+                MIRBinaryKind::FCmpEq => LLVMBuildFCmp(this.builder, LLVMRealPredicate::LLVMRealOEQ, left, right, name),
+                MIRBinaryKind::FCmpNe => LLVMBuildFCmp(this.builder, LLVMRealPredicate::LLVMRealUNE, left, right, name),
+                MIRBinaryKind::FCmpLt => LLVMBuildFCmp(this.builder, LLVMRealPredicate::LLVMRealOLT, left, right, name),
+                MIRBinaryKind::FCmpGt => LLVMBuildFCmp(this.builder, LLVMRealPredicate::LLVMRealOGT, left, right, name),
+                MIRBinaryKind::FCmpLe => LLVMBuildFCmp(this.builder, LLVMRealPredicate::LLVMRealOLE, left, right, name),
+                MIRBinaryKind::FCmpGe => LLVMBuildFCmp(this.builder, LLVMRealPredicate::LLVMRealOGE, left, right, name)
+            }
         }
     }
 
@@ -605,7 +743,7 @@ class LLVMLowerer {
             arguments.PushBack(lowered_argument);
         }
 
-        let result = LLVMBuildCall2(this.builder, _type, callee, arguments.Data(), arguments.Length() as u32, call.name.Data());
+        let result = unsafe { LLVMBuildCall2(this.builder, _type, callee, arguments.Data(), arguments.Length() as u32, call.name.Data()) };
 
         for i in 0..call.attributes.Length() {
             unsafe { this.AddAttributes(result, (i + 1) as LLVMAttributeIndex, &call.attributes[i], true); }
@@ -619,25 +757,25 @@ class LLVMLowerer {
         let mut lowered = Vector<LLVMAttributeRef>();
 
         if attributes.sret.IsSome() {
-            lowered.PushBack(LLVMCreateTypeAttribute(this.context, LLVMGetEnumAttributeKindForName("sret", 4), this.LowerType(attributes.sret.Unwrap())));
+            lowered.PushBack(unsafe { LLVMCreateTypeAttribute(this.context, LLVMGetEnumAttributeKindForName("sret", 4), this.LowerType(attributes.sret.Unwrap())) });
         }
 
         if attributes.byval.IsSome() {
-            lowered.PushBack(LLVMCreateTypeAttribute(this.context, LLVMGetEnumAttributeKindForName("byval", 5), this.LowerType(attributes.byval.Unwrap())));
+            lowered.PushBack(unsafe { LLVMCreateTypeAttribute(this.context, LLVMGetEnumAttributeKindForName("byval", 5), this.LowerType(attributes.byval.Unwrap())) });
         }
 
         if attributes.extension == MIRExtension::Sign {
-            lowered.PushBack(LLVMCreateEnumAttribute(this.context, LLVMGetEnumAttributeKindForName("signext", 7), 0));
+            lowered.PushBack(unsafe { LLVMCreateEnumAttribute(this.context, LLVMGetEnumAttributeKindForName("signext", 7), 0) });
         } else if attributes.extension == MIRExtension::Zero {
-            lowered.PushBack(LLVMCreateEnumAttribute(this.context, LLVMGetEnumAttributeKindForName("zeroext", 7), 0));
+            lowered.PushBack(unsafe { LLVMCreateEnumAttribute(this.context, LLVMGetEnumAttributeKindForName("zeroext", 7), 0) });
         }
 
         if attributes.stack_align != 0 {
-            lowered.PushBack(LLVMCreateEnumAttribute(this.context, LLVMGetEnumAttributeKindForName("alignstack", 10), attributes.stack_align as u64));
+            lowered.PushBack(unsafe { LLVMCreateEnumAttribute(this.context, LLVMGetEnumAttributeKindForName("alignstack", 10), attributes.stack_align as u64) });
         }
 
         for attribute in lowered {
-            if call { LLVMAddCallSiteAttribute(value, index, attribute); } else { LLVMAddAttributeAtIndex(value, index, attribute); }
+            unsafe { if call { LLVMAddCallSiteAttribute(value, index, attribute); } else { LLVMAddAttributeAtIndex(value, index, attribute); } }
         }
     }
 
@@ -650,27 +788,29 @@ class LLVMLowerer {
     }
 
     fn LowerResolvedCast(&mut this, kind: MIRCastKind, value: LLVMValueRef, target: LLVMTypeRef, name: *i8) -> LLVMValueRef {
-        match kind {
-            MIRCastKind::Trunc => LLVMBuildTrunc(this.builder, value, target, name),
-            MIRCastKind::ZExt => LLVMBuildZExt(this.builder, value, target, name),
-            MIRCastKind::SExt => LLVMBuildSExt(this.builder, value, target, name),
-            MIRCastKind::FPTrunc => LLVMBuildFPTrunc(this.builder, value, target, name),
-            MIRCastKind::FPExt => LLVMBuildFPExt(this.builder, value, target, name),
-            MIRCastKind::FPToSI => this.LowerSaturatingCast(value, target, true, name),
-            MIRCastKind::FPToUI => this.LowerSaturatingCast(value, target, false, name),
-            MIRCastKind::SIToFP => LLVMBuildSIToFP(this.builder, value, target, name),
-            MIRCastKind::UIToFP => LLVMBuildUIToFP(this.builder, value, target, name),
-            MIRCastKind::PtrToInt => LLVMBuildPtrToInt(this.builder, value, target, name),
-            MIRCastKind::IntToPtr => LLVMBuildIntToPtr(this.builder, value, target, name),
-            MIRCastKind::Bitcast => LLVMBuildBitCast(this.builder, value, target, name)
+        unsafe {
+            match kind {
+                MIRCastKind::Trunc => LLVMBuildTrunc(this.builder, value, target, name),
+                MIRCastKind::ZExt => LLVMBuildZExt(this.builder, value, target, name),
+                MIRCastKind::SExt => LLVMBuildSExt(this.builder, value, target, name),
+                MIRCastKind::FPTrunc => LLVMBuildFPTrunc(this.builder, value, target, name),
+                MIRCastKind::FPExt => LLVMBuildFPExt(this.builder, value, target, name),
+                MIRCastKind::FPToSI => this.LowerSaturatingCast(value, target, true, name),
+                MIRCastKind::FPToUI => this.LowerSaturatingCast(value, target, false, name),
+                MIRCastKind::SIToFP => LLVMBuildSIToFP(this.builder, value, target, name),
+                MIRCastKind::UIToFP => LLVMBuildUIToFP(this.builder, value, target, name),
+                MIRCastKind::PtrToInt => LLVMBuildPtrToInt(this.builder, value, target, name),
+                MIRCastKind::IntToPtr => LLVMBuildIntToPtr(this.builder, value, target, name),
+                MIRCastKind::Bitcast => LLVMBuildBitCast(this.builder, value, target, name)
+            }
         }
     }
 
     fn LowerSaturatingCast(&mut this, mut value: LLVMValueRef, target: LLVMTypeRef, signed: bool, name: *i8) -> LLVMValueRef {
-        if LLVMIsAConstantFP(value) != null {
+        if unsafe { LLVMIsAConstantFP(value) != null } {
             let mut loses_info = 0;
-            let number = LLVMConstRealGetDouble(value, &mut loses_info);
-            let width = LLVMGetIntTypeWidth(target);
+            let number = unsafe { LLVMConstRealGetDouble(value, &mut loses_info) };
+            let width = unsafe { LLVMGetIntTypeWidth(target) };
             let limit = (1u64 << (width - 1)) - 1;
             let half = (1u64 << (width - 1)) as f64;
 
@@ -685,7 +825,7 @@ class LLVMLowerer {
                     number as i64
                 };
 
-                return LLVMConstInt(target, result as u64, 1);
+                return unsafe { LLVMConstInt(target, result as u64, 1) };
             }
 
             let result = if number != number || number <= 0.0 {
@@ -696,23 +836,25 @@ class LLVMLowerer {
                 number as u64
             };
 
-            return LLVMConstInt(target, result, 0);
+            return unsafe { LLVMConstInt(target, result, 0) };
         }
 
-        if LLVMIsConstant(value) != 0 {
-            return if signed {
-                LLVMBuildFPToSI(this.builder, value, target, name)
-            } else {
-                LLVMBuildFPToUI(this.builder, value, target, name)
-            };
-        }
+        unsafe {
+            if LLVMIsConstant(value) != 0 {
+                return if signed {
+                    LLVMBuildFPToSI(this.builder, value, target, name)
+                } else {
+                    LLVMBuildFPToUI(this.builder, value, target, name)
+                };
+            }
 
-        let mut types = [target, LLVMTypeOf(value)];
-        let intrinsic = (if signed { "llvm.fptosi.sat" } else { "llvm.fptoui.sat" }).ToString();
-        let id = LLVMLookupIntrinsicID(intrinsic.Data(), intrinsic.Length());
-        let function = LLVMGetIntrinsicDeclaration(this.module, id, &mut types[0], 2);
-        let _type = LLVMIntrinsicGetType(this.context, id, &mut types[0], 2);
-        LLVMBuildCall2(this.builder, _type, function, &mut value, 1, name)
+            let mut types = [target, LLVMTypeOf(value)];
+            let intrinsic = (if signed { "llvm.fptosi.sat" } else { "llvm.fptoui.sat" }).ToString();
+            let id = LLVMLookupIntrinsicID(intrinsic.Data(), intrinsic.Length());
+            let function = LLVMGetIntrinsicDeclaration(this.module, id, &mut types[0], 2);
+            let _type = LLVMIntrinsicGetType(this.context, id, &mut types[0], 2);
+            LLVMBuildCall2(this.builder, _type, function, &mut value, 1, name)
+        }
     }
 
     fn LowerSelectInstruction(&mut this, select: &MIRSelectInstruction) -> LLVMValueRef {
@@ -722,13 +864,13 @@ class LLVMLowerer {
         if then_value == null { return null; }
         let else_value = this.LowerValue(select.else_value);
         if else_value == null { return null; }
-        LLVMBuildSelect(this.builder, condition, then_value, else_value, select.name.Data())
+        unsafe { LLVMBuildSelect(this.builder, condition, then_value, else_value, select.name.Data()) }
     }
 
     fn LowerPhiInstruction(&mut this, phi: &MIRPhiInstruction) -> LLVMValueRef {
         let _type = this.LowerType(phi._type);
         if _type == null { return null; }
-        let lowered = LLVMBuildPhi(this.builder, _type, phi.name.Data());
+        let lowered = unsafe { LLVMBuildPhi(this.builder, _type, phi.name.Data()) };
         this.phis.PushBack((phi, lowered));
         lowered
     }
@@ -736,7 +878,7 @@ class LLVMLowerer {
     fn LowerAssemblyInstruction(&mut this, assembly: &MIRAssemblyInstruction) -> LLVMValueRef {
         let mut constraints = String();
         let mut parameters = Vector<LLVMTypeRef>();
-        let mut _return = LLVMVoidTypeInContext(this.context);
+        let mut _return = unsafe { LLVMVoidTypeInContext(this.context) };
         let mut inputs = Vector<LLVMValueRef>();
         let mut output: LLVMValueRef = null;
 
@@ -765,12 +907,14 @@ class LLVMLowerer {
             constraints += "~{" + clobber + '}';
         }
 
-        let _type = LLVMFunctionType(_return, if parameters.Empty() { null } else { parameters.Data() }, parameters.Length() as u32, 0);
-        let inline = LLVMGetInlineAsm(_type, assembly.text.Data(), assembly.text.Length(), constraints.Data(), constraints.Length(), assembly._volatile as i32, 0, LLVMInlineAsmDialect::LLVMInlineAsmDialectATT, 0);
-        let result = LLVMBuildCall2(this.builder, _type, inline, if inputs.Empty() { null } else { inputs.Data() }, inputs.Length() as u32, "");
+        unsafe {
+            let _type = LLVMFunctionType(_return, if parameters.Empty() { null } else { parameters.Data() }, parameters.Length() as u32, 0);
+            let inline = LLVMGetInlineAsm(_type, assembly.text.Data(), assembly.text.Length(), constraints.Data(), constraints.Length(), assembly._volatile as i32, 0, LLVMInlineAsmDialect::LLVMInlineAsmDialectATT, 0);
+            let result = LLVMBuildCall2(this.builder, _type, inline, if inputs.Empty() { null } else { inputs.Data() }, inputs.Length() as u32, "");
 
-        if output != null {
-            LLVMBuildStore(this.builder, result, output);
+            if output != null {
+                LLVMBuildStore(this.builder, result, output);
+            }
         }
 
         null
@@ -787,19 +931,19 @@ class LLVMLowerer {
     }
 
     fn LowerReturnInstruction(&mut this, _return: &MIRReturnInstruction) -> LLVMValueRef {
-        if _return.value.IsSome() {
-            let value = this.LowerValue(_return.value.Unwrap());
+        if let Some(returned) = _return.value {
+            let value = this.LowerValue(returned);
             if value == null { return null; }
-            LLVMBuildRet(this.builder, value)
+            unsafe { LLVMBuildRet(this.builder, value) }
         } else {
-            LLVMBuildRetVoid(this.builder)
+            unsafe { LLVMBuildRetVoid(this.builder) }
         }
     }
 
     fn LowerBranchInstruction(&mut this, branch: &MIRBranchInstruction) -> LLVMValueRef {
         let target = this.blocks.Get(&branch.target, null);
         if target == null { return null; }
-        LLVMBuildBr(this.builder, target)
+        unsafe { LLVMBuildBr(this.builder, target) }
     }
 
     fn LowerConditionalBranchInstruction(&mut this, branch: &MIRConditionalBranchInstruction) -> LLVMValueRef {
@@ -809,7 +953,7 @@ class LLVMLowerer {
         if then_target == null { return null; }
         let else_target = this.blocks.Get(&branch.else_target, null);
         if else_target == null { return null; }
-        LLVMBuildCondBr(this.builder, condition, then_target, else_target)
+        unsafe { LLVMBuildCondBr(this.builder, condition, then_target, else_target) }
     }
 
     fn LowerSwitchInstruction(&mut this, switch: &MIRSwitchInstruction) -> LLVMValueRef {
@@ -817,20 +961,20 @@ class LLVMLowerer {
         if value == null { return null; }
         let default_target = this.blocks.Get(&switch.default_target, null);
         if default_target == null { return null; }
-        let lowered = LLVMBuildSwitch(this.builder, value, default_target, switch.cases.Length() as u32);
-        let _type = LLVMTypeOf(value);
+        let lowered = unsafe { LLVMBuildSwitch(this.builder, value, default_target, switch.cases.Length() as u32) };
+        let _type = unsafe { LLVMTypeOf(value) };
 
         for case in switch.cases {
             let target = this.blocks.Get(&case.target, null);
             if target == null { return null; }
-            LLVMAddCase(lowered, LLVMConstInt(_type, case.value, 0), target);
+            unsafe { LLVMAddCase(lowered, LLVMConstInt(_type, case.value, 0), target); }
         }
 
         lowered
     }
 
     fn LowerUnreachableInstruction(&mut this, unreachable: &MIRUnreachableInstruction) -> LLVMValueRef {
-        LLVMBuildUnreachable(this.builder)
+        unsafe { LLVMBuildUnreachable(this.builder) }
     }
 
     fn LowerFunctionType(&mut this, function: &MIRFunctionType) -> LLVMTypeRef {
@@ -844,26 +988,26 @@ class LLVMLowerer {
 
         let _return = this.LowerType(function._return);
         if _return == null { return null; }
-        LLVMFunctionType(_return, parameters.Data(), parameters.Length() as u32, function.var_arg as i32)
+        unsafe { LLVMFunctionType(_return, parameters.Data(), parameters.Length() as u32, function.var_arg as i32) }
     }
 
     fn LowerType(&mut this, _type: &MIRType) -> LLVMTypeRef {
         match _type.kind {
-            MIRTypeKind::Void => LLVMVoidTypeInContext(this.context),
-            MIRTypeKind::Integer => LLVMIntTypeInContext(this.context, (_type as &MIRIntegerType).width),
+            MIRTypeKind::Void => unsafe { LLVMVoidTypeInContext(this.context) },
+            MIRTypeKind::Integer => unsafe { LLVMIntTypeInContext(this.context, (_type as &MIRIntegerType).width) },
             MIRTypeKind::Float => {
                 if (_type as &MIRFloatType).width == 64 {
-                    LLVMDoubleTypeInContext(this.context)
+                    unsafe { LLVMDoubleTypeInContext(this.context) }
                 } else {
-                    LLVMFloatTypeInContext(this.context)
+                    unsafe { LLVMFloatTypeInContext(this.context) }
                 }
             },
-            MIRTypeKind::Pointer => LLVMPointerTypeInContext(this.context, 0),
+            MIRTypeKind::Pointer => unsafe { LLVMPointerTypeInContext(this.context, 0) },
             MIRTypeKind::Array => {
                 let array = _type as &MIRArrayType;
                 let element = this.LowerType(array.element);
                 if element == null { return null; }
-                LLVMArrayType2(element, array.length as u64)
+                unsafe { LLVMArrayType2(element, array.length as u64) }
             },
             MIRTypeKind::Structure => {
                 if this.types.Contains(&_type) {
@@ -877,10 +1021,10 @@ class LLVMLowerer {
                         fields.PushBack(lowered_field);
                     }
 
-                    LLVMStructTypeInContext(this.context, fields.Data(), fields.Length() as u32, 0)
+                    unsafe { LLVMStructTypeInContext(this.context, fields.Data(), fields.Length() as u32, 0) }
                 }
             },
-            MIRTypeKind::Function => LLVMPointerTypeInContext(this.context, 0)
+            MIRTypeKind::Function => unsafe { LLVMPointerTypeInContext(this.context, 0) }
         }
     }
 }
