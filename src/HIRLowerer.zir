@@ -3950,6 +3950,14 @@ pub class HIRLowerer {
             return;
         }
 
+        if function.constructor {
+            let owner = this.current_type.Unwrap();
+            this.EnsureVTable(owner);
+            let _class = (owner as &HIRClassType).declaration;
+            this.LowerConstructorDeclaration(declaration, function, _class.parent, &_class.fields.Copy());
+            return;
+        }
+
         this.builder.SetCurrentFunction(Some(declaration));
         this.scope_manager.PushScope(&function.name, false);
 
@@ -4827,7 +4835,15 @@ pub class HIRLowerer {
     fn ResolveConstructor(&mut this, _type: &HIRType, values: &Vector<&HIRExpression>, node: &ASTNode) -> Option<&HIRFunctionDeclaration> {
         let mut candidates = this.Constructors(_type);
         if let Some(function) = this.ResolveOverload(&candidates, values, Some(node), true) { return Some(function); }
-        candidates += this.ResolveGenericMethods(_type, &(_type as &HIRClassType).declaration.name, Vector<&ASTType>(), values, node);
+        this.generic_error.Clear();
+        let generics = this.ResolveGenericMethods(_type, &(_type as &HIRClassType).declaration.name, Vector<&ASTType>(), values, true, true, node);
+
+        if generics.Empty() && !this.generic_error.Empty() {
+            Logger::Log(&this.generic_error, node, LogSeverity::Error);
+            return None;
+        }
+
+        candidates += generics;
         this.ResolveOverload(&candidates, values, Some(node), false)
     }
 
@@ -5009,10 +5025,15 @@ pub class HIRLowerer {
             if invalid { return; }
         }
 
-        let candidates = this.Constructors(parent);
         let source: Option<&ASTNode> = if let Some(initializer) = initializer { Some(initializer) } else { None };
 
-        let Some(constructor) = this.ResolveOverload(&candidates, &values, source, source.IsNone()) else {
+        let resolved = if let Some(source) = source {
+            this.ResolveConstructor(parent, &values, source)
+        } else {
+            this.ResolveOverload(this.Constructors(parent), &values, None, true)
+        };
+
+        let Some(constructor) = resolved else {
             if source.IsNone() {
                 Logger::Log("Parent '" + parent.Name() + "' has no default constructor, it must be initialized explicitly.", node, LogSeverity::Error);
             } return;
@@ -8078,7 +8099,7 @@ pub class HIRLowerer {
         if !this.generic_methods.Contains(name) { return None; }
 
         for generic in this.generic_methods[name] {
-            if generic.declaration.kind == ASTDeclarationKind::Function && generic._type.Unwrap() == _type { return Some(generic.declaration as &ASTFunctionDeclaration); }
+            if generic.declaration.kind == ASTDeclarationKind::Function && generic._type.Unwrap() == _type && !(generic.declaration as &ASTFunctionDeclaration).constructor { return Some(generic.declaration as &ASTFunctionDeclaration); }
         }
 
         None
@@ -8119,7 +8140,7 @@ pub class HIRLowerer {
         Some(this.Coerce(value)?._type)
     }
 
-    fn ResolveGenericMethods(&mut this, _type: &HIRType, name: &String, types: &Vector<&ASTType>, values: &Vector<&HIRExpression>, node: &ASTNode) -> Vector<&HIRFunctionDeclaration> {
+    fn ResolveGenericMethods(&mut this, _type: &HIRType, name: &String, types: &Vector<&ASTType>, values: &Vector<&HIRExpression>, constructor: bool, last: bool, node: &ASTNode) -> Vector<&HIRFunctionDeclaration> {
         let mut result = Vector<&HIRFunctionDeclaration>();
         let mut lowered_types = Vector<&HIRType>();
 
@@ -8130,6 +8151,8 @@ pub class HIRLowerer {
 
         let mut index: usize = 0;
         let mut declared = false;
+        let mut fallback: Option<&mut GenericDeclaration> = None;
+        let mut fallback_types = Vector<&HIRType>();
 
         let known = this.generic_methods.Contains(name);
 
@@ -8138,6 +8161,7 @@ pub class HIRLowerer {
             index += 1;
             if generic.declaration.kind != ASTDeclarationKind::Function || generic._type.Unwrap() != _type { continue; }
             let function = generic.declaration as &ASTFunctionDeclaration;
+            if function.constructor != constructor { continue; }
             declared = true;
             if !function.public && !generic.inherited && !this.IsCurrentType(_type) { continue; }
 
@@ -8170,14 +8194,24 @@ pub class HIRLowerer {
                 }
             }
 
-            if infer && !this.InferredBoundsHold(function, &types, generic.scope) { continue; }
+            if infer && !this.InferredBoundsHold(function, &types, generic.scope) {
+                if fallback.IsNone() { (fallback, fallback_types) = (Some(generic), types); }
+                continue;
+            }
+
             let instance = generic.Instantiate(&types, Some(node));
 
             if let Some(function) = this.scope_manager.InstanceFunction(instance) { result.PushBack(function); }
         }
 
-        if !declared && _type.IsClass() && (_type as &HIRClassType).declaration.parent.IsSome() && !this.DeclaresMethod(_type, name) {
-            result += this.ResolveGenericMethods((_type as &HIRClassType).declaration.parent.Unwrap(), name, types, values, node);
+        if let (true, true, Some(generic)) = (last, result.Empty(), fallback) {
+            let instance = generic.Instantiate(&fallback_types, Some(node));
+
+            if let Some(function) = this.scope_manager.InstanceFunction(instance) { result.PushBack(function); }
+        }
+
+        if !constructor && !declared && _type.IsClass() && (_type as &HIRClassType).declaration.parent.IsSome() && !this.DeclaresMethod(_type, name) {
+            result += this.ResolveGenericMethods((_type as &HIRClassType).declaration.parent.Unwrap(), name, types, values, false, last, node);
         }
 
         result
@@ -8580,7 +8614,7 @@ pub class HIRLowerer {
                 if !member_access.types.Empty() { candidates.Clear(); }
                 values.Insert(0, instance);
                 this.generic_error.Clear();
-                candidates += this.ResolveGenericMethods(instance._type, &member_access.member, &member_access.types, &values, call);
+                candidates += this.ResolveGenericMethods(instance._type, &member_access.member, &member_access.types, &values, false, candidates.Empty(), call);
                 if !candidates.Empty() { return Some(this.LowerResolvedCallExpression(&candidates, &values, Some(call))?); }
                 values.RemoveAt(0);
                 if this.ReportGenericMethod(instance._type, &member_access.member, call) { return None; }
@@ -8603,7 +8637,7 @@ pub class HIRLowerer {
         if value._type.HasMethods() {
             let mut candidates = value._type.GetCandidates(&name, Some(call), true);
             values.Insert(0, value);
-            candidates += this.ResolveGenericMethods(value._type, &name, &Vector<&ASTType>(), &values, call);
+            candidates += this.ResolveGenericMethods(value._type, &name, &Vector<&ASTType>(), &values, false, candidates.Empty(), call);
             if !candidates.Empty() { return Some(this.LowerResolvedCallExpression(&candidates, &values, Some(call))?); }
             values.RemoveAt(0);
         }

@@ -16,16 +16,44 @@
 
 use std::slice::SliceIterator;
 
-pub class PriorityQueue<T> {
-    items = Vector<T>(),
-    less: fn(&T, &T) -> bool;
+fn CallOrder<T, F: fn(&T, &T) -> bool>(closure: *mut void, a: &T, b: &T) -> bool {
+    unsafe { (*(closure as *mut F))(a, b) }
+}
 
-    PriorityQueue(&mut this) where T: Comparable {
-        this.less = |a, b| a < b;
+fn DeleteOrder<F>(closure: *mut void) {
+    unsafe { delete closure as *mut F; }
+}
+
+class Order<T> {
+    closure: *mut void,
+    call: fn(*mut void, &T, &T) -> bool,
+    destroy: fn(*mut void);
+
+    Order<F: move fn(&T, &T) -> bool>(&mut this, less: F) {
+        this.closure = new F(less) as *mut void;
+        this.call = CallOrder<T, F>;
+        this.destroy = DeleteOrder<F>;
     }
 
-    PriorityQueue(&mut this, less: fn(&T, &T) -> bool) {
-        this.less = less;
+    ~Order(&mut this) {
+        (this.destroy)(this.closure);
+    }
+
+    pub fn Less(&this, a: &T, b: &T) -> bool {
+        (this.call)(this.closure, a, b)
+    }
+}
+
+pub class PriorityQueue<T> {
+    items = Vector<T>(),
+    order: Order<T>;
+
+    PriorityQueue(&mut this) where T: Comparable {
+        this.order = Order<T>(|a: &T, b: &T| a < b);
+    }
+
+    PriorityQueue<F: move fn(&T, &T) -> bool>(&mut this, less: F) {
+        this.order = Order<T>(less);
     }
 
     fn Exchange(&mut this, a: usize, b: usize) {
@@ -60,7 +88,7 @@ pub class PriorityQueue<T> {
 
         while index > 0 {
             let parent = (index - 1) / 2;
-            if !(this.less)(&this.items[parent], &this.items[index]) { break; }
+            if !this.order.Less(&this.items[parent], &this.items[index]) { break; }
             this.Exchange(parent, index);
             index = parent;
         }
@@ -77,8 +105,8 @@ pub class PriorityQueue<T> {
         loop {
             let (left, right) = (index * 2 + 1, index * 2 + 2);
             let mut largest = index;
-            if left < count && (this.less)(&this.items[largest], &this.items[left]) { largest = left; }
-            if right < count && (this.less)(&this.items[largest], &this.items[right]) { largest = right; }
+            if left < count && this.order.Less(&this.items[largest], &this.items[left]) { largest = left; }
+            if right < count && this.order.Less(&this.items[largest], &this.items[right]) { largest = right; }
             if largest == index { break; }
             this.Exchange(index, largest);
             index = largest;
