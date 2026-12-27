@@ -16,8 +16,9 @@
 
 use std::arena::Arena;
 use std::map::Map;
+use std::ptr::SameObject;
 use std::set::Set;
-use std::sys::{HostSigned, HostUnsigned, SameObject};
+use std::sys::{HostSigned, HostUnsigned};
 use src::AST::{ASTClassDeclaration, ASTExpression, ASTFunctionDeclaration, ASTLambdaExpression, ASTNode, ASTProtocolDeclaration};
 use src::Generic::{GenericDeclaration, GenericInstance};
 use src::Logger::{LogSeverity, Logger};
@@ -71,6 +72,15 @@ pub class HIRType: Equatable {
     pub fn IsIntegerLiteral(&this) -> bool { this.kind == HIRTypeKind::Integer && (this as &HIRIntegerType).literal }
     pub fn IsFloat(&this) -> bool { this.kind == HIRTypeKind::Float }
     pub fn IsFloatLiteral(&this) -> bool { this.kind == HIRTypeKind::Float && (this as &HIRFloatType).literal }
+
+    pub fn Constant(&this) -> Option<&HIRConstant> {
+        match this.kind {
+            HIRTypeKind::Integer => (this as &HIRIntegerType).constant,
+            HIRTypeKind::Float => (this as &HIRFloatType).constant,
+            _ => None
+        }
+    }
+
     pub fn IsPointer(&this) -> bool { this.kind == HIRTypeKind::Pointer || this.kind == HIRTypeKind::Reference }
     pub fn IsNullPointer(&this) -> bool { this.kind == HIRTypeKind::Pointer && (this as &HIRPointerType)._null == true }
     pub fn IsReference(&this) -> bool { this.kind == HIRTypeKind::Reference }
@@ -850,7 +860,7 @@ pub class HIRType: Equatable {
     pub fn operator==(&this, other: &HIRType) -> bool {
         if SameObject(this, other) { return true; }
         if this.IsPointer() && other.IsPointer() { return this.Pointee() == other.Pointee(); }
-        if this.kind != other.kind { return false; }
+        if this.kind != other.kind || !this.HasSameConstant(other) { return false; }
 
         match this.kind {
             HIRTypeKind::Inferred => SameObject((this as &HIRInferredType).generic, (other as &HIRInferredType).generic),
@@ -868,6 +878,14 @@ pub class HIRType: Equatable {
             HIRTypeKind::Enumeration => SameObject((this as &HIREnumerationType).declaration, (other as &HIREnumerationType).declaration),
             HIRTypeKind::Variant => SameObject((this as &HIRVariantType).declaration, (other as &HIRVariantType).declaration),
             _ => true
+        }
+    }
+
+    fn HasSameConstant(&this, other: &HIRType) -> bool {
+        match (this.Constant(), other.Constant()) {
+            (Some(left), Some(right)) => left.key == right.key,
+            (None, None) => true,
+            _ => false
         }
     }
 
@@ -987,18 +1005,30 @@ class HIRCharacterType: HIRType {
     }
 }
 
+pub class HIRConstant {
+    pub expression: &ASTExpression,
+    pub key: String;
+
+    HIRConstant(&mut this, expression: &ASTExpression, key: String) {
+        (this.expression, this.key) = (expression, key);
+    }
+}
+
 pub class HIRIntegerType: HIRType {
     pub width: u32,
     pub signed: bool,
     pub literal: bool,
-    pub native: bool;
+    pub native: bool,
+    pub constant: Option<&HIRConstant> = None;
 
     HIRIntegerType(&mut this, width: u32, signed: bool, literal: bool, native: bool): HIRType(HIRTypeKind::Integer) {
         (this.width, this.signed, this.literal, this.native) = (width, signed, literal, native);
     }
 
     pub override fn ToString(&this) -> String {
-        if !this.literal {
+        if let Some(constant) = this.constant {
+            constant.expression.ToString()
+        } else if !this.literal {
             if !this.native {
                 (if this.signed { 'i' } else { 'u' }) + String::FromInteger(this.width as HostUnsigned)
             } else {
@@ -1012,14 +1042,17 @@ pub class HIRIntegerType: HIRType {
 
 pub class HIRFloatType: HIRType {
     pub width: u32,
-    pub literal: bool;
+    pub literal: bool,
+    pub constant: Option<&HIRConstant> = None;
 
     HIRFloatType(&mut this, width: u32, literal: bool): HIRType(HIRTypeKind::Float) {
         (this.width, this.literal) = (width, literal);
     }
 
     pub override fn ToString(&this) -> String {
-        if !this.literal {
+        if let Some(constant) = this.constant {
+            constant.expression.ToString()
+        } else if !this.literal {
             'f' + String::FromInteger(this.width as HostUnsigned)
         } else {
             "<float literal>".ToString()
@@ -1405,9 +1438,12 @@ pub class HIRTuplePattern: HIRPattern {
     }
 }
 
+pub const INLINE_TEXT_LENGTH: usize = 16;
+
 pub class HIRArrayPattern: HIRPattern {
     pub patterns: Vector<&HIRPattern>,
-    pub _type: &HIRType;
+    pub _type: &HIRType,
+    pub text = Option<String>::None;
 
     HIRArrayPattern(&mut this, patterns: Vector<&HIRPattern>, _type: &HIRType): HIRPattern(HIRPatternKind::Array) {
         (this.patterns, this._type) = (patterns, _type);
@@ -1529,7 +1565,7 @@ pub enum HIRExpressionKind: u8 {
     BindingReference, DeclarationReference,
     Assignment, Unary, Binary, Call, Cast,
     IndexAccess, TupleAccess, FieldAccess, MemberAccess, TagAccess, SliceAccess, Slice, Subslice,
-    New, Delete, Constructor, Destructor, VTable,
+    Constructor, Destructor, VTable,
     Intrinsic, Deferred,
     Block, If, While, Loop, For, Match, Return, Break, Continue
 }
@@ -1574,7 +1610,7 @@ pub class HIRExpression {
                     HIRBinaryKind::Multiply | HIRBinaryKind::Divide | HIRBinaryKind::Modulo => 120
                 }
             },
-            HIRExpressionKind::Unary | HIRExpressionKind::New | HIRExpressionKind::Delete => 130,
+            HIRExpressionKind::Unary => 130,
             HIRExpressionKind::Cast => 140,
             HIRExpressionKind::Call | HIRExpressionKind::Constructor | HIRExpressionKind::Destructor | HIRExpressionKind::IndexAccess | HIRExpressionKind::TupleAccess | HIRExpressionKind::FieldAccess | HIRExpressionKind::MemberAccess | HIRExpressionKind::TagAccess | HIRExpressionKind::SliceAccess | HIRExpressionKind::Subslice => 150,
             _ => 160
@@ -2172,36 +2208,6 @@ pub class HIRSubsliceExpression: HIRExpression {
     }
 }
 
-pub class HIRNewExpression: HIRExpression {
-    pub _type: &HIRType,
-    pub size: Option<&HIRExpression>,
-    pub initialized: bool,
-    pub callee: Option<&HIRExpression>,
-    pub arguments: Vector<&HIRExpression>,
-    pub location: &HIRExpression;
-
-    HIRNewExpression(&mut this, _type: &HIRType, size: Option<&HIRExpression>, initialized: bool, callee: Option<&HIRExpression>, arguments: Vector<&HIRExpression>, location: &HIRExpression, result_type: &HIRType): HIRExpression(HIRExpressionKind::New, result_type) {
-        (this._type, this.size, this.initialized, this.callee, this.arguments, this.location) = (_type, size, initialized, callee, arguments, location);
-    }
-
-    pub override fn ToString(&this) -> String {
-        let mut result = "new " + this._type.ToString();
-
-        if let Some(size) = this.size {
-            result += '[' + size.ToString() + ']';
-        } else if this.initialized {
-            result += '(';
-
-            for i in 0..this.arguments.Length() {
-                if i != 0 { result += ", "; }
-                result += this.arguments[i].ToString();
-            } result += ')';
-        }
-
-        result
-    }
-}
-
 pub class HIRVTableExpression: HIRExpression {
     pub instance: &HIRExpression,
     pub _class: &HIRType;
@@ -2212,29 +2218,6 @@ pub class HIRVTableExpression: HIRExpression {
 
     pub override fn ToString(&this) -> String {
         "vtable " + this.instance.ToString() + " = " + this._class.ToString()
-    }
-}
-
-pub class HIRDeleteExpression: HIRExpression {
-    pub value: &HIRExpression,
-    pub array: bool,
-    pub callee: Option<&HIRExpression>,
-    pub arguments: Vector<&HIRExpression>;
-
-    HIRDeleteExpression(&mut this, value: &HIRExpression, array: bool, callee: Option<&HIRExpression>, arguments: Vector<&HIRExpression>, _type: &HIRType): HIRExpression(HIRExpressionKind::Delete, _type) {
-        (this.value, this.array, this.callee, this.arguments) = (value, array, callee, arguments);
-    }
-
-    pub override fn ToString(&this) -> String {
-        let mut result = "delete ".ToString();
-
-        if this.Precedence() > this.value.Precedence() {
-            result += '(' + this.value.ToString() + ')';
-        } else {
-            result += this.value.ToString();
-        }
-
-        result
     }
 }
 
@@ -2568,6 +2551,28 @@ pub class HIRPatternChecker {
         }
 
         _type
+    }
+
+    fn Text(&this, pattern: &HIRPattern) -> Option<&String> {
+        let head = this.Normalize(pattern)?;
+        if head.kind == HIRPatternKind::Array { (head as &HIRArrayPattern).text.AsRef() } else { None }
+    }
+
+    fn IsTexts(&this, rows: &Vector<Vector<&HIRPattern>>) -> bool {
+        rows.Iter().All(|row| this.Normalize(row[0]).IsNone() || this.Text(row[0]).IsSome())
+    }
+
+    fn SpecializeText(&this, rows: &Vector<Vector<&HIRPattern>>, text: &String) -> Vector<Vector<&HIRPattern>> {
+        let mut specialized = Vector<Vector<&HIRPattern>>();
+
+        for row in rows {
+            if let Some(other) = this.Text(row[0]) { if other != text { continue; } }
+            let mut rest = Vector<&HIRPattern>();
+            for i in 1..row.Length() { rest.PushBack(row[i]); }
+            specialized.PushBack(rest);
+        }
+
+        specialized
     }
 
     fn MemberKey(&this, member: &HIREnumerationMember) -> String {
@@ -3014,6 +3019,13 @@ pub class HIRPatternChecker {
             return this.UsefulRange(&expanded, vector, types, _type);
         }
 
+        if _type.IsArray() && this.IsTexts(&expanded) && (head.IsNone() || this.Text(vector[0]).IsSome()) {
+            let mut rest = Vector<&HIRPattern>();
+            for i in 1..vector.Length() { rest.PushBack(vector[i]); }
+            let remaining = if let Some(text) = this.Text(vector[0]) { this.SpecializeText(&expanded, text) } else { this.Default(&expanded) };
+            return this.Useful(&remaining, &rest, this.Tail(types));
+        }
+
         if let Some(head) = head {
             let key = this.Key(head);
             let mut field_types = this.FieldTypes(_type, &key);
@@ -3059,6 +3071,14 @@ pub class HIRPatternChecker {
 
         if this.IsRange(_type) {
             return this.MissingRange(&expanded, types, _type, witness);
+        }
+
+        if _type.IsArray() && this.IsTexts(&expanded) {
+            let mut inner = Vector<String>();
+            if !this.Missing(this.Default(&expanded), this.Tail(types), &mut inner) { return false; }
+            witness.PushBack('_'.ToString());
+            for value in inner { witness.PushBack(value.Copy()); }
+            return true;
         }
 
         let heads = this.Heads(&expanded);
@@ -3541,6 +3561,7 @@ pub class HIRFunctionDeclaration: HIRLinkableDeclaration {
     pub referenced = false,
     pub deferred = false,
     pub shared = false,
+    pub foreign = false,
     pub instantiated = false,
     pub first_call: Option<&ASTNode> = None,
     pub first_caller: Option<&HIRFunctionDeclaration> = None,
@@ -4069,6 +4090,20 @@ pub class HIRContext {
 
     pub fn FloatLiteralType(&mut this) -> &mut HIRFloatType {
         this.New<HIRFloatType>(64u32, true)
+    }
+
+    pub fn ConstantType(&mut this, _type: &HIRType, expression: &ASTExpression, key: String) -> &HIRType {
+        let constant = this.New<HIRConstant>(expression, key);
+
+        if _type.IsInteger() {
+            let integer = this.IntegerLiteralType();
+            integer.constant = Some(constant);
+            integer
+        } else {
+            let float = this.FloatLiteralType();
+            float.constant = Some(constant);
+            float
+        }
     }
 
     pub fn PointerType(&mut this, pointee: &HIRType, mutable: bool) -> &mut HIRPointerType {
@@ -4713,14 +4748,6 @@ pub class HIRBuilder {
     pub fn Subslice(&mut this, instance: &HIRExpression, start: &HIRExpression, end: &HIRExpression, location: &HIRExpression) -> &mut HIRSubsliceExpression {
         let _type: &HIRType = if instance._type.IsText() { this.context.TextType() } else { instance._type };
         this.context.New<HIRSubsliceExpression>(instance, start, end, location, _type)
-    }
-
-    pub fn New(&mut this, _type: &HIRType, size: Option<&HIRExpression>, initialized: bool, callee: Option<&HIRExpression>, arguments: Vector<&HIRExpression>, location: &HIRExpression) -> &mut HIRNewExpression {
-        this.context.New<HIRNewExpression>(_type, size, initialized, callee, arguments, location, this.context.PointerType(_type, true))
-    }
-
-    pub fn Delete(&mut this, value: &HIRExpression, array: bool, callee: Option<&HIRExpression>, arguments: Vector<&HIRExpression>) -> &mut HIRDeleteExpression {
-        this.context.New<HIRDeleteExpression>(value, array, callee, arguments, this.context.UnitType())
     }
 
     pub fn Constructor(&mut this, callee: &HIRExpression, arguments: Vector<&HIRExpression>, _type: &HIRType) -> &mut HIRConstructorExpression {

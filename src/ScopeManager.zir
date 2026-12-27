@@ -16,7 +16,7 @@
 
 use std::arena::Arena;
 use std::map::Map;
-use std::sys::SameObject;
+use std::ptr::SameObject;
 use src::AST::*;
 use src::Generic::{GenericDeclaration, GenericInstance};
 use src::HIR::*;
@@ -43,6 +43,15 @@ class LookupState {
         if module.visited == this.query { return false; }
         module.visited = this.query;
         true
+    }
+}
+
+pub class GenericVariant {
+    pub generic: &GenericDeclaration,
+    pub member: String;
+
+    GenericVariant(&mut this, generic: &GenericDeclaration, member: &String) {
+        (this.generic, this.member) = (generic, member.Copy());
     }
 }
 
@@ -261,16 +270,16 @@ pub class ScopeManager {
         result
     }
 
-    fn ExportedMember(&this, module: &mut Module, name: &String) -> Option<&GenericDeclaration> {
+    fn ExportedMember(&this, module: &mut Module, name: &String) -> Option<GenericVariant> {
         let previous = this.state.Begin();
         let result = this.MemberIn(module, name);
         this.state.query = previous;
         result
     }
 
-    fn MemberIn(&this, module: &mut Module, name: &String) -> Option<&GenericDeclaration> {
+    fn MemberIn(&this, module: &mut Module, name: &String) -> Option<GenericVariant> {
         if !this.state.Visit(module) { return None; }
-        let mut found: Option<&GenericDeclaration> = None;
+        let mut found: Option<GenericVariant> = None;
 
         for import in module.scope.Unwrap().imports {
             if !import.public || !import.Brings(name) { continue; }
@@ -281,28 +290,28 @@ pub class ScopeManager {
         found
     }
 
-    fn ImportedMember(&this, import: &mut Import, name: &String) -> Option<&GenericDeclaration> {
+    fn ImportedMember(&this, import: &mut Import, name: &String) -> Option<GenericVariant> {
         if import.NamesModule() { return None; }
         let member = if import.glob { name } else { import.path.Back().Unwrap() };
-        let mut found: Option<&GenericDeclaration> = None;
+        let mut found: Option<GenericVariant> = None;
 
         if import.path.Empty() || (import.path.Length() == 1 && !import.glob) {
             if let Some(module) = import.module { found = if import.glob { this.MemberIn(module, member) } else { this.ExportedMember(module, member) }; }
         } else if let Some(generic) = this.OwnerGeneric(import) {
-            for candidate in (generic.declaration as &ASTVariantDeclaration).members { if candidate.name == member { found = Some(generic); } }
+            for candidate in (generic.declaration as &ASTVariantDeclaration).members { if candidate.name == member { found = Some(GenericVariant(generic, member)); } }
         }
 
         if found.IsSome() { import.used = true; }
         found
     }
 
-    pub fn GenericMember(&this, name: &String, span: SourceSpan) -> Option<&GenericDeclaration> {
+    pub fn GenericMember(&this, name: &String, span: SourceSpan) -> Option<GenericVariant> {
         let mut cursor: Option<&Scope> = Some(this.current);
 
         while let Some(current) = cursor {
             let scope = this.Located(current, span);
             let previous = this.state.Begin();
-            let mut found: Option<&GenericDeclaration> = None;
+            let mut found: Option<GenericVariant> = None;
 
             for glob in [false, true] {
                 for import in scope.imports {
@@ -415,6 +424,16 @@ pub class ScopeManager {
         !SameObject(scope, this.ScopeOf(span)) && !module.exported.Contains(name)
     }
 
+    fn Use(&this, symbol: &Symbol, name: &String, path: &ASTPath) {
+        if symbol.IsFunction() || symbol.IsMember() { return; }
+        if let Some(node) = symbol.node { HIRLowerer::Get().CheckDeprecated(node, "'" + name + "'", path.span); }
+    }
+
+    fn Use(&this, symbols: Vector<&Symbol>, path: &ASTPath) -> Vector<&Symbol> {
+        for symbol in symbols { this.Use(symbol, &path.segments.Back().Unwrap().name, path); }
+        symbols
+    }
+
     pub fn ResolveProtocol(&this, path: &ASTPath) -> Option<&mut HIRProtocol> {
         let mut symbols = Vector<&Symbol>();
         if !path.segments.Back().Unwrap().types.Empty() { return None; }
@@ -425,7 +444,12 @@ pub class ScopeManager {
             symbols = this.Visible(scope, &path.segments.Back().Unwrap().name, path.span);
         }
 
-        for symbol in symbols { if symbol.kind == SymbolKind::Protocol { return symbol._protocol; } }
+        for symbol in symbols {
+            if symbol.kind != SymbolKind::Protocol { continue; }
+            this.Use(symbol, &path.segments.Back().Unwrap().name, path);
+            return symbol._protocol;
+        }
+
         None
     }
 
@@ -443,6 +467,7 @@ pub class ScopeManager {
                 if symbol.kind != SymbolKind::Generic { continue; }
                 let generic = symbol.generic.Unwrap();
                 if generic.declaration.kind == ASTDeclarationKind::Function { continue; }
+                this.Use(symbol, &segment.name, path);
                 let instance = generic.Instantiate(&types, Some(path))?;
                 HIRLowerer::Get().CompleteInstance(instance);
                 return Some(instance.scope?);
@@ -459,6 +484,7 @@ pub class ScopeManager {
 
             for symbol in this.Visible(scope, &segment.name, path.span) {
                 if symbol.kind != SymbolKind::Type { continue; }
+                this.Use(symbol, &segment.name, path);
 
                 if let Some(_type) = symbol._type {
                     if segment.name != "This" { HIRLowerer::Get().CompleteType(_type); }
@@ -492,6 +518,7 @@ pub class ScopeManager {
             if !types.Empty() {
                 if symbol.kind != SymbolKind::Generic { continue; }
                 let generic = symbol.generic.Unwrap();
+                this.Use(symbol, &segment.name, path);
 
                 if generic.HasPack() {
                     symbols.PushBack(symbol);
@@ -626,12 +653,12 @@ pub class ScopeManager {
             while let Some(scope) = cursor {
                 let current = this.Enclosing(scope, &mut level);
                 let symbols = this.LookupSymbol(this.Located(current, path.span), path.segments.Back().Unwrap(), path);
-                if !symbols.Empty() { return symbols; }
+                if !symbols.Empty() { return this.Use(symbols, path); }
                 cursor = current.Parent();
             }
         } else {
             let symbols = this.Applied(this.MemberSymbols(path), path.segments.Back().Unwrap(), path);
-            if !symbols.Empty() { return symbols; }
+            if !symbols.Empty() { return this.Use(symbols, path); }
         }
 
         if !test { this.ReportMissing(path); }
@@ -712,10 +739,23 @@ pub class ScopeManager {
         if missing { "'" + name + "' has no member '" + member + "'." } else { String() }
     }
 
+    fn CheckImportedMembers(&this, import: &mut Import) {
+        if import.optional || import.path.Empty() || (import.path.Length() == 1 && !import.glob) { return; }
+
+        for symbol in this.OwnerSymbols(import) {
+            if let Some(node) = symbol.node { HIRLowerer::Get().CheckDeprecated(node, "'" + import.path[0] + "'", import.parent); }
+        }
+    }
+
     pub fn ReportImport(&this, import: &mut Import) {
         if import.reported { return; }
         let error = this.ImportError(import);
-        if error.Empty() { return; }
+
+        if error.Empty() {
+            this.CheckImportedMembers(import);
+            return;
+        }
+
         import.reported = true;
         Logger::Log(&error, import.span, LogSeverity::Error);
     }
@@ -802,7 +842,7 @@ pub class ScopeManager {
                     }
                 }
 
-                if !symbols.Empty() { return symbols; }
+                if !symbols.Empty() { return this.Use(symbols, path); }
                 cursor = current.Parent();
             }
         } else {
@@ -815,7 +855,7 @@ pub class ScopeManager {
                     }
                 }
 
-                if !symbols.Empty() { return symbols; }
+                if !symbols.Empty() { return this.Use(symbols, path); }
             }
         }
 
@@ -889,7 +929,7 @@ pub class ScopeManager {
                         let start = if fixed < values.Length() { fixed } else { values.Length() };
 
                         for i in start..values.Length() {
-                            let Some(_type) = HIRLowerer::Get().PackType(values[i], true) else {
+                            let Some(_type) = HIRLowerer::Get().PackType(values[i]) else {
                                 HIRLowerer::Get().inference_failed = true;
                                 return result;
                             };

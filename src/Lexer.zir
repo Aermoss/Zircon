@@ -14,9 +14,22 @@
  * limitations under the License.
  */
 
-use src::Logger::{LogSeverity, Logger};
 use src::Source::{SourceFile, SourceSpan, Sources};
 use src::Token::{StringToDirective, StringToKeyword, Token, TokenType};
+
+pub class LexerError: Copyable {
+    pub message: String,
+    pub span: SourceSpan,
+    pub unterminated: bool;
+
+    LexerError(&mut this, message: String, span: SourceSpan, unterminated: bool) {
+        (this.message, this.span, this.unterminated) = (message, span, unterminated);
+    }
+
+    pub fn Copy(&this) -> LexerError {
+        LexerError(this.message.Copy(), this.span, this.unterminated)
+    }
+}
 
 pub class Lexer {
     file: Option<&SourceFile> = None,
@@ -24,7 +37,9 @@ pub class Lexer {
     length: usize = 0,
     index: usize = 0,
     preprocessor = false,
-    assembly = false;
+    assembly = false,
+    assembly_states = Vector<bool>(),
+    pub errors = Vector<LexerError>();
 
     fn IsAlpha(&this, character: u8) -> bool {
         character.IsAsciiLetter() || character == b'_'
@@ -51,6 +66,10 @@ pub class Lexer {
 
     fn Span(&this) -> SourceSpan {
         SourceSpan { file: this.file_id, start: this.index as u32, end: this.index as u32 }
+    }
+
+    fn Report(&mut this, message: &str, span: SourceSpan, unterminated: bool) {
+        this.errors.PushBack(LexerError(message.ToString(), span, unterminated));
     }
 
     fn Open(&mut this, file: u32) {
@@ -110,7 +129,7 @@ pub class Lexer {
                     } this.Advance(1);
                 }
 
-                Logger::Log("Unterminated block comment.", span, LogSeverity::Error);
+                this.Report("Unterminated block comment.", span, true);
                 return true;
             }
         }
@@ -170,7 +189,7 @@ pub class Lexer {
         }
 
         if report {
-            Logger::Log("Unterminated raw string literal.", span, LogSeverity::Error);
+            this.Report("Unterminated raw string literal.", span, true);
         }
 
         value
@@ -215,7 +234,7 @@ pub class Lexer {
                                 this.Advance(1);
                             }
 
-                            if report && digits.Empty() { Logger::Log("Invalid hexadecimal escape sequence.", span, LogSeverity::Error); }
+                            if report && digits.Empty() { this.Report("Invalid hexadecimal escape sequence.", span, false); }
 
                             if !digits.Empty() {
                                 value.PushByte(digits.ToUnsignedInteger(16).Unwrap() as u8);
@@ -244,7 +263,7 @@ pub class Lexer {
                             if let Some(character) = character {
                                 value += character;
                             } else {
-                                if report { Logger::Log("Invalid Unicode escape sequence, expected '\\u{...}' with 1 to 6 hexadecimal digits of a valid code point.", span, LogSeverity::Error); }
+                                if report { this.Report("Invalid Unicode escape sequence, expected '\\u{...}' with 1 to 6 hexadecimal digits of a valid code point.", span, false); }
                                 if this.CurrentChar() != b'}' { this.index -= 1; }
                             }
                         },
@@ -253,7 +272,7 @@ pub class Lexer {
                                 let mut message = "Unknown escape sequence '\\".ToString();
                                 message.PushByte(escaped);
                                 message += "'.";
-                                Logger::Log(&message, span, LogSeverity::Error);
+                                this.Report(&message, span, false);
                             }
 
                             this.index -= 1;
@@ -267,8 +286,8 @@ pub class Lexer {
                             }
 
                             let code = digits.ToUnsignedInteger(8).UnwrapOr(0);
-                            if report && digits.Empty() { Logger::Log("Invalid octal escape sequence.", span, LogSeverity::Error); }
-                            if report && code > 0xFF { Logger::Log("Octal escape sequence '\\" + digits + "' does not fit in a byte.", span, LogSeverity::Error); }
+                            if report && digits.Empty() { this.Report("Invalid octal escape sequence.", span, false); }
+                            if report && code > 0xFF { this.Report("Octal escape sequence '\\" + digits + "' does not fit in a byte.", span, false); }
                             if !digits.Empty() { value.PushByte(code as u8); }
 
                             this.index -= 1;
@@ -284,7 +303,7 @@ pub class Lexer {
         if this.CurrentChar() == quote_char {
             this.Advance(1);
         } else if report {
-            Logger::Log("Unterminated string literal.", span, LogSeverity::Error);
+            this.Report("Unterminated string literal.", span, true);
         }
 
         value
@@ -299,7 +318,7 @@ pub class Lexer {
         token
     }
 
-    fn CheckByteString(&this, start: usize) {
+    fn CheckByteString(&mut this, start: usize) {
         let text = this.file.Unwrap().text[start..this.index];
         let raw = text[1] == b'r';
         let mut i: usize = 0;
@@ -309,7 +328,7 @@ pub class Lexer {
 
             if unicode || !text[i].IsAscii() {
                 let span = SourceSpan { file: this.file_id, start: (start + i) as u32, end: (start + i + 1) as u32 };
-                Logger::Log("A byte string can only hold ASCII characters and bytes such as '\\xFF'; write other text as '\"...\".AsBytes()'.", span, LogSeverity::Error);
+                this.Report("A byte string can only hold ASCII characters and bytes such as '\\xFF'; write other text as '\"...\".AsBytes()'.", span, false);
                 return;
             }
 
@@ -449,6 +468,7 @@ pub class Lexer {
 
         if this.preprocessor {
             token._type = StringToDirective(&text);
+            this.TrackAssembly(token._type);
         } else {
             token._type = StringToKeyword(&text);
 
@@ -643,9 +663,10 @@ pub class Lexer {
             },
             b';' => {
                 if this.assembly {
-                    Logger::Log("Expected an assembly block before the semicolon.", &token, LogSeverity::Error);
+                    this.Report("Expected an assembly block before the semicolon.", token.span, false);
                 }
 
+                this.assembly = false;
                 token._type = TokenType::Semicolon;
                 this.Advance(1);
             },
@@ -684,12 +705,37 @@ pub class Lexer {
                 this.Advance(1);
             },
             _ => {
-                Logger::Log("Invalid symbol '" + (current as char) + "'.", &token, LogSeverity::Error);
+                this.Report("Invalid symbol '" + (current as char) + "'.", token.span, false);
                 this.Advance(1);
             }
         }
 
         token
+    }
+
+    fn IsDirective(&this) -> bool {
+        if this.CurrentChar() != b'#' || this.PeekChar(1) != b'[' { return false; }
+        let mut offset: usize = 2;
+        while this.PeekChar(offset) == b' ' { offset += 1; }
+        let mut name = String();
+
+        while this.IsAlphaNum(this.PeekChar(offset)) {
+            name.PushByte(this.PeekChar(offset));
+            offset += 1;
+        }
+
+        let _type = StringToDirective(&name);
+        _type != TokenType::Unknown && _type != TokenType::True && _type != TokenType::False
+    }
+
+    fn TrackAssembly(&mut this, directive: TokenType) {
+        if directive == TokenType::If {
+            this.assembly_states.PushBack(this.assembly);
+        } else if directive == TokenType::Elif || directive == TokenType::Else {
+            if let Some(state) = this.assembly_states.Back() { this.assembly = *state; }
+        } else if directive == TokenType::Endif {
+            this.assembly_states.PopBack();
+        }
     }
 
     fn ScanAssembly(&mut this, report: bool) -> String {
@@ -705,6 +751,10 @@ pub class Lexer {
                 if this.PeekChar(1) == b'\n' {
                     this.Advance(1);
                 } character = b'\n';
+            }
+
+            if report && state && this.IsDirective() {
+                this.Report("Directives cannot be used inside an assembly block; put '#[if]' around the whole block.", this.Span(), false);
             }
 
             if character == b'{' {
@@ -732,7 +782,7 @@ pub class Lexer {
         }
 
         if report && indent > 0 {
-            Logger::Log("Unterminated assembly block.", span, LogSeverity::Error);
+            this.Report("Unterminated assembly block.", span, true);
         }
 
         this.Advance(1);

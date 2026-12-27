@@ -15,8 +15,9 @@
  */
 
 use std::map::Map;
+use std::ptr::SameObject;
 use std::set::Set;
-use std::sys::{HostSigned, HostUnsigned, SameObject};
+use std::sys::{HostSigned, HostUnsigned};
 use src::ABI::{ABIClassifier, ABIFunction, ABIPassMode, ABIValue};
 use src::AST::ASTNode;
 use src::HIR::*;
@@ -69,7 +70,7 @@ pub class MIRLowerer {
         this.builder = MIRBuilder(&mut this.context, this.module.Unwrap());
     }
 
-    pub fn Lower(&mut this, module: &HIRModule) -> Option<&MIRModule> {
+    pub fn Lower(&mut this, module: &HIRModule) -> Option<&mut MIRModule> {
         this.module = Some(this.context.New<MIRModule>());
         this.builder = MIRBuilder(&mut this.context, this.module.Unwrap());
         this.LowerModule(module);
@@ -245,6 +246,19 @@ pub class MIRLowerer {
         }
     }
 
+    fn IsLibrary(&this, declaration: &HIRTypedDeclaration) -> bool {
+        declaration.module.IsSome() && declaration.module.Unwrap().library
+    }
+
+    fn IsExported(&this, function: &HIRFunctionDeclaration) -> bool {
+        if function.abi != HIRDeclarationABI::Native || function.no_mangle {
+            return !this.IsLibrary(function) || function.name == "main" || function.name == "_start";
+        }
+
+        if function.instance.IsSome() || !this.namespaces.Empty() || !ModuleSegments(function).Empty() { return false; }
+        function.public || function.foreign || function.name == "Main"
+    }
+
     fn SetOwner(&this, lowered: &mut MIRLinkableDeclaration, declaration: &HIRTypedDeclaration, shared: bool) {
         lowered.shared = shared;
         let Some(module) = declaration.module else { return; };
@@ -297,6 +311,7 @@ pub class MIRLowerer {
         if let Some(node) = _static.initializer {
             let Some(initializer) = this.LowerConstantExpression(node) else { return; };
             declaration.initializer = Some(initializer);
+            declaration.exported = _static.linkage == HIRDeclarationLinkage::External && !this.IsLibrary(_static);
         } else if _static.linkage != HIRDeclarationLinkage::External {
             declaration.initializer = Some(this.ZeroConstant(_static._type, _static._type));
         }
@@ -450,6 +465,7 @@ pub class MIRLowerer {
         if function.linkage == HIRDeclarationLinkage::External {
             if let Some(existing) = this.linked.Lookup(&name) {
                 if function.body.IsNone() || this.bodiless.Remove(&name) {
+                    if function.body.IsSome() { (existing as &mut MIRFunctionDeclaration).exported = this.IsExported(function); }
                     this.declarations[function] = existing;
                     return;
                 }
@@ -484,8 +500,10 @@ pub class MIRLowerer {
         let declaration = this.builder.BuildFunction(name, _parameters, _return, this.LowerLinkage(function.linkage), function._type.IsVariadic());
         declaration.return_attributes.extension = abi._return.extension;
         let implicit = function.node.IsNone() || function.instantiated || function.shared || function.instance.IsSome();
+        if let Some(node) = function.node { declaration.inline = node.inline; }
         this.SetOwner(declaration, function, implicit || this.shared_owner);
         declaration.mangled = function.abi == HIRDeclarationABI::Native && !function.no_mangle;
+        declaration.exported = function.body.IsSome() && this.IsExported(function);
         this.declarations[function] = declaration;
 
         if function.linkage == HIRDeclarationLinkage::External {
@@ -1706,9 +1724,7 @@ pub class MIRLowerer {
                     }
 
                     if this.declarations.Contains(&(declaration as *HIRDeclaration)) {
-                        let lowered = this.declarations[declaration];
-                        if lowered.kind == MIRDeclarationKind::Constant { (lowered as &mut MIRConstantDeclaration).referenced = true; }
-                        return Some(this.builder.ReferenceDeclaration(lowered));
+                        return Some(this.builder.ReferenceDeclaration(this.declarations[declaration]));
                     } else if declaration.kind == HIRDeclarationKind::Parameter && ((declaration as &HIRParameterDeclaration).addressable || this.IsAggregate((declaration as &HIRParameterDeclaration)._type)) {
                         return this.parameters.Lookup(&(declaration as *HIRDeclaration));
                     }
@@ -1830,8 +1846,6 @@ pub class MIRLowerer {
             HIRExpressionKind::Call if !this.IsAggregate(expression._type) => this.LowerCallExpression(expression as &HIRCallExpression, None),
             HIRExpressionKind::Destructor => this.LowerDestructorExpression(expression as &HIRDestructorExpression),
             HIRExpressionKind::VTable => this.LowerVTableExpression(expression as &HIRVTableExpression),
-            HIRExpressionKind::New => this.LowerNewExpression(expression as &HIRNewExpression),
-            HIRExpressionKind::Delete => this.LowerDeleteExpression(expression as &HIRDeleteExpression),
             HIRExpressionKind::Cast if (expression as &HIRCastExpression).mode != HIRCastMode::Optional => this.LowerCastExpression(expression as &HIRCastExpression),
             HIRExpressionKind::SliceAccess => this.LowerSliceAccessExpression(expression as &HIRSliceAccessExpression),
             HIRExpressionKind::Unary if (expression as &HIRUnaryExpression).kind != HIRUnaryKind::Dereference => this.LowerUnaryExpression(expression as &HIRUnaryExpression),
@@ -2286,158 +2300,6 @@ pub class MIRLowerer {
         let function = this.builder.BuildFunction(name.Copy(), parameters, _return, MIRDeclarationLinkage::External, false);
         this.runtime_functions[&name] = function;
         function
-    }
-
-    fn ArrayCookieSize(&mut this, element: &HIRType) -> HostUnsigned {
-        let (pointer_size, alignment) = (this.target_info.pointer_size as HostUnsigned, element.Alignment() as HostUnsigned);
-        if alignment > pointer_size { alignment } else { pointer_size }
-    }
-
-    fn LargestSize(&this) -> HostUnsigned {
-        if this.target_info.pointer_size == 8 { !(0 as HostUnsigned) } else { 0xFFFFFFFF }
-    }
-
-    fn LowerMemoryCheck(&mut this, memory: &MIRValue, location: &HIRExpression) {
-        let failed = this.builder.BuildBinary("new.failed".ToString(), MIRBinaryKind::ICmpEq, memory, this.builder.ConstantNull(memory._type), this.context.IntegerType(1));
-        this.LowerBoundsCheck(failed, "__zircon_memory_panic".ToString(), Vector<&MIRValue>(), Some(location));
-    }
-
-    fn LowerNewExpression(&mut this, _new: &HIRNewExpression) -> Option<&MIRValue> {
-        let mut parameters = Vector<&MIRType>();
-        let size_type = this.context.IntegerType(this.target_info.pointer_size as u32 * 8);
-        parameters.PushBack(size_type);
-        let malloc = this.LowerRuntimeFunction("malloc".ToString(), &parameters, this.context.PointerType(this.context.VoidType()));
-        let mut allocation_size: &MIRValue = this.builder.ConstantInteger(_new._type.Size() as HostUnsigned, size_type);
-        let callee = this.builder.ReferenceDeclaration(malloc);
-
-        if let Some(count) = _new.size {
-            let size = this.LowerExpression(count)?;
-            let element_size = _new._type.Size() as HostUnsigned;
-            let cookie_size = this.ArrayCookieSize(_new._type);
-
-            if element_size != 0 {
-                let largest = this.builder.ConstantInteger((this.LargestSize() - cookie_size) / element_size, size_type);
-                let failed = this.builder.BuildBinary("new.check".ToString(), MIRBinaryKind::ICmpUgt, size, largest, this.context.IntegerType(1));
-                this.LowerBoundsCheck(failed, "__zircon_memory_panic".ToString(), Vector<&MIRValue>(), Some(_new.location));
-            }
-
-            allocation_size = this.builder.BuildBinary("new.size".ToString(), MIRBinaryKind::Mul, size, allocation_size, size_type);
-
-            let mut arguments = Vector<&MIRValue>();
-            arguments.PushBack(this.builder.BuildBinary("new.size".ToString(), MIRBinaryKind::Add, allocation_size, this.builder.ConstantInteger(cookie_size, size_type), size_type));
-            let memory = this.builder.BuildCall("new".ToString(), callee, arguments);
-            this.LowerMemoryCheck(memory, _new.location);
-            this.builder.BuildStore(size, this.builder.BuildCast("new.cast".ToString(), MIRCastKind::Bitcast, memory, this.context.PointerType(size_type)));
-            let bytes = this.builder.BuildCast("new.cast".ToString(), MIRCastKind::Bitcast, memory, this.context.PointerType(this.context.IntegerType(8)));
-            let elements = this.builder.BuildArrayGEP("new.gep".ToString(), bytes, this.builder.ConstantInteger(cookie_size, size_type));
-            let pointer = this.builder.BuildCast("new.cast".ToString(), MIRCastKind::Bitcast, elements, this.context.PointerType(this.LowerType(_new._type)));
-
-            if let Some(constructor) = _new.callee {
-                let alloca = this.builder.BuildAlloca("new.index".ToString(), size_type);
-                this.builder.BuildStore(this.builder.ConstantInteger(0, size_type), alloca);
-                let condition_block = this.builder.BuildBlock("new.cond".ToString());
-                let loop_block = this.builder.BuildBlock("new.loop".ToString());
-                let end_block = this.builder.BuildBlock("new.end".ToString());
-                this.builder.BuildBranch(condition_block);
-
-                this.builder.SetCurrentBlock(condition_block);
-                let index = this.builder.BuildLoad("new.index.load".ToString(), alloca);
-                let condition = this.builder.BuildBinary("new.lt".ToString(), MIRBinaryKind::ICmpUlt, index, size, this.context.IntegerType(1));
-                this.builder.BuildConditionalBranch(condition, loop_block, end_block);
-
-                this.builder.SetCurrentBlock(loop_block);
-                let mut arguments = Vector<&MIRValue>();
-                arguments.PushBack(this.builder.BuildArrayGEP("new.gep".ToString(), pointer, index));
-                let callee = this.LowerExpression(constructor)?;
-                this.builder.BuildCall("new.constructor".ToString(), callee, arguments);
-                this.builder.BuildStore(this.builder.BuildBinary("new.add".ToString(), MIRBinaryKind::Add, index, this.builder.ConstantInteger(1, size_type), size_type), alloca);
-                this.builder.BuildBranch(condition_block);
-                this.builder.SetCurrentBlock(end_block);
-            }
-
-            Some(pointer)
-        } else {
-            let mut arguments = Vector<&MIRValue>();
-            arguments.PushBack(allocation_size);
-            let memory = this.builder.BuildCall("new".ToString(), callee, arguments);
-            if _new._type.Size() != 0 { this.LowerMemoryCheck(memory, _new.location); }
-            let pointer = this.builder.BuildCast("new.cast".ToString(), MIRCastKind::Bitcast, memory, this.context.PointerType(this.LowerType(_new._type)));
-
-            if let Some(constructor) = _new.callee {
-                let callee = this.LowerExpression(constructor)?;
-                let mut arguments = Vector<&MIRValue>();
-                arguments.PushBack(pointer);
-                let mut types = constructor._type.Parameters().Copy();
-                types.RemoveAt(0);
-                arguments += this.LowerCallArguments(_new.arguments.Copy(), types);
-                this.builder.BuildCall("new.constructor".ToString(), callee, arguments);
-            } else if _new.initialized {
-                this.LowerExpressionTo(_new.arguments[0], pointer);
-            }
-
-            Some(pointer)
-        }
-    }
-
-    fn LowerDeleteExpression(&mut this, _delete: &HIRDeleteExpression) -> Option<&MIRValue> {
-        let pointer = this.LowerExpression(_delete.value)?;
-        let mut parameters = Vector<&MIRType>();
-        parameters.PushBack(this.context.PointerType(this.context.VoidType()));
-        let free = this.LowerRuntimeFunction("free".ToString(), &parameters, this.context.VoidType());
-        let callee = this.builder.ReferenceDeclaration(free);
-        let pointer_type = pointer._type as &MIRPointerType;
-        let mut raw_pointer = pointer;
-
-        if pointer_type.pointee.kind != MIRTypeKind::Integer || (pointer_type.pointee as &MIRIntegerType).width != 8 {
-            raw_pointer = this.builder.BuildCast("delete.cast".ToString(), MIRCastKind::Bitcast, pointer, this.context.PointerType(this.context.IntegerType(8)));
-        }
-
-        if _delete.array {
-            let size_type = this.context.IntegerType(this.target_info.pointer_size as u32 * 8);
-            let cookie_size = this.ArrayCookieSize(_delete.value._type.Pointee());
-            raw_pointer = this.builder.BuildArrayGEP("delete.gep".ToString(), raw_pointer, this.builder.ConstantInteger(-(cookie_size as HostSigned) as HostUnsigned, size_type));
-
-            if let Some(node) = _delete.callee {
-                let size = this.builder.BuildLoad("delete.size".ToString(), this.builder.BuildCast("delete.cast".ToString(), MIRCastKind::Bitcast, raw_pointer, this.context.PointerType(size_type)));
-
-                let alloca = this.builder.BuildAlloca("delete.index".ToString(), size_type);
-                this.builder.BuildStore(this.builder.ConstantInteger(0, size_type), alloca);
-                let condition_block = this.builder.BuildBlock("delete.cond".ToString());
-                let loop_block = this.builder.BuildBlock("delete.loop".ToString());
-                let end_block = this.builder.BuildBlock("delete.end".ToString());
-                this.builder.BuildBranch(condition_block);
-
-                this.builder.SetCurrentBlock(condition_block);
-                let index = this.builder.BuildLoad("delete.index.load".ToString(), alloca);
-                let condition = this.builder.BuildBinary("delete.lt".ToString(), MIRBinaryKind::ICmpUlt, index, size, this.context.IntegerType(1));
-                this.builder.BuildConditionalBranch(condition, loop_block, end_block);
-
-                this.builder.SetCurrentBlock(loop_block);
-                let callee = this.LowerExpression(node)?;
-                let mut arguments = Vector<&MIRValue>();
-                arguments.PushBack(this.builder.BuildArrayGEP("delete.gep".ToString(), pointer, index));
-                this.builder.BuildCall("delete.destructor".ToString(), callee, arguments);
-                this.builder.BuildStore(this.builder.BuildBinary("delete.add".ToString(), MIRBinaryKind::Add, index, this.builder.ConstantInteger(1, size_type), size_type), alloca);
-                this.builder.BuildBranch(condition_block);
-                this.builder.SetCurrentBlock(end_block);
-            }
-        } else if let Some(node) = _delete.callee {
-            let mut callee = this.LowerExpression(node)?;
-            let _type = _delete.value._type.Pointee();
-
-            if this.IsPolymorphic(_type) {
-                callee = this.LowerVirtualCallee(pointer, _type, 0, callee._type);
-            }
-
-            let mut arguments = Vector<&MIRValue>();
-            arguments.PushBack(pointer);
-            this.builder.BuildCall("delete.destructor".ToString(), callee, arguments);
-        }
-
-        let mut arguments = Vector<&MIRValue>();
-        arguments.PushBack(raw_pointer);
-        this.builder.BuildCall("delete".ToString(), callee, arguments);
-        Some(this.UnitConstant())
     }
 
     fn VPtrOffset(&this, _type: &HIRType) -> u32 {
@@ -3060,21 +2922,57 @@ pub class MIRLowerer {
         this.builder.BuildConditionalBranch(same, bytes_block, end_block);
         this.builder.SetCurrentBlock(bytes_block);
         let data = this.builder.BuildLoad("text.data".ToString(), this.builder.BuildStructGEP("text.data".ToString(), target, 0, this.context.PointerType(_type.fields[0])));
+        let equal = this.TestBytes(text, data, _type.fields[1]);
+        let compared_block = this.builder.GetCurrentBlock();
+        this.builder.BuildBranch(end_block);
+        this.builder.SetCurrentBlock(end_block);
+        let phi = this.builder.BuildPhi("text.result".ToString(), bool_type);
+        phi.AddIncoming(this.builder.ConstantInteger(0, bool_type), length_block);
+        phi.AddIncoming(equal, compared_block);
+        phi
+    }
+
+    fn TestBytes(&mut this, text: &String, data: &MIRValue, size_type: &MIRType) -> &MIRValue {
+        let (bool_type, byte_type) = (this.context.IntegerType(1), this.context.IntegerType(8));
+        if text.Length() > INLINE_TEXT_LENGTH { return this.TestLongBytes(text, data, size_type); }
         let mut equal: Option<&MIRValue> = None;
 
         for i in 0..text.Length() {
-            let place = this.builder.BuildArrayGEP("text.byte".ToString(), data, this.builder.ConstantInteger(i as HostUnsigned, _type.fields[1]));
+            let place = this.builder.BuildArrayGEP("text.byte".ToString(), data, this.builder.ConstantInteger(i as HostUnsigned, size_type));
             let byte = this.builder.BuildLoad("text.byte".ToString(), place);
             let test = this.builder.BuildBinary("text.byte.eq".ToString(), MIRBinaryKind::ICmpEq, byte, this.builder.ConstantInteger(text[i] as HostUnsigned, byte_type), bool_type);
             equal = Some(if let Some(previous) = equal { this.builder.BuildBinary("text.equal".ToString(), MIRBinaryKind::And, previous, test, bool_type) } else { test });
         }
 
-        this.builder.BuildBranch(end_block);
+        equal.UnwrapOr(this.builder.ConstantInteger(1, bool_type))
+    }
+
+    fn TestLongBytes(&mut this, text: &String, data: &MIRValue, size_type: &MIRType) -> &MIRValue {
+        let bool_type = this.context.IntegerType(1);
+        let expected = this.builder.BuildCast("text.expected".ToString(), MIRCastKind::Bitcast, this.builder.ReferenceDeclaration(this.StringStatic(text)), data._type);
+        let entry_block = this.builder.GetCurrentBlock();
+        let compare_block = this.builder.BuildBlock("text.compare".ToString());
+        let step_block = this.builder.BuildBlock("text.step".ToString());
+        let end_block = this.builder.BuildBlock("text.compared".ToString());
+        this.builder.BuildBranch(compare_block);
+
+        this.builder.SetCurrentBlock(compare_block);
+        let index = this.builder.BuildPhi("text.index".ToString(), size_type);
+        index.AddIncoming(this.builder.ConstantInteger(0, size_type), entry_block);
+        let left = this.builder.BuildLoad("text.left".ToString(), this.builder.BuildArrayGEP("text.left".ToString(), data, index));
+        let right = this.builder.BuildLoad("text.right".ToString(), this.builder.BuildArrayGEP("text.right".ToString(), expected, index));
+        this.builder.BuildConditionalBranch(this.builder.BuildBinary("text.byte.eq".ToString(), MIRBinaryKind::ICmpEq, left, right, bool_type), step_block, end_block);
+
+        this.builder.SetCurrentBlock(step_block);
+        let next = this.builder.BuildBinary("text.next".ToString(), MIRBinaryKind::Add, index, this.builder.ConstantInteger(1, size_type), size_type);
+        index.AddIncoming(next, step_block);
+        this.builder.BuildConditionalBranch(this.builder.BuildBinary("text.last".ToString(), MIRBinaryKind::ICmpEq, next, this.builder.ConstantInteger(text.Length() as HostUnsigned, size_type), bool_type), end_block, compare_block);
+
         this.builder.SetCurrentBlock(end_block);
-        let phi = this.builder.BuildPhi("text.result".ToString(), bool_type);
-        phi.AddIncoming(this.builder.ConstantInteger(0, bool_type), length_block);
-        phi.AddIncoming(equal.Unwrap(), bytes_block);
-        phi
+        let result = this.builder.BuildPhi("text.equal".ToString(), bool_type);
+        result.AddIncoming(this.builder.ConstantInteger(0, bool_type), compare_block);
+        result.AddIncoming(this.builder.ConstantInteger(1, bool_type), step_block);
+        result
     }
 
     fn TestLiteralPattern(&mut this, pattern: &HIRLiteralPattern, target: &MIRValue) -> &MIRValue {
@@ -3112,6 +3010,7 @@ pub class MIRLowerer {
         let mut condition: &MIRValue = this.builder.ConstantInteger(1, bool_type);
         let element_type = this.LowerType(array._type.Element());
         let base = this.builder.BuildCast("pattern.array.cast".ToString(), MIRCastKind::Bitcast, target, this.context.PointerType(element_type));
+        if let Some(text) = array.text.AsRef() { return this.TestBytes(text, base, size_type); }
 
         for i in 0..array.patterns.Length() {
             let place = this.builder.BuildArrayGEP("pattern.array".ToString(), base, this.builder.ConstantInteger(i as HostUnsigned, size_type));

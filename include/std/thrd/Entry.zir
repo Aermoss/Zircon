@@ -29,12 +29,8 @@ const EINTR: i32 = 4;
 pub type ThreadFunction = fn(*mut void);
 
 fn RunClosure<F: fn()>(argument: *mut void) {
-    let closure = unsafe { argument as *mut F };
-
-    unsafe {
-        (*closure)();
-        delete closure;
-    }
+    let closure = unsafe { Unique<F>::FromRaw(argument as *mut F) };
+    (*closure)();
 }
 
 class ThreadStart {
@@ -168,7 +164,7 @@ extern "C" {
     unsafe fn TriglavRetireControl(control: *mut TriglavThreadControl) {
         unsafe {
             TriglavAdoptHeap((*control).heap);
-            delete control;
+            Unique<TriglavThreadControl>::FromRaw(control);
         }
     }
 
@@ -180,7 +176,7 @@ extern "C" {
 
             if AtomicExchange32(&mut control.state, TRIGLAV_THREAD_FINISHED) == TRIGLAV_THREAD_DETACHED {
                 let heap = control.heap;
-                delete start as *mut TriglavThreadControl;
+                Unique<TriglavThreadControl>::FromRaw(start as *mut TriglavThreadControl);
                 TriglavRetireHeap(heap);
             } else {
                 TriglavWake(&mut control.state, 0xFFFFFFFF);
@@ -225,9 +221,11 @@ extern "C" {
     fn SleepConditionVariableSRW(ConditionVariable: *mut CONDITION_VARIABLE, SRWLock: *mut SRWLOCK, dwMilliseconds: u32, Flags: u32) -> i32;
 
     fn ThreadEntry(start: *mut void) -> u32 {
-        let data = unsafe { start as *mut ThreadStart };
-        let (function, argument) = unsafe { ((*data).function, (*data).argument) };
-        unsafe { delete data; }
+        let (function, argument) = {
+            let data = unsafe { Unique<ThreadStart>::FromRaw(start as *mut ThreadStart) };
+            (data.function, data.argument)
+        };
+
         function(argument);
         0
     }
@@ -280,9 +278,11 @@ extern "C" {
     safe fn sysconf(name: i32) -> isize;
 
     fn ThreadEntry(start: *mut void) -> *mut void {
-        let data = unsafe { start as *mut ThreadStart };
-        let (function, argument) = unsafe { ((*data).function, (*data).argument) };
-        unsafe { delete data; }
+        let (function, argument) = {
+            let data = unsafe { Unique<ThreadStart>::FromRaw(start as *mut ThreadStart) };
+            (data.function, data.argument)
+        };
+
         function(argument);
         null
     }
@@ -328,7 +328,7 @@ pub class Thread {
     pub fn Spawn<F: move fn()>(body: F, stack_size: usize) -> Thread {
         let closure = Unique<F>(body).Release();
         let thread = Thread(RunClosure<F>, closure as *mut void, stack_size);
-        if !thread.Started() { unsafe { delete closure; } }
+        if !thread.Started() { unsafe { Unique<F>::FromRaw(closure); } }
         thread
     }
 
@@ -338,20 +338,20 @@ pub class Thread {
 
     fn Start(&mut this, function: ThreadFunction, argument: *mut void, stack_size: usize) {
 #[if TRIGLAV]
-        this.control = new TriglavThreadControl(function, argument);
+        this.control = Unique<TriglavThreadControl>(function, argument).Release();
         this.id = unsafe { TriglavThreadCreate(ThreadEntry as *mut void, this.control as *mut void, stack_size) };
 
         if this.id == TRIGLAV_NO_THREAD {
             unsafe {
                 TriglavRetireHeap((*this.control).heap);
-                delete this.control;
+                Unique<TriglavThreadControl>::FromRaw(this.control);
             }
 
             this.control = null;
             this.joined = true;
         }
 #[else]
-        let start = new ThreadStart(function, argument);
+        let start = Unique<ThreadStart>(function, argument).Release();
 #[if WINDOWS]
         this.handle = unsafe { CreateThread(null, stack_size, ThreadEntry as *mut void, start as *mut void, STACK_SIZE_PARAM_IS_A_RESERVATION, &mut this.id) };
         let created = this.handle != null;
@@ -368,7 +368,7 @@ pub class Thread {
 #[endif]
 
         if !created {
-            unsafe { delete start; }
+            unsafe { Unique<ThreadStart>::FromRaw(start); }
             this.joined = true;
         }
 #[endif]

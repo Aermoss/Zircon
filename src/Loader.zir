@@ -22,13 +22,12 @@ use std::path::Path;
 use std::set::Set;
 use std::sys::HostUnsigned;
 use src::AST::ASTUseItem;
-use src::Lexer::Lexer;
 use src::Logger::{LogSeverity, Logger};
 use src::Module::Module;
 use src::Parser::Parser;
 use src::Preprocessor::Preprocessor;
 use src::Source::{SourceSpan, Sources};
-use src::Token::Token;
+use src::Token::{Token, TokenType};
 
 pub class Loader {
     arena = Arena(),
@@ -180,6 +179,10 @@ pub class Loader {
             let &text = Sources().File(token.span.file).Unwrap().text;
             hasher.Write(token._type as HostUnsigned);
             for i in token.span.start..token.span.end { hasher.Write(text[i as usize] as HostUnsigned); }
+            if token._type != TokenType::Embedded { continue; }
+            let bytes = Sources().Embedded(token.span);
+            hasher.Write(bytes.Length() as HostUnsigned);
+            for byte in bytes.AsBytes() { hasher.Write(*byte as HostUnsigned); }
         }
 
         hasher.Finish()
@@ -189,8 +192,7 @@ pub class Loader {
         let mut preprocessor = Preprocessor();
         preprocessor.include_paths = this.include_paths.Copy();
         preprocessor.defines = this.defines.Copy();
-        let mut lexer = Lexer();
-        let tokens = preprocessor.Process(lexer.Lex(source, file), file);
+        let tokens = preprocessor.Process(source, file);
         this.includes += preprocessor.includes;
         let mut files = Vector<u32>();
 
@@ -200,7 +202,7 @@ pub class Loader {
 
         let ast = this.parser.Parse(&tokens).Unwrap();
         let uses = this.parser.uses.Copy();
-        let module = this.arena.New<Module>(name, files, ast.declarations.Copy());
+        let module = this.arena.New<Module>(name, files, ast.declarations.Copy(), ast.deprecated.Copy());
         if module.packaged { module.digest = this.Digest(&tokens); }
         this.loaded[Loader::Key(AbsolutePath(file).UnwrapOr(Path(file)).Text())] = module;
 

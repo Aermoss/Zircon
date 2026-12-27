@@ -17,8 +17,9 @@
 use std::file::{File, ListFolder};
 use std::map::Map;
 use std::path::Path;
+use std::ptr::SameObject;
 use std::set::Set;
-use std::sys::{HostSigned, HostUnsigned, SameObject};
+use std::sys::{HostSigned, HostUnsigned};
 use src::AST::*;
 use src::Generic::{GenericDeclaration, GenericInstance};
 use src::HIR::*;
@@ -28,7 +29,7 @@ use src::Mangler::Mangler;
 use src::Module::{Import, LibraryUse, Module};
 use src::Parser::Parser;
 use src::Scope::Scope;
-use src::ScopeManager::ScopeManager;
+use src::ScopeManager::{GenericVariant, ScopeManager};
 use src::Source::{SourceSpan, Sources};
 use src::Symbol::{Symbol, SymbolKind};
 use src::Target::TargetInfo;
@@ -3082,7 +3083,7 @@ pub class HIRLowerer {
         Some(expression)
     }
 
-    fn InferredGeneric(&mut this, path: &ASTPath) -> Option<&GenericDeclaration> {
+    fn InferredVariant(&mut this, path: &ASTPath) -> Option<GenericVariant> {
         let count = path.segments.Length();
         let member = path.segments.Back().Unwrap();
         if !member.types.Empty() { return None; }
@@ -3097,13 +3098,15 @@ pub class HIRLowerer {
         for i in 0..(count - 1) { owner.segments.PushBack(path.segments[i].Copy()); }
 
         for symbol in this.scope_manager.Resolve(owner, true) {
-            if symbol.kind == SymbolKind::Generic && symbol.generic.Unwrap().declaration.kind == ASTDeclarationKind::Variant { return Some(symbol.generic?); }
+            if symbol.kind == SymbolKind::Generic && symbol.generic.Unwrap().declaration.kind == ASTDeclarationKind::Variant { return Some(GenericVariant(symbol.generic?, &member.name)); }
         }
 
         None
     }
 
-    fn LowerInferredVariant(&mut this, generic: &GenericDeclaration, name: &String, values: &Vector<&HIRExpression>, node: &ASTNode) -> Option<&HIRExpression> {
+    fn LowerInferredVariant(&mut this, variant: &GenericVariant, values: &Vector<&HIRExpression>, node: &ASTNode) -> Option<&HIRExpression> {
+        let (generic, name) = (variant.generic, &variant.member);
+
         for member in (generic.declaration as &ASTVariantDeclaration).members {
             if member.name != name { continue; }
 
@@ -3244,7 +3247,7 @@ pub class HIRLowerer {
     }
 
     fn PatternSymbols(&mut this, path: &ASTPath, _type: Option<&HIRType>, pattern: &ASTPattern) -> Vector<&Symbol> {
-        let Some(generic) = this.InferredGeneric(path) else { return this.scope_manager.Resolve(path, false); };
+        let Some(variant) = this.InferredVariant(path) else { return this.scope_manager.Resolve(path, false); };
         let mut current = _type;
 
         while let Some(reference) = current {
@@ -3254,14 +3257,14 @@ pub class HIRLowerer {
 
         if let Some(found) = current {
             if let Some(instance) = this.InstanceOf(found) {
-                if SameObject(instance.generic, generic) {
-                    if let Some(scope) = instance.scope { return scope.Get(&path.segments.Back().Unwrap().name); }
+                if SameObject(instance.generic, variant.generic) {
+                    if let Some(scope) = instance.scope { return scope.Get(&variant.member); }
                 }
             }
         }
 
         let name = if let Some(found) = current { found.Name() } else { "unknown".ToString() };
-        Logger::Log("Mismatched pattern type, expected '" + name + "' but found '" + generic.name + "'.", pattern, LogSeverity::Error);
+        Logger::Log("Mismatched pattern type, expected '" + name + "' but found '" + variant.generic.name + "'.", pattern, LogSeverity::Error);
         Vector<&Symbol>()
     }
 
@@ -3832,7 +3835,7 @@ pub class HIRLowerer {
         let declaration = this.builder.BuildFunctionDeclaration(function.name.Copy(), parameters, _return, this.context.FunctionType(parameter_types, _return, var_arg, function._unsafe), function.no_mangle, function.public, this.abi, Some(function), function._virtual, function._override, function._unsafe, abstract);
 
         if this.foreign && this.abi == HIRDeclarationABI::Native {
-            declaration.module = None;
+            (declaration.module, declaration.foreign) = (None, true);
             this.foreign_functions.PushBack(declaration);
         }
 
@@ -3863,8 +3866,15 @@ pub class HIRLowerer {
     fn IsLinked(&this, function: &HIRFunctionDeclaration) -> bool {
         if this.library_use == LibraryUse::Needed || function.instantiated || function.shared || function.instance.IsSome() || !this.IsLibrary(function) { return false; }
         if !function.module.Unwrap().linked { return false; }
-        let body = function.node.Unwrap().body.Unwrap();
-        this.library_use == LibraryUse::Linked || body.span.end - body.span.start > INLINE_LENGTH
+        let node = function.node.Unwrap();
+        let body = node.body.Unwrap();
+
+        match node.inline {
+            ASTInlineKind::Always => false,
+            ASTInlineKind::Never => true,
+            ASTInlineKind::Hint => this.library_use == LibraryUse::Linked,
+            ASTInlineKind::None => this.library_use == LibraryUse::Linked || body.span.end - body.span.start > INLINE_LENGTH
+        }
     }
 
     fn LowerMethodDeclarationSecondPass(&mut this, declaration: &mut HIRFunctionDeclaration, method: &ASTFunctionDeclaration, instance: Option<&GenericInstance>) {
@@ -5039,6 +5049,7 @@ pub class HIRLowerer {
             } return;
         };
 
+        if source.IsNone() { this.CheckDeprecated(constructor, Some(node)); }
         let Some(call) = this.LowerResolvedCallExpression(constructor, &values, source) else { return; };
         this.builder.BuildExpressionStatement(call);
     }
@@ -5105,6 +5116,7 @@ pub class HIRLowerer {
         values.PushBack(value);
         let Some(function) = this.SelectOverload(this.Constructors(_type), &values, false) else { return Some(value); };
         if this.RejectImplicitCopy(function, _type, node) { return None; }
+        this.CheckDeprecated(function, Some(node));
         let callee = this.builder.ReferenceDeclaration(function, false);
         if !this.ValidateCallArguments(callee, &mut values, Some(node)) { return None; }
         values.RemoveAt(0);
@@ -5413,6 +5425,19 @@ pub class HIRLowerer {
         let mask = (1 as HostUnsigned << width) - 1;
         if (value & (1 as HostUnsigned << (width - 1))) == 0 { return String::FromInteger(value & mask); }
         String::FromInteger((value | !mask) as HostSigned)
+    }
+
+    pub fn CheckDeprecated(&this, declaration: &ASTDeclaration, subject: &String, span: SourceSpan) {
+        let Some(&message) = declaration.deprecated else { return; };
+        let Some(module) = this.scope_manager.ScopeOf(span).module else { return; };
+        if (module.library && this.library_use != LibraryUse::Whole) || module.IsDeprecated(span) { return; }
+        Logger::Log(subject + " is deprecated" + (if message.Empty() { ".".ToString() } else { ": " + message }), span, LogSeverity::Warning);
+    }
+
+    fn CheckDeprecated(&this, function: &HIRFunctionDeclaration, node: Option<&ASTNode>) {
+        let (Some(declaration), Some(node)) = (function.node, node) else { return; };
+        let subject = "'" + function.name + "'";
+        this.CheckDeprecated(declaration, if declaration.constructor { "This constructor of " + subject } else { subject }, this.CallSpan(node));
     }
 
     fn CheckUnusedResult(&this, source: &ASTExpression, expression: &HIRExpression) {
@@ -5805,7 +5830,10 @@ pub class HIRLowerer {
                 this.LowerAssemblyStatement(statement as &ASTAssemblyStatement);
             },
             ASTStatementKind::Use => {
+                let scope = this.scope_manager.current;
+                let first = scope.imports.Length();
                 this.scope_manager.AddImports((statement as &ASTUseStatement).declaration);
+                for i in first..scope.imports.Length() { this.scope_manager.ReportImport(scope.imports[i]); }
             }
         }
     }
@@ -6374,12 +6402,12 @@ pub class HIRLowerer {
         let Some(instance) = this.InstanceOf(expected) else { return types; };
         if !expected.IsVariant() || call.expression.kind != ASTExpressionKind::Path { return types; }
         let path = (call.expression as &ASTPathExpression).path;
-        let Some(generic) = this.InferredGeneric(path) else { return types; };
-        if !SameObject(instance.generic, generic) { return types; }
+        let Some(variant) = this.InferredVariant(path) else { return types; };
+        if !SameObject(instance.generic, variant.generic) { return types; }
         this.CompleteType(expected);
 
         for member in (expected as &HIRVariantType).declaration.members {
-            if member.name != path.segments.Back().Unwrap().name || member.fields.Length() != call.arguments.Length() { continue; }
+            if member.name != variant.member || member.fields.Length() != call.arguments.Length() { continue; }
 
             for i in 0..member.fields.Length() {
                 if call.arguments[i].kind == ASTExpressionKind::PackSplat { return Vector<&HIRType>(); }
@@ -6409,7 +6437,7 @@ pub class HIRLowerer {
             values.PushBack(value);
         }
 
-        this.LowerInferredVariant(this.InferredGeneric(path)?, &path.segments.Back().Unwrap().name, &values, call)
+        this.LowerInferredVariant(&(this.InferredVariant(path)?), &values, call)
     }
 
     fn LowerExpression(&mut this, expression: &ASTExpression) -> Option<&HIRExpression> {
@@ -6509,7 +6537,7 @@ pub class HIRLowerer {
                 let hidden = !path.absolute && path.segments.Length() == 1 && path.segments[0].name.StartsWith('<');
                 if path.segments.Length() > 1 { this.LowerPendingType(path); }
                 if this.LowerPendingConstant(path, expression) { return None; }
-                if let Some(generic) = this.InferredGeneric(path) { return this.LowerInferredVariant(generic, &path.segments.Back().Unwrap().name, &Vector<&HIRExpression>(), expression); }
+                if let Some(variant) = this.InferredVariant(path) { return this.LowerInferredVariant(&variant, &Vector<&HIRExpression>(), expression); }
                 let symbols = this.scope_manager.Resolve(path, hidden);
                 if symbols.Empty() { return None; }
                 let depth = if path.absolute || path.segments.Length() != 1 { 0 } else { this.scope_manager.CaptureDepth(&path.segments[0].name) };
@@ -6537,6 +6565,7 @@ pub class HIRLowerer {
                                     }
 
                                     let function = declaration as &HIRFunctionDeclaration;
+                                    this.CheckDeprecated(function, Some(expression));
                                     return Some(this.builder.ReferenceDeclaration(function, false));
                                 },
                                 HIRDeclarationKind::EnumerationMember => {
@@ -6580,8 +6609,6 @@ pub class HIRLowerer {
             },
             ASTExpressionKind::Assignment => this.LowerAssignmentExpression(expression as &ASTAssignmentExpression),
             ASTExpressionKind::Call => this.LowerCallExpression(expression as &ASTCallExpression),
-            ASTExpressionKind::New => this.LowerNewExpression(expression as &ASTNewExpression),
-            ASTExpressionKind::Delete => this.LowerDeleteExpression(expression as &ASTDeleteExpression),
             ASTExpressionKind::Cast => this.LowerCastExpression(expression as &ASTCastExpression),
             ASTExpressionKind::IndexAccess => this.LowerIndexAccessExpression(expression as &ASTIndexAccessExpression),
             ASTExpressionKind::TupleAccess => this.LowerTupleAccessExpression(expression as &ASTTupleAccessExpression),
@@ -7765,8 +7792,15 @@ pub class HIRLowerer {
 
                     if declaration.IsSome() && start <= declaration.Unwrap().parameters.Length() {
                         for i in start..declaration.Unwrap().parameters.Length() {
-                            values.PushBack(this.builder.ReferenceDeclaration(declaration.Unwrap().parameters[i], false));
-                        } expanded = true;
+                            let Some(value) = this.LowerPackElement(declaration.Unwrap().parameters[i]) else {
+                                *invalid = true;
+                                return Vector<&HIRExpression>();
+                            };
+
+                            values.PushBack(value);
+                        }
+
+                        expanded = true;
                     }
                 }
             }
@@ -7779,6 +7813,20 @@ pub class HIRLowerer {
         }
 
         values
+    }
+
+    fn LowerPackElement(&mut this, parameter: &HIRParameterDeclaration) -> Option<&HIRExpression> {
+        let Some(constant) = parameter._type.Constant() else { return Some(this.builder.ReferenceDeclaration(parameter, false)); };
+        let value = this.LowerArgument(constant.expression)?;
+        this.argument_nodes[value] = constant.expression;
+        Some(value)
+    }
+
+    fn ConstantPlaceholder(&mut this, _type: &HIRType) -> &HIRExpression {
+#[if !SVAROG]
+        if _type.IsFloat() { return this.builder.FloatLiteral(0.0, _type); }
+#[endif]
+        this.builder.IntegerLiteral(0, _type)
     }
 
     pub fn DefaultType(&mut this, _type: &HIRType) -> &HIRType {
@@ -8127,7 +8175,34 @@ pub class HIRLowerer {
         true
     }
 
-    pub fn PackType(&mut this, value: &HIRExpression, literals: bool) -> Option<&HIRType> {
+    fn ConstantKey(&this, expression: &ASTExpression) -> Option<String> {
+        match expression.kind {
+            ASTExpressionKind::Literal => {
+                match (expression as &ASTLiteral).kind {
+                    ASTLiteralKind::Integer if (expression as &ASTIntegerLiteral).suffix.Empty() => Some(String::FromInteger((expression as &ASTIntegerLiteral).value)),
+#[if !SVAROG]
+                    ASTLiteralKind::Float if (expression as &ASTFloatLiteral).suffix.Empty() => {
+                        let &value = (expression as &ASTFloatLiteral).value;
+                        Some('f' + String::FromInteger(unsafe { *(value as *f64 as *u64) }))
+                    },
+#[endif]
+                    _ => None
+                }
+            },
+            ASTExpressionKind::Unary => {
+                let unary = expression as &ASTUnaryExpression;
+                if unary.kind != ASTUnaryKind::Negate && unary.kind != ASTUnaryKind::Not { return None; }
+                Some(unary.kind.ToString() + this.ConstantKey(unary.operand)?)
+            },
+            ASTExpressionKind::Binary => {
+                let binary = expression as &ASTBinaryExpression;
+                Some('(' + this.ConstantKey(binary.left)? + binary.kind.ToString() + this.ConstantKey(binary.right)? + ')')
+            },
+            _ => None
+        }
+    }
+
+    pub fn PackType(&mut this, value: &HIRExpression) -> Option<&HIRType> {
         let _type = value._type;
 
         if _type.IsInferred() || _type.IsInferredFunction() {
@@ -8136,8 +8211,14 @@ pub class HIRLowerer {
             return concrete;
         }
 
-        if literals { return Some(if _type.IsIntegerLiteral() || _type.IsFloatLiteral() { _type } else { this.DefaultType(_type) }); }
-        Some(this.Coerce(value)?._type)
+        if _type.IsIntegerLiteral() || _type.IsFloatLiteral() {
+            if let Some(node) = this.argument_nodes.Lookup(&value) {
+                let expression = node as &ASTExpression;
+                if let Some(key) = this.ConstantKey(expression) { return Some(this.context.ConstantType(_type, expression, key)); }
+            }
+        }
+
+        Some(this.DefaultType(_type))
     }
 
     fn ResolveGenericMethods(&mut this, _type: &HIRType, name: &String, types: &Vector<&ASTType>, values: &Vector<&HIRExpression>, constructor: bool, last: bool, node: &ASTNode) -> Vector<&HIRFunctionDeclaration> {
@@ -8188,7 +8269,7 @@ pub class HIRLowerer {
 
                 if start <= values.Length() {
                     for i in start..values.Length() {
-                        let Some(_type) = this.PackType(values[i], false) else { return Vector<&HIRFunctionDeclaration>(); };
+                        let Some(_type) = this.PackType(values[i]) else { return Vector<&HIRFunctionDeclaration>(); };
                         types.PushBack(_type);
                     }
                 }
@@ -8512,7 +8593,7 @@ pub class HIRLowerer {
         match call.expression.kind {
             ASTExpressionKind::Path => {
                 let path = (call.expression as &ASTPathExpression).path;
-                if let Some(generic) = this.InferredGeneric(path) { return this.LowerInferredVariant(generic, &path.segments.Back().Unwrap().name, &values, call); }
+                if let Some(variant) = this.InferredVariant(path) { return this.LowerInferredVariant(&variant, &values, call); }
 
                 for symbol in this.scope_manager.ResolveType(path, true) {
                     let Some(_type) = symbol._type else { continue; };
@@ -8523,6 +8604,7 @@ pub class HIRLowerer {
                     let function = this.ResolveConstructor(_type, &values, call)?;
                     if this.RejectImplicitCopy(function, _type, call) { return None; }
                     if values.Length() == 2 { this.CheckExplicitCopy(function, _type, values[1], call); }
+                    this.CheckDeprecated(function, Some(call));
                     let callee = this.builder.ReferenceDeclaration(function, false);
                     if !this.ValidateCallArguments(callee, &mut values, Some(call)) { return None; }
                     values.RemoveAt(0);
@@ -8670,7 +8752,7 @@ pub class HIRLowerer {
     fn ReportReceiver(&mut this, candidates: &Vector<&HIRFunctionDeclaration>, values: &Vector<&HIRExpression>, node: Option<&ASTNode>) -> bool {
         if values.Empty() || candidates.Empty() { return false; }
         let value = values[0];
-        let mutable = if value._type.IsReference() { value._type.IsMutable() } else { value.mutable || value.category != HIRExpressionCategory::Place };
+        let mutable = if value._type.IsPointer() { value._type.IsMutable() || value._type.IsNullPointer() } else { value.mutable || value.category != HIRExpressionCategory::Place };
         if mutable { return false; }
 
         for candidate in candidates {
@@ -8684,11 +8766,17 @@ pub class HIRLowerer {
         true
     }
 
+    fn IsOwnCopyConstructor(&mut this, function: &HIRFunctionDeclaration) -> bool {
+        if function.parameters.Empty() || function.parameters[0].name != "this" || !function.parameters[0]._type.IsReference() { return false; }
+        let _type = function.parameters[0]._type.Pointee();
+        _type.IsClass() && (_type as &HIRClassType).declaration.name == function.name && this.IsCopyConstructor(function, _type)
+    }
+
     fn ReportArgument(&mut this, candidates: &Vector<&HIRFunctionDeclaration>, values: &Vector<&HIRExpression>, node: Option<&ASTNode>) -> bool {
         let mut only: Option<&HIRFunctionDeclaration> = None;
 
         for candidate in candidates {
-            if candidate.parameters.Length() != values.Length() { continue; }
+            if candidate.parameters.Length() != values.Length() || this.IsOwnCopyConstructor(candidate) { continue; }
             if only.IsSome() { return false; }
             only = Some(candidate);
         }
@@ -8863,6 +8951,11 @@ pub class HIRLowerer {
         }
 
         for i in 0..parameter_types.Length() {
+            if parameter_types[i].Constant().IsSome() {
+                values[i] = this.ConstantPlaceholder(parameter_types[i]);
+                continue;
+            }
+
             let mut message = String();
 
             if callee.kind == HIRExpressionKind::DeclarationReference {
@@ -8905,6 +8998,7 @@ pub class HIRLowerer {
 
         if direct {
             let function = (callee as &HIRDeclarationReference).declaration as &HIRFunctionDeclaration;
+            this.CheckDeprecated(function, node);
 
             if function.first_call.IsNone() {
                 let called = unsafe { function as &mut HIRFunctionDeclaration };
@@ -8945,21 +9039,21 @@ pub class HIRLowerer {
         this.context.TupleType(types)
     }
 
-    fn LowerCallerLocation(&mut this, node: &ASTNode) -> &HIRExpression {
-        let mut span = node.span;
+    fn CallSpan(&this, node: &ASTNode) -> SourceSpan {
+        if node.kind != ASTNodeKind::Expression { return node.span; }
 
-        if node.kind == ASTNodeKind::Expression && (node as &ASTExpression).kind == ASTExpressionKind::Call {
-            let callee = (node as &ASTCallExpression).expression;
-            span = callee.span;
-
-            if callee.kind == ASTExpressionKind::MemberAccess {
-                span = (callee as &ASTMemberAccessExpression).member_span;
-            }
-        } else if node.kind == ASTNodeKind::Expression && (node as &ASTExpression).kind == ASTExpressionKind::IndexAccess {
-            span = (node as &ASTIndexAccessExpression).bracket;
+        match (node as &ASTExpression).kind {
+            ASTExpressionKind::Call => {
+                let callee = (node as &ASTCallExpression).expression;
+                if callee.kind == ASTExpressionKind::MemberAccess { (callee as &ASTMemberAccessExpression).member_span } else { callee.span }
+            },
+            ASTExpressionKind::IndexAccess => (node as &ASTIndexAccessExpression).bracket,
+            _ => node.span
         }
+    }
 
-        this.LowerLocation(span)
+    fn LowerCallerLocation(&mut this, node: &ASTNode) -> &HIRExpression {
+        this.LowerLocation(this.CallSpan(node))
     }
 
     fn LowerLocation(&mut this, span: SourceSpan) -> &HIRExpression {
@@ -8980,90 +9074,6 @@ pub class HIRLowerer {
         elements.PushBack(this.builder.IntegerLiteral(line, _type.elements[1]));
         elements.PushBack(this.builder.IntegerLiteral(column, _type.elements[2]));
         this.builder.TupleLiteral(elements, _type)
-    }
-
-    fn LowerNewExpression(&mut this, _new: &ASTNewExpression) -> Option<&HIRExpression> {
-        let _type = this.LowerType(_new._type)?;
-        if this.RejectAbstractClass(_type, _new) { return None; }
-
-        if _type.IsNever() {
-            Logger::Log("Cannot allocate a value of type '" + _type.Name() + "'.", _new, LogSeverity::Error);
-            return None;
-        }
-
-        let location = this.LowerCallerLocation(_new);
-
-        if let Some(node) = _new.size {
-            let size = this.Coerce(this.LowerExpression(node)?, this.context.IntegerPointerType(false))?;
-
-            if !size._type.IsIntegerPointer() || size._type.IsSigned() {
-                Logger::Log("Array size must be of type 'usize'.", _new, LogSeverity::Error);
-                return None;
-            }
-
-            if _type.IsClass() {
-                let mut values = Vector<&HIRExpression>();
-                values.PushBack(this.builder.NullLiteral());
-                let function = this.ResolveConstructor(_type, &values, _new)?;
-                let callee = this.builder.ReferenceDeclaration(function, false);
-                Some(this.builder.New(_type, Some(size), false, Some(callee), Vector<&HIRExpression>(), location))
-            } else {
-                Some(this.builder.New(_type, Some(size), false, None, Vector<&HIRExpression>(), location))
-            }
-        } else if _new.initialized {
-            let mut invalid = false;
-            let mut values = this.LowerCallArguments(&_new.arguments, _new, &mut invalid);
-            if invalid { return None; }
-
-            if this.IsArchetype(_type) {
-                return Some(this.builder.New(_type, None, false, None, Vector<&HIRExpression>(), location));
-            }
-
-            if _type.IsClass() && values.Length() == 1 && !values[0]._type.IsReference() && values[0]._type.IsSame(_type) {
-                let value = this.LowerCopyOrMoveValue(values[0])?;
-                let mut arguments = Vector<&HIRExpression>();
-                arguments.PushBack(value);
-                return Some(this.builder.New(_type, None, true, None, arguments, location));
-            }
-
-            if _type.IsClass() {
-                values.Insert(0, this.builder.NullLiteral());
-                let function = this.ResolveConstructor(_type, &values, _new)?;
-                if this.RejectImplicitCopy(function, _type, _new) { return None; }
-                if values.Length() == 2 && (values[1].category == HIRExpressionCategory::Place || values[1]._type.IsReference()) { this.CheckExplicitCopy(function, _type, values[1], _new); }
-                let callee = this.builder.ReferenceDeclaration(function, false);
-                if !this.ValidateCallArguments(callee, &mut values, Some(_new)) { return None; }
-                values.RemoveAt(0);
-                Some(this.builder.New(_type, None, true, Some(callee), values, location))
-            } else {
-                if values.Length() != 1 {
-                    Logger::Log("Primitive type initialization requires exactly 1 argument.", _new, LogSeverity::Error);
-                    return None;
-                }
-
-                values[0] = this.Validate(values[0], _type, "Incompatible primitive type initialization types", Some(_new))?;
-                values[0] = this.LowerCopyOrMoveValue(values[0])?;
-                Some(this.builder.New(_type, None, true, None, values, location))
-            }
-        } else {
-            Some(this.builder.New(_type, None, false, None, Vector<&HIRExpression>(), location))
-        }
-    }
-
-    fn LowerDeleteExpression(&mut this, _delete: &ASTDeleteExpression) -> Option<&HIRExpression> {
-        let pointer = this.ImplicitDereference(this.LowerExpression(_delete.expression)?);
-
-        if !pointer._type.IsPointer() {
-            Logger::Log("Delete value must be a pointer.", _delete, LogSeverity::Error);
-            return None;
-        }
-
-        this.RequireUnsafe(Some(_delete), "Deleting a raw pointer".ToString());
-
-        let _type = pointer._type.Pointee();
-        let mut callee: Option<&HIRExpression> = None;
-        if _type.HasSpecialMembers() && !_type.IsTrivial() { callee = Some(this.builder.ReferenceDeclaration(this.GetDestructor(_type)?, false)); }
-        Some(this.builder.Delete(pointer, _delete.array, callee, Vector<&HIRExpression>()))
     }
 
     fn LiteralNeedsExplicitType(&mut this, _type: &HIRType, target: &HIRType) -> bool {
@@ -10491,13 +10501,15 @@ pub class HIRLowerer {
             return None;
         };
 
-        let text = "{ let mut __iterator = __iterable; __iterator.Next(); { break; } }".ToString();
+        let text = "{ let mut __iterator = __iterable; __iterator; { break; } }".ToString();
         let mut lexer = Lexer();
         let tokens = lexer.Lex(&text, &("<for loop over '" + iterable._type.Name() + "'>"));
         let template = this.synthesizer.ParseSynthesizedBlock(&tokens);
         let template = template.Expect("malformed for loop template");
         let declaration = template.statements[0] as &ASTLetStatement;
-        let next = (template.statements[1] as &ASTExpressionStatement).expression;
+        let access = this.context.New<ASTMemberAccessExpression>((template.statements[1] as &ASTExpressionStatement).expression, _for.iterable.span);
+        access.member = "Next".ToString();
+        let next: &ASTExpression = this.context.New<ASTCallExpression>(access, _for.iterable.span);
         let exit = template.tail.Unwrap() as &ASTBlockExpression;
         let span = _for.span;
 
@@ -11728,7 +11740,9 @@ pub class HIRLowerer {
     fn ByteStringPattern(&mut this, bytes: &String, element: &HIRType, _type: &HIRType) -> &HIRPattern {
         let mut patterns = Vector<&HIRPattern>();
         for byte in bytes.AsBytes() { patterns.PushBack(this.builder.LiteralPattern(this.builder.IntegerLiteral(*byte as HostUnsigned, element))); }
-        this.builder.ArrayPattern(patterns, _type)
+        let pattern = this.builder.ArrayPattern(patterns, _type);
+        if bytes.Length() > INLINE_TEXT_LENGTH { pattern.text = Some(bytes.Copy()); }
+        pattern
     }
 
     fn LowerLiteralPattern(&mut this, pattern: &ASTPattern, target_type: Option<&HIRType>, value: Option<&HIRExpression>) -> Option<&HIRPattern> {

@@ -18,10 +18,33 @@ use std::file::IOError;
 
 #[if TRIGLAV]
 use std::file::TriglavError;
-use std::sys::TriglavExecute;
 
 const TRIGLAV_CRASHED: u32 = 20;
 const TRIGLAV_KILLED: u32 = 21;
+
+extern "C" {
+    fn TriglavExit(status: i32) -> ! {
+        unsafe {
+            volatile asm : a7(0), a0(status) -> {
+                ecall
+            } : memory;
+        }
+
+        loop {}
+    }
+
+    pub unsafe fn TriglavExecute(path: *i8, command_line: *i8, status: *mut i32) -> u32 {
+        let mut result: u32 = 0;
+
+        unsafe {
+            volatile asm : a7(25), a0(path), a1(command_line), a2(status) -> {
+                ecall
+            } -> a0(result) : memory;
+        }
+
+        result
+    }
+}
 #[elif WINDOWS]
 use std::file::{ExecutablePath, FileExists, LastError};
 use std::mem::memset;
@@ -73,6 +96,7 @@ class PROCESS_INFORMATION {
 }
 
 extern "C" {
+    safe fn ExitProcess(uExitCode: u32) -> !;
     fn CreateProcessW(lpApplicationName: *u16, lpCommandLine: *mut u16, lpProcessAttributes: *mut void, lpThreadAttributes: *mut void, bInheritHandles: i32, dwCreationFlags: u32, lpEnvironment: *mut void, lpCurrentDirectory: *u16, lpStartupInfo: *mut STARTUPINFOW, lpProcessInformation: *mut PROCESS_INFORMATION) -> i32;
     fn CreateFileW(lpFileName: *u16, dwDesiredAccess: u32, dwShareMode: u32, lpSecurityAttributes: *mut SECURITY_ATTRIBUTES, dwCreationDisposition: u32, dwFlagsAndAttributes: u32, hTemplateFile: *mut void) -> *mut void;
     fn GetEnvironmentVariableW(lpName: *u16, lpBuffer: *mut u16, nSize: u32) -> u32;
@@ -99,6 +123,7 @@ const O_TRUNC: i32 = 512;
 #[endif]
 
 extern "C" {
+    safe fn exit(status: i32) -> !;
     fn fork() -> i32;
     fn execvp(file: *i8, argv: **i8) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
@@ -234,6 +259,16 @@ fn WaitProcess(process: i32) -> Result<i32, IOError> {
     Ok(if (status & 0x7F) == 0 { (status >> 8) & 0xFF } else { 128 + (status & 0x7F) })
 }
 #[endif]
+
+pub fn Exit(status: i32) -> ! {
+#[if TRIGLAV]
+    TriglavExit(status);
+#[elif WINDOWS]
+    ExitProcess(status as u32);
+#[else]
+    exit(status);
+#[endif]
+}
 
 pub class Command {
     program: String,

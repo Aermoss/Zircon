@@ -17,7 +17,12 @@
 use std::atom::{AtomicCompareExchangeBool32, AtomicFetchAdd32, AtomicFetchSub32, AtomicLoad32, AtomicPause};
 use std::deref::Deref;
 use std::hash::Hasher;
+use std::mem::{Allocate, free};
 use std::panic::Panic;
+
+pub fn SameObject<T>(left: &T, right: &T) -> bool {
+    (left as *T) == (right as *T)
+}
 
 const MAX_REFERENCES: u32 = 0x7FFFFFFF;
 
@@ -57,7 +62,7 @@ class SharedControlBlock<T> {
         this.ptr = null;
 
         unsafe {
-            delete ptr;
+            Unique<T>::FromRaw(ptr);
             this.ReleaseWeak();
         }
     }
@@ -65,7 +70,7 @@ class SharedControlBlock<T> {
     pub unsafe fn ReleaseWeak(&mut this) {
         if AtomicFetchSub32(&mut this.weak, 1) != 1 { return; }
         let block: *mut SharedControlBlock<T> = this;
-        unsafe { delete block; }
+        unsafe { Unique<SharedControlBlock<T>>::FromRaw(block); }
     }
 
     pub fn Ptr(&this) -> *mut T {
@@ -88,7 +93,7 @@ pub class Shared<T>: Deref, Equatable, Hashable, Display {
     type View = &mut T;
 
     Shared(&mut this, args...) {
-        this.control = unsafe { &mut *new SharedControlBlock<T>(new T(args...)) };
+        this.control = Unique<SharedControlBlock<T>>(Unique<T>(args...).Release()).Leak();
     }
 
     pub fn Upgrade(weak: &Weak<T>) -> Option<Shared<T>> {
@@ -221,7 +226,8 @@ pub class Unique<T>: Deref, Equatable, Hashable, Display {
     type View = &mut T;
 
     Unique(&mut this, args...) {
-        this.ptr = new T(args...);
+        this.ptr = Allocate<T>();
+        unsafe { construct(this.ptr, args...); }
     }
 
     pub unsafe fn FromRaw(ptr: *mut T) -> Unique<T> {
@@ -229,7 +235,12 @@ pub class Unique<T>: Deref, Equatable, Hashable, Display {
     }
 
     ~Unique(&mut this) {
-        if this.ptr != null { unsafe { delete this.ptr; } }
+        if this.ptr == null { return; }
+
+        unsafe {
+            destruct(this.ptr);
+            free(this.ptr as *mut void);
+        }
     }
 
     pub fn Copy(&this) -> Unique<T> where T: Copyable {
@@ -245,6 +256,10 @@ pub class Unique<T>: Deref, Equatable, Hashable, Display {
         let ptr = owner.ptr;
         owner.ptr = null;
         ptr
+    }
+
+    pub fn Leak(this) -> &mut T {
+        unsafe { &mut *this.Release() }
     }
 
     pub fn operator*(&this) -> &mut T {

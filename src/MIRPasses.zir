@@ -15,18 +15,26 @@
  */
 
 use std::map::Map;
-use std::sys::{HostSigned, HostUnsigned, SameObject};
+use std::ptr::SameObject;
+use std::set::Set;
+use std::sys::{HostSigned, HostUnsigned};
+use src::AST::ASTInlineKind;
 use src::MIR::*;
 use src::MIRAnalysis::{MIRControlFlow, MIROperands, MIRSuccessors, MIR_NO_BLOCK};
+use src::Mangler::Mangler;
 
 const MIR_INLINE_LIMIT: usize = 10;
+const MIR_INLINE_HINT_LIMIT: usize = 40;
+const MIR_INLINE_ALWAYS_LIMIT: usize = 1024;
 const MIR_INLINE_BUDGET: usize = 96;
+const MIR_INLINE_ALWAYS_BUDGET: usize = 4096;
 
 pub enum MIRPassKind: u8, Equatable {
-    InlineFunctions, ReorderBlocks, PromoteAllocas, FoldConstants, ThreadBranches, RemoveRedundantLoads, RemoveDeadCode;
+    RemoveUnreachable, InlineFunctions, ReorderBlocks, PromoteAllocas, FoldConstants, ThreadBranches, RemoveRedundantLoads, RemoveDeadCode;
 
     pub fn ToString(this) -> String {
         match this {
+            MIRPassKind::RemoveUnreachable => "remove-unreachable",
             MIRPassKind::InlineFunctions => "inline-functions",
             MIRPassKind::ReorderBlocks => "reorder-blocks",
             MIRPassKind::PromoteAllocas => "promote-allocas",
@@ -50,21 +58,49 @@ pub class MIRPassManager {
         this.passes.PushBack(kind);
     }
 
-    pub fn Run(&mut this, module: &MIRModule) {
-        if this.passes.Contains(MIRPassKind::InlineFunctions) {
+    pub fn Run(&mut this, module: &mut MIRModule) {
+        let mut start: usize = 0;
+
+        while start < this.passes.Length() {
+            let mut end = start;
+
+            while end < this.passes.Length() && !this.IsModulePass(this.passes[end]) {
+                end += 1;
+            }
+
+            if end == start {
+                this.RunModulePass(this.passes[start], module);
+                end += 1;
+            } else {
+                this.RunFunctionPasses(module, start, end);
+            }
+
+            start = end;
+        }
+    }
+
+    fn IsModulePass(&this, kind: MIRPassKind) -> bool {
+        kind == MIRPassKind::RemoveUnreachable || kind == MIRPassKind::InlineFunctions
+    }
+
+    fn RunModulePass(&mut this, kind: MIRPassKind, module: &mut MIRModule) {
+        if kind == MIRPassKind::RemoveUnreachable {
+            let mut pass = MIRRemoveUnreachable(module);
+            pass.Run();
+        } else {
             let mut pass = MIRInlineFunctions(this.context);
             pass.Run(module);
         }
+    }
 
+    fn RunFunctionPasses(&mut this, module: &MIRModule, start: usize, end: usize) {
         for declaration in module.declarations {
             if declaration.kind != MIRDeclarationKind::Function { continue; }
             let function = declaration as &mut MIRFunctionDeclaration;
             if function.blocks.Empty() { continue; }
 
-            for pass in this.passes {
-                if pass != MIRPassKind::InlineFunctions {
-                    this.RunPass(pass, function);
-                }
+            for i in start..end {
+                this.RunPass(this.passes[i], function);
             }
         }
     }
@@ -95,8 +131,173 @@ pub class MIRPassManager {
                 let mut pass = MIRRemoveDeadCode();
                 pass.Run(function)
             },
-            MIRPassKind::InlineFunctions => false
+            MIRPassKind::RemoveUnreachable | MIRPassKind::InlineFunctions => false
         }
+    }
+}
+
+class MIRRemoveUnreachable {
+    module: &mut MIRModule,
+    named = Map<String, &mut MIRTypedDeclaration>(),
+    reachable = Set<*MIRDeclaration>(),
+    pending = Vector<&MIRDeclaration>();
+
+    MIRRemoveUnreachable(&mut this, module: &mut MIRModule) {
+        this.module = module;
+    }
+
+    fn Reach(&mut this, declaration: &MIRDeclaration) {
+        if this.reachable.Insert(declaration) { this.pending.PushBack(declaration); }
+    }
+
+    fn ReachExpression(&mut this, expression: &MIRConstantExpression) {
+        match expression.kind {
+            MIRConstantExpressionKind::Unary => {
+                this.ReachValue((expression as &MIRUnaryExpression).operand);
+            },
+            MIRConstantExpressionKind::Binary => {
+                let binary = expression as &MIRBinaryExpression;
+                this.ReachValue(binary.left);
+                this.ReachValue(binary.right);
+            },
+            MIRConstantExpressionKind::Cast => {
+                this.ReachValue((expression as &MIRCastExpression).value);
+            },
+            MIRConstantExpressionKind::ArrayGEP => {
+                let gep = expression as &MIRArrayGEPExpression;
+                this.ReachValue(gep.pointer);
+                this.ReachValue(gep.index);
+            },
+            MIRConstantExpressionKind::StructGEP => {
+                this.ReachValue((expression as &MIRStructGEPExpression).pointer);
+            }
+        }
+    }
+
+    fn ReachConstant(&mut this, constant: &MIRConstant) {
+        match constant.kind {
+            MIRConstantKind::Array => {
+                for element in (constant as &MIRConstantArray).elements { this.ReachValue(element); }
+            },
+            MIRConstantKind::Structure => {
+                for field in (constant as &MIRConstantStructure).fields { this.ReachValue(field); }
+            },
+            MIRConstantKind::Expression => {
+                this.ReachExpression(constant as &MIRConstantExpression);
+            },
+            _ => {}
+        }
+    }
+
+    fn ReachValue(&mut this, value: &MIRValue) {
+        match value.kind {
+            MIRValueKind::DeclarationReference => {
+                this.Reach((value as &MIRDeclarationReference).declaration);
+            },
+            MIRValueKind::Constant => {
+                this.ReachConstant(value as &MIRConstant);
+            },
+            _ => {}
+        }
+    }
+
+    fn IsNameByte(&this, byte: u8) -> bool {
+        byte.IsAsciiAlphanumeric() || byte == b'_' || byte == b'.' || byte == b'$' || byte >= 128
+    }
+
+    fn ReachName(&mut this, name: &String) {
+        let Some(declaration) = this.named.Lookup(name) else { return; };
+        if declaration.kind != MIRDeclarationKind::Constant { (declaration as &mut MIRLinkableDeclaration).exported = true; }
+        this.Reach(declaration);
+    }
+
+    fn ReachWord(&mut this, word: &str) {
+        this.ReachName(&word.ToString());
+        if word.Length() > 1 && (word[0] == b'$' || word[0] == b'_') { this.ReachWord(word[1..]); }
+    }
+
+    fn ReachAssembly(&mut this, text: &str) {
+        let mut start: usize = 0;
+
+        for i in 0..=text.Length() {
+            if i < text.Length() && this.IsNameByte(text[i]) { continue; }
+            if i > start { this.ReachWord(text[start..i]); }
+            start = i + 1;
+        }
+    }
+
+    fn ReachInstruction(&mut this, instruction: &MIRInstruction) {
+        for operand in MIROperands(instruction) { this.ReachValue(operand); }
+
+        if instruction.kind == MIRInstructionKind::Assembly {
+            this.ReachAssembly(&(instruction as &MIRAssemblyInstruction).text.Replace("$$", "$"));
+        }
+    }
+
+    fn ReachContents(&mut this, declaration: &MIRDeclaration) {
+        match declaration.kind {
+            MIRDeclarationKind::Function => {
+                let function = declaration as &MIRFunctionDeclaration;
+                if function.blocks.Empty() { this.ReachName(&function.name); }
+
+                for block in function.blocks {
+                    for instruction in block.instructions { this.ReachInstruction(instruction); }
+                    if let Some(terminator) = block.terminator { this.ReachInstruction(terminator); }
+                }
+            },
+            MIRDeclarationKind::Static => {
+                let _static = declaration as &MIRStaticDeclaration;
+                if let Some(initializer) = _static.initializer { this.ReachValue(initializer); } else { this.ReachName(&_static.name); }
+            },
+            MIRDeclarationKind::Constant => {
+                this.ReachValue((declaration as &MIRConstantDeclaration).initializer);
+            },
+            MIRDeclarationKind::Assembly => {
+                this.ReachAssembly(&(declaration as &MIRAssemblyDeclaration).text);
+            },
+            _ => {}
+        }
+    }
+
+    fn IsRoot(&this, declaration: &MIRDeclaration) -> bool {
+        match declaration.kind {
+            MIRDeclarationKind::Function | MIRDeclarationKind::Static => (declaration as &MIRLinkableDeclaration).exported,
+            MIRDeclarationKind::Constant => false,
+            _ => true
+        }
+    }
+
+    fn IsDefinition(&this, declaration: &MIRDeclaration) -> bool {
+        match declaration.kind {
+            MIRDeclarationKind::Function => !(declaration as &MIRFunctionDeclaration).blocks.Empty(),
+            MIRDeclarationKind::Static => (declaration as &MIRStaticDeclaration).initializer.IsSome(),
+            MIRDeclarationKind::Constant => true,
+            _ => false
+        }
+    }
+
+    fn AddName(&mut this, declaration: &mut MIRTypedDeclaration) {
+        this.named[&declaration.name] = declaration;
+        this.named[Mangler::AssemblyName(&declaration.name)] = declaration;
+    }
+
+    pub fn Run(&mut this) {
+        for declaration in this.module.declarations {
+            if this.IsDefinition(declaration) { this.AddName(declaration as &mut MIRTypedDeclaration); }
+            if this.IsRoot(declaration) { this.Reach(declaration); }
+        }
+
+        while let Some(declaration) = this.pending.PopBack() {
+            this.ReachContents(declaration);
+        }
+
+        let mut kept = Vector<&mut MIRDeclaration>();
+
+        for declaration in this.module.declarations {
+            if this.reachable.Contains(&(declaration as *MIRDeclaration)) { kept.PushBack(declaration); }
+        }
+
+        this.module.declarations = kept;
     }
 }
 
@@ -799,7 +1000,7 @@ class MIRInlineFunctions {
         for declaration in module.declarations {
             if declaration.kind != MIRDeclarationKind::Function { continue; }
             let function = declaration as &mut MIRFunctionDeclaration;
-            function.inline_size = if this.IsCandidate(function) { this.Size(function) } else { MIR_INLINE_LIMIT + 1 };
+            (function.inlinable, function.inline_size) = (this.IsCandidate(function) && !this.IsForcedRecursion(function), this.Size(function));
         }
 
         for declaration in module.declarations {
@@ -808,14 +1009,49 @@ class MIRInlineFunctions {
             if function.blocks.Empty() { continue; }
             if !this.InlineCalls(function) { continue; }
             changed = true;
-            if function.inline_size <= MIR_INLINE_LIMIT { function.inline_size = this.Size(function); }
+            function.inline_size = this.Size(function);
         }
 
         changed
     }
 
+    fn Callees(&this, function: &MIRFunctionDeclaration) -> Vector<&mut MIRFunctionDeclaration> {
+        let mut callees = Vector<&mut MIRFunctionDeclaration>();
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if instruction.kind != MIRInstructionKind::Call { continue; }
+                if let Some(callee) = this.Callee(instruction as &MIRCallInstruction) { callees.PushBack(callee); }
+            }
+        }
+
+        callees
+    }
+
+    fn IsForcedRecursion(&this, function: &MIRFunctionDeclaration) -> bool {
+        if function.inline != ASTInlineKind::Always { return false; }
+        let mut visited = Set<*MIRDeclaration>();
+        let mut pending = this.Callees(function);
+
+        while let Some(callee) = pending.PopBack() {
+            if SameObject(callee, function) { return true; }
+            if callee.inline == ASTInlineKind::Always && visited.Insert(callee) { pending += this.Callees(callee); }
+        }
+
+        false
+    }
+
+    fn Limit(&this, callee: &MIRFunctionDeclaration) -> usize {
+        match callee.inline {
+            ASTInlineKind::None => MIR_INLINE_LIMIT,
+            ASTInlineKind::Hint => MIR_INLINE_HINT_LIMIT,
+            ASTInlineKind::Always => MIR_INLINE_ALWAYS_LIMIT,
+            ASTInlineKind::Never => 0
+        }
+    }
+
     fn IsCandidate(&this, callee: &MIRFunctionDeclaration) -> bool {
-        if callee.blocks.Empty() || this.Size(callee) > MIR_INLINE_LIMIT { return false; }
+        if callee.blocks.Empty() || this.Size(callee) > this.Limit(callee) { return false; }
         if callee._type.kind != MIRTypeKind::Function || (callee._type as &MIRFunctionType).var_arg { return false; }
         if callee.return_attributes.sret.IsSome() { return false; }
 
@@ -855,7 +1091,7 @@ class MIRInlineFunctions {
     }
 
     fn IsInlinable(&this, caller: &MIRFunctionDeclaration, call: &MIRCallInstruction, callee: &MIRFunctionDeclaration) -> bool {
-        if SameObject(callee, caller) || callee.inline_size > MIR_INLINE_LIMIT { return false; }
+        if SameObject(callee, caller) || !callee.inlinable || callee.inline_size > this.Limit(callee) { return false; }
         if callee.parameters.Length() != call.arguments.Length() || call.return_attributes.sret.IsSome() { return false; }
 
         for attributes in call.attributes {
@@ -876,7 +1112,7 @@ class MIRInlineFunctions {
 
     fn InlineCalls(&mut this, function: &mut MIRFunctionDeclaration) -> bool {
         let mut replacements = Map<*MIRValue, &MIRValue>();
-        let mut budget = MIR_INLINE_BUDGET;
+        let (mut budget, mut always_budget) = (MIR_INLINE_BUDGET, MIR_INLINE_ALWAYS_BUDGET);
         let mut changed = false;
         let mut b: usize = 0;
 
@@ -893,9 +1129,10 @@ class MIRInlineFunctions {
 
                     if callee.IsSome() && this.IsInlinable(function, call, callee.Unwrap()) {
                         let size = callee.Unwrap().inline_size;
+                        let available = if callee.Unwrap().inline == ASTInlineKind::Always { &mut always_budget } else { &mut budget };
 
-                        if size <= budget {
-                            budget -= size;
+                        if size <= *available {
+                            *available -= size;
                             this.InlineCall(function, block, i, call, callee.Unwrap(), &mut replacements);
                             changed = true;
                             break;

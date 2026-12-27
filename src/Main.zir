@@ -31,6 +31,7 @@ use src::MIRLowerer::MIRLowerer;
 use src::MIRPasses::{MIRPassKind, MIRPassManager};
 use src::Module::LibraryUse;
 use src::Parser::Parser;
+use src::Preprocessor::Preprocessor;
 use src::SvarogEmitter::SvarogEmitter;
 use src::Target::{Target, TargetBackend};
 
@@ -40,8 +41,8 @@ use std::thrd::Thread;
 #[endif]
 
 #[if !SVAROG]
+use std::proc::Exit;
 use std::str::FromC;
-use std::sys::Exit;
 use src::Assembler::Assembler;
 use src::LLVMLowerer::LLVMLowerer;
 use src::Package::Package;
@@ -197,9 +198,9 @@ fn PrintUsage(executable: &String) {
     WriteLine("  -I <dir>                 Add directory to include search path");
     WriteLine("  -L <dir>                 Add directory to library search path");
     WriteLine("  -l <name>                Link against library <name>");
-    WriteLine("  -D <macro>               Define a macro");
+    WriteLine("  -D <name>                Define a name for '#[if]'");
     WriteLine("  -O<level>, -O            Optimization level (0, 1, 2, 3) [-O defaults to -O2]");
-    WriteLine("  -g                       Enable debug information");
+    WriteLine("  -g                       Enable debug information and define 'DEBUG'");
     WriteLine("  -c                       Only run preprocess, compile, and assemble steps");
     WriteLine("  -S                       Only run preprocess and compilation steps");
     WriteLine("  -package <name>          Compile a library package, such as 'std', ahead of time");
@@ -241,11 +242,10 @@ fn FormatElapsedSeconds(start: &Instant) -> String {
 #[if !SVAROG && !TRIGLAV]
 const COMPILER_STACK_SIZE: usize = 512 * 1024 * 1024;
 
-fn Main(args: &mut Vector<String>) -> i32 {
-    let arguments = args.Copy();
+fn Main(args: Vector<String>) -> i32 {
     let result = Shared<i32>(1);
     let output = result.Copy();
-    let mut compiler = Thread::Spawn(move || { **output = Compile(&arguments); }, COMPILER_STACK_SIZE);
+    let mut compiler = Thread::Spawn(move || { **output = Compile(&args); }, COMPILER_STACK_SIZE);
 
     if !compiler.Started() {
         WriteLine("\x1b[31mFailed to start the compiler thread.\x1b[0m");
@@ -256,8 +256,8 @@ fn Main(args: &mut Vector<String>) -> i32 {
     **result
 }
 #[else]
-fn Main(args: &mut Vector<String>) -> i32 {
-    Compile(args)
+fn Main(args: Vector<String>) -> i32 {
+    Compile(&args)
 }
 #[endif]
 
@@ -460,6 +460,11 @@ fn Compile(args: &Vector<String>) -> i32 {
                     }
                 }
 
+                if !Preprocessor::IsName(&define) {
+                    Logger::Log("'-D' expects a name such as 'DEBUG', not '" + define + "'.", LogSeverity::Error);
+                    return 1;
+                }
+
                 defines.Insert(define);
             },
             "-target" => {
@@ -543,6 +548,9 @@ fn Compile(args: &Vector<String>) -> i32 {
     if triple.Contains("darwin") || triple.Contains("apple") || ((triple.Contains("linux") || triple.Contains("windows")) && !freestanding) {
         defines.Insert("LIBC".ToString());
     }
+
+    if freestanding { defines.Insert("FREESTANDING".ToString()); }
+    if debug { defines.Insert("DEBUG".ToString()); }
 
 #[if !SVAROG]
     if !package_name.Empty() { return if Package::Build(&package_name, &triple, &arch, &include_paths, &defines) { 0 } else { 1 }; }
@@ -656,9 +664,12 @@ fn Compile(args: &Vector<String>) -> i32 {
                     hir_lowerer.context.arena.Reset();
                     WriteLine("MIR module lowered in " + FormatElapsedSeconds(&mir_start) + " seconds.");
 
+                    let mut pass_manager = MIRPassManager(&mut mir_lowerer.context);
+                    pass_manager.Add(MIRPassKind::RemoveUnreachable);
+
                     if target.backend == TargetBackend::Svarog {
-                        let mut pass_manager = MIRPassManager(&mut mir_lowerer.context);
                         pass_manager.Add(MIRPassKind::InlineFunctions);
+                        pass_manager.Add(MIRPassKind::RemoveUnreachable);
                         pass_manager.Add(MIRPassKind::ReorderBlocks);
                         pass_manager.Add(MIRPassKind::PromoteAllocas);
                         pass_manager.Add(MIRPassKind::FoldConstants);
@@ -666,10 +677,11 @@ fn Compile(args: &Vector<String>) -> i32 {
                         pass_manager.Add(MIRPassKind::RemoveRedundantLoads);
                         pass_manager.Add(MIRPassKind::RemoveDeadCode);
                         pass_manager.Add(MIRPassKind::ReorderBlocks);
-                        let passes_start = Instant::Now();
-                        pass_manager.Run(mir_module.Unwrap());
-                        WriteLine("MIR passes ran in " + FormatElapsedSeconds(&passes_start) + " seconds.");
                     }
+
+                    let passes_start = Instant::Now();
+                    pass_manager.Run(mir_module.Unwrap());
+                    WriteLine("MIR passes ran in " + FormatElapsedSeconds(&passes_start) + " seconds.");
 
                     if emit_mir { WriteOutput(name + ".mir", mir_module.Unwrap().ToString()); }
 
@@ -880,13 +892,14 @@ fn Compile(args: &Vector<String>) -> i32 {
         }
 
 #[if !SVAROG]
-        if opt_level != LLVMCodeGenOptLevel::LLVMCodeGenLevelNone && extension == "zir" {
-            let passes = match opt_level {
-                LLVMCodeGenOptLevel::LLVMCodeGenLevelLess => "default<O1>",
-                LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault => "default<O2>",
-                _ => "default<O3>"
-            };
+        let passes = match opt_level {
+            LLVMCodeGenOptLevel::LLVMCodeGenLevelNone => if llvm_lowerer.forces_inline { "always-inline" } else { "" },
+            LLVMCodeGenOptLevel::LLVMCodeGenLevelLess => "default<O1>",
+            LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault => "default<O2>",
+            _ => "default<O3>"
+        };
 
+        if extension == "zir" && !passes.Empty() {
             let error = target.Optimize(module, passes);
 
             if !error.Empty() {
@@ -941,7 +954,7 @@ fn Compile(args: &Vector<String>) -> i32 {
     }
 
     if !entry_found && !freestanding {
-        Logger::Log("The program has no 'Main' function, add 'fn Main(args: &mut Vector<String>) -> i32'.", LogSeverity::Error);
+        Logger::Log("The program has no 'Main' function, add 'fn Main(args: Vector<String>) -> i32'.", LogSeverity::Error);
         return 1;
     }
 

@@ -15,9 +15,10 @@
  */
 
 use std::map::Map;
+use std::ptr::SameObject;
 use std::set::Set;
 use std::str::FromC;
-use std::sys::SameObject;
+use src::AST::ASTInlineKind;
 use src::Logger::{LogSeverity, Logger};
 use src::MIR::*;
 use src::MIRAnalysis::MIROperands;
@@ -46,6 +47,7 @@ pub class LLVMLowerer {
     freestanding: bool,
     no_red_zone: bool,
     linked = Set<String>(),
+    pub forces_inline = false,
     unit: Option<String> = None;
 
     LLVMLowerer(&mut this, target: &Target, freestanding: bool, no_red_zone: bool) {
@@ -304,6 +306,8 @@ pub class LLVMLowerer {
 
         this.AddAttributes(value, LLVMAttributeIndex::LLVMAttributeReturnIndex, &function.return_attributes, false);
 
+        this.AddInlineAttribute(value, function.inline);
+
         unsafe {
             if this.freestanding {
                 let attribute = LLVMCreateStringAttribute(this.context, "no-stack-arg-probe", 18, "", 0);
@@ -322,6 +326,22 @@ pub class LLVMLowerer {
                 let attribute = LLVMCreateStringAttribute(this.context, "target-features", 15, this.target.features.Data(), this.target.features.Length() as u32);
                 LLVMAddAttributeAtIndex(value, LLVMAttributeIndex::LLVMAttributeFunctionIndex, attribute);
             }
+        }
+    }
+
+    fn AddInlineAttribute(&mut this, value: LLVMValueRef, inline: ASTInlineKind) {
+        let name = match inline {
+            ASTInlineKind::None => { return; },
+            ASTInlineKind::Hint => "inlinehint",
+            ASTInlineKind::Always => "alwaysinline",
+            ASTInlineKind::Never => "noinline"
+        };
+
+        this.forces_inline = this.forces_inline || inline == ASTInlineKind::Always;
+
+        unsafe {
+            let attribute = LLVMCreateEnumAttribute(this.context, LLVMGetEnumAttributeKindForName(name.ToString().Data(), name.Length()), 0);
+            LLVMAddAttributeAtIndex(value, LLVMAttributeIndex::LLVMAttributeFunctionIndex, attribute);
         }
     }
 
@@ -394,7 +414,13 @@ pub class LLVMLowerer {
     fn DefinedLinkage(&this, declaration: &MIRLinkableDeclaration) -> LLVMLinkage {
         if declaration.shared { return LLVMLinkage::LLVMLinkOnceODRLinkage; }
         if this.IsElsewhere(declaration) { return LLVMLinkage::LLVMAvailableExternallyLinkage; }
-        if this.unit.IsSome() || declaration.owner.Empty() || !declaration.mangled { LLVMLinkage::LLVMExternalLinkage } else { LLVMLinkage::LLVMLinkOnceODRLinkage }
+        if this.unit.IsSome() || !declaration.mangled { return LLVMLinkage::LLVMExternalLinkage; }
+
+        if declaration.owner.Empty() {
+            if declaration.exported { LLVMLinkage::LLVMExternalLinkage } else { LLVMLinkage::LLVMInternalLinkage }
+        } else {
+            if declaration.exported { LLVMLinkage::LLVMWeakODRLinkage } else { LLVMLinkage::LLVMLinkOnceODRLinkage }
+        }
     }
 
     fn SetLinkage(&this, value: LLVMValueRef, declaration: &MIRLinkableDeclaration, defined: bool) {
@@ -407,7 +433,8 @@ pub class LLVMLowerer {
 
         unsafe { LLVMSetLinkage(value, linkage); }
         let separate = defined && this.unit.IsSome() && linkage == LLVMLinkage::LLVMExternalLinkage;
-        if (!separate && linkage != LLVMLinkage::LLVMLinkOnceODRLinkage) || !this.target.HasComdat() { return; }
+        let merged = linkage == LLVMLinkage::LLVMLinkOnceODRLinkage || linkage == LLVMLinkage::LLVMWeakODRLinkage;
+        if (!separate && !merged) || !this.target.HasComdat() { return; }
 
         unsafe {
             let comdat = LLVMGetOrInsertComdat(this.module, declaration.name.Data());
@@ -635,7 +662,25 @@ pub class LLVMLowerer {
         }
     }
 
+    fn IsLargeZero(&mut this, store: &MIRStoreInstruction) -> bool {
+        if store._volatile || store.value.kind != MIRValueKind::Constant || (store.value as &MIRConstant).kind != MIRConstantKind::Null { return false; }
+        unsafe { LLVMABISizeOfType(this.target.layout, this.LowerType(store.value._type)) > LARGE_COPY_SIZE }
+    }
+
+    fn LowerLargeZero(&mut this, store: &MIRStoreInstruction) -> LLVMValueRef {
+        let target = this.LowerValue(store.pointer);
+        if target == null { return null; }
+        let _type = this.LowerType(store.value._type);
+
+        unsafe {
+            let alignment = if store.alignment != 0 { store.alignment } else { LLVMABIAlignmentOfType(this.target.layout, _type) };
+            let size = LLVMConstInt(LLVMInt64TypeInContext(this.context), LLVMABISizeOfType(this.target.layout, _type), 0);
+            LLVMBuildMemSet(this.builder, target, LLVMConstInt(LLVMInt8TypeInContext(this.context), 0, 0), size, alignment)
+        }
+    }
+
     fn LowerStoreInstruction(&mut this, store: &MIRStoreInstruction) -> LLVMValueRef {
+        if this.IsLargeZero(store) { return this.LowerLargeZero(store); }
         if let Some(load) = this.copies.Lookup(&(store as *MIRInstruction)) { return this.LowerLargeCopy(load, store); }
         let value = this.LowerValue(store.value);
         if value == null { return null; }

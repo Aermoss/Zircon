@@ -15,7 +15,7 @@
  */
 
 use std::arena::Arena;
-use std::sys::SameObject;
+use std::ptr::SameObject;
 use std::sys::HostUnsigned;
 use src::AST::*;
 use src::Lexer::Lexer;
@@ -28,6 +28,7 @@ const MAX_NESTING: usize = 4096;
 pub class Parser {
     pub arena = Arena(),
     pub uses = Vector<&mut ASTUseDeclaration>(),
+    deprecated = Vector<SourceSpan>(),
     tokens = Vector<Token>(),
     previous = SourceSpan { file: 0, start: 0, end: 0 },
     index: usize = 0,
@@ -249,7 +250,7 @@ pub class Parser {
                 let next = this.Peek(index);
 
                 return next._type != TokenType::Identifier && next._type != TokenType::Integer && next._type != TokenType::Float && next._type != TokenType::String && next._type != TokenType::ByteString
-                    && next._type != TokenType::Character && next._type != TokenType::Byte && next._type != TokenType::True && next._type != TokenType::False && next._type != TokenType::Null;
+                    && next._type != TokenType::Embedded && next._type != TokenType::Character && next._type != TokenType::Byte && next._type != TokenType::True && next._type != TokenType::False && next._type != TokenType::Null;
             }
         }
     }
@@ -414,6 +415,10 @@ pub class Parser {
                 this.Advance();
                 this.New<ASTByteStringLiteral>(Lexer::Unescape(token.span), token.span)
             },
+            TokenType::Embedded => {
+                this.Advance();
+                this.New<ASTByteStringLiteral>(Sources().Embedded(token.span).Copy(), token.span)
+            },
             TokenType::Null => {
                 this.Advance();
                 this.New<ASTNullLiteral>(token.span)
@@ -522,7 +527,7 @@ pub class Parser {
     fn ParseLambdaExpression(&mut this) -> Option<&ASTExpression> {
         let token = this.Current();
         let moves = this.Match(TokenType::Move);
-        let function = this.New<ASTFunctionDeclaration>("<lambda>".ToString(), false, false, false, false, false, false, false, token.span);
+        let function = this.New<ASTFunctionDeclaration>("<lambda>".ToString(), false, false, false, false, ASTInlineKind::None, false, false, false, token.span);
 
         if !this.Match(TokenType::Or) {
             if !this.ExpectSuccess(TokenType::BitwiseOr) { return None; }
@@ -739,7 +744,26 @@ pub class Parser {
         this.Nest(Option<&ASTExpression>::None, |parser: &mut Parser| parser.ParseUnaryNode())
     }
 
+    fn RejectRemovedMemoryExpression(&mut this) -> bool {
+        let token = this.Current();
+        if token._type != TokenType::Identifier { return false; }
+        let (text, next) = (token.Text(), this.Peek(1)._type);
+
+        if text == "new" && next == TokenType::Identifier {
+            Logger::Log("There is no 'new'; create the object with 'Unique<T>(...)', and use 'Unique<T>(...).Release()' for a raw pointer.", &token, LogSeverity::Error);
+            return true;
+        }
+
+        if text == "delete" && (next == TokenType::Identifier || next == TokenType::This || (next == TokenType::LeftBracket && this.Peek(2)._type == TokenType::RightBracket)) {
+            Logger::Log("There is no 'delete'; an owner such as 'Unique<T>' frees its object, use 'Unique<T>::FromRaw(pointer)' for a raw pointer.", &token, LogSeverity::Error);
+            return true;
+        }
+
+        false
+    }
+
     fn ParseUnaryNode(&mut this) -> Option<&ASTExpression> {
+        if this.RejectRemovedMemoryExpression() { return None; }
         let token = this.Current();
 
         Some(match token._type {
@@ -763,38 +787,6 @@ pub class Parser {
                 this.Advance();
                 let expression = this.ParseUnaryExpression()?;
                 this.New<ASTUnaryExpression>(ASTUnaryKind::Not, expression, false, token.span)
-            },
-            TokenType::New => {
-                this.Advance();
-                let _type = this.ParseType()?;
-                let _new = this.New<ASTNewExpression>(_type, token.span);
-
-                if this.Match(TokenType::LeftBracket) {
-                    _new.size = Some(this.ParseExpression()?);
-                    if !this.ExpectSuccess(TokenType::RightBracket) { return None; }
-                } else if this.Match(TokenType::LeftParen) {
-                    _new.initialized = true;
-
-                    if !this.Match(TokenType::RightParen) {
-                        while this.Current()._type != TokenType::RightParen {
-                            let argument = this.ParseExpression()?;
-                            _new.arguments.PushBack(argument);
-                            if !this.Match(TokenType::Comma) { break; }
-                        }
-
-                        if !this.ExpectSuccess(TokenType::RightParen) { return None; }
-                    }
-                }
-
-                this.Finish(_new);
-                _new
-            },
-            TokenType::Delete => {
-                this.Advance();
-                let array = this.Match(TokenType::LeftBracket);
-                if array && !this.ExpectSuccess(TokenType::RightBracket) { return None; }
-                let expression = this.ParseExpression()?;
-                this.New<ASTDeleteExpression>(expression, array, token.span)
             },
             TokenType::Await => {
                 this.Advance();
@@ -1504,8 +1496,20 @@ pub class Parser {
         }
     }
 
-    fn ParseAttributes(&mut this) -> Vector<(String, Vector<&ASTExpression>)> {
-        let mut attributes = Vector<(String, Vector<&ASTExpression>)>();
+    fn ParseDeprecation(&this, attributes: &mut ASTAttributes, arguments: &Vector<&ASTExpression>, token: Token) {
+        if attributes.deprecated.IsSome() {
+            Logger::Log("Attribute 'deprecated' already set.", &token, LogSeverity::Error);
+        } else if arguments.Empty() {
+            attributes.deprecated = Some(String());
+        } else if arguments.Length() == 1 && arguments[0].kind == ASTExpressionKind::Literal && (arguments[0] as &ASTLiteral).kind == ASTLiteralKind::String {
+            attributes.deprecated = Some((arguments[0] as &ASTStringLiteral).value.Copy());
+        } else {
+            Logger::Log("Attribute 'deprecated' takes at most a message, such as '@deprecated(\"use 'Open' instead\")'.", &token, LogSeverity::Error);
+        }
+    }
+
+    fn ParseAttributes(&mut this) -> ASTAttributes {
+        let mut attributes = ASTAttributes();
 
         while this.Match(TokenType::At) {
             let mut pair = (String(), Vector<&ASTExpression>());
@@ -1528,7 +1532,11 @@ pub class Parser {
                 }
             }
 
-            attributes.PushBack(pair);
+            if pair.0 == "deprecated" {
+                this.ParseDeprecation(&mut attributes, &pair.1, identifier);
+            } else {
+                attributes.items.PushBack(pair);
+            }
         }
 
         attributes
@@ -1700,13 +1708,13 @@ pub class Parser {
         Some(declaration)
     }
 
-    fn ParseUsePath(&mut this, path: &Vector<String>, items: &mut Vector<ASTUseItem>) -> bool {
-        let parsed = this.Enter() && this.ParseUseItems(path, items);
+    fn ParseUsePath(&mut this, path: &Vector<String>, parent: SourceSpan, items: &mut Vector<ASTUseItem>) -> bool {
+        let parsed = this.Enter() && this.ParseUseItems(path, parent, items);
         this.Leave();
         parsed
     }
 
-    fn ParseUseItems(&mut this, path: &Vector<String>, items: &mut Vector<ASTUseItem>) -> bool {
+    fn ParseUseItems(&mut this, path: &Vector<String>, mut parent: SourceSpan, items: &mut Vector<ASTUseItem>) -> bool {
         let mut path = path.Copy();
 
         loop {
@@ -1718,13 +1726,13 @@ pub class Parser {
                     return false;
                 }
 
-                items.PushBack(ASTUseItem(path, String(), true, token.span));
+                items.PushBack(ASTUseItem(path, String(), true, token.span, parent));
                 return true;
             }
 
             if this.Match(TokenType::LeftBrace) {
                 while this.Current()._type != TokenType::RightBrace && this.Current()._type != TokenType::EndOfFile {
-                    if !this.ParseUsePath(&path, items) { return false; }
+                    if !this.ParseUsePath(&path, parent, items) { return false; }
                     if !this.Match(TokenType::Comma) { break; }
                 }
 
@@ -1734,7 +1742,12 @@ pub class Parser {
             let identifier = this.Expect(TokenType::Identifier);
             if identifier._type == TokenType::Unknown { return false; }
             path.PushBack(identifier.Text());
-            if this.Match(TokenType::DoubleColon) { continue; }
+
+            if this.Match(TokenType::DoubleColon) {
+                parent = identifier.span;
+                continue;
+            }
+
             let mut alias = identifier.Text();
 
             if this.Match(TokenType::As) {
@@ -1743,7 +1756,7 @@ pub class Parser {
                 alias = name.Text();
             }
 
-            items.PushBack(ASTUseItem(path, alias, false, identifier.span));
+            items.PushBack(ASTUseItem(path, alias, false, identifier.span, parent));
             return true;
         }
     }
@@ -1752,18 +1765,50 @@ pub class Parser {
         let token = this.Expect(TokenType::Use);
         if token._type == TokenType::Unknown { return None; }
         let declaration = this.New<ASTUseDeclaration>(token.span);
-        if !this.ParseUsePath(&Vector<String>(), &mut declaration.items) { return None; }
+        if !this.ParseUsePath(&Vector<String>(), token.span, &mut declaration.items) { return None; }
         if !this.ExpectSuccess(TokenType::Semicolon) { return None; }
         this.uses.PushBack(declaration);
         Some(declaration)
     }
 
-    fn ParseDeclarationNode(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&mut ASTDeclaration> {
+    fn Deprecate(&mut this, declaration: &mut ASTDeclaration, attributes: &ASTAttributes) {
+        if attributes.deprecated.IsNone() { return; }
+        declaration.deprecated = attributes.deprecated.Copy();
+        this.deprecated.PushBack(SourceSpan { file: declaration.span.file, start: declaration.span.start, end: this.previous.end });
+    }
+
+    fn CheckAttributes(&this, attributes: &ASTAttributes, token: Token) -> bool {
+        for attribute in attributes.items {
+            Logger::Log("Invalid attribute '" + attribute.0 + "'.", &token, LogSeverity::Error);
+            return false;
+        }
+
+        if attributes.deprecated.IsNone() || token._type == TokenType::Protocol || token._type == TokenType::Const || token._type == TokenType::Type { return true; }
+        Logger::Log("Attribute 'deprecated' cannot be used here.", &token, LogSeverity::Error);
+        false
+    }
+
+    fn ParsePlainDeclaration(&mut this, attributes: &ASTAttributes, token: Token) -> Option<&mut ASTDeclaration> {
+        if !this.CheckAttributes(attributes, token) { return None; }
+
+        Some(match token._type {
+            TokenType::Extend => this.ParseExtendDeclaration()?,
+            TokenType::Protocol => this.ParseProtocolDeclaration()?,
+            TokenType::Extern => this.ParseExternDeclaration()?,
+            TokenType::Const => this.ParseConstantDeclaration()?,
+            TokenType::Type => this.ParseTypeDeclaration()?,
+            TokenType::Use => this.ParseUseDeclaration()?,
+            _ => this.ParseAssemblyDeclaration()?
+        })
+    }
+
+    fn ParseDeclarationNode(&mut this, attributes: &ASTAttributes) -> Option<&mut ASTDeclaration> {
         let mut token = this.Current();
         if token._type == TokenType::Public { token = this.Peek(1); }
 
-        Some(match token._type {
-            TokenType::Function | TokenType::Unsafe => this.ParseFunctionDeclaration(attributes, false)?,
+        let declaration: &mut ASTDeclaration = match token._type {
+            TokenType::Function | TokenType::Unsafe => { return Some(this.ParseFunctionDeclaration(attributes, false)?); },
+            TokenType::Static => { return Some(this.ParseStaticDeclaration(attributes)?); },
             TokenType::Class => this.ParseClassDeclaration(attributes)?,
             TokenType::Structure => this.ParseStructureDeclaration(attributes)?,
             TokenType::Enumeration => {
@@ -1773,38 +1818,65 @@ pub class Parser {
                     this.ParseVariantDeclaration(attributes)?
                 }
             },
-            TokenType::Extend => this.ParseExtendDeclaration()?,
-            TokenType::Protocol => this.ParseProtocolDeclaration()?,
-            TokenType::Extern => this.ParseExternDeclaration()?,
-            TokenType::Const => this.ParseConstantDeclaration()?,
-            TokenType::Static => this.ParseStaticDeclaration(attributes)?,
-            TokenType::Type => this.ParseTypeDeclaration()?,
-            TokenType::Use => this.ParseUseDeclaration()?,
-            TokenType::Assembly | TokenType::Volatile => this.ParseAssemblyDeclaration()?,
+            TokenType::Extend | TokenType::Protocol | TokenType::Extern | TokenType::Const | TokenType::Type | TokenType::Use | TokenType::Assembly | TokenType::Volatile => this.ParsePlainDeclaration(attributes, token)?,
             _ => {
                 this.Advance();
                 Logger::Log("Expected declaration.", &token, LogSeverity::Error);
                 return None;
             }
-        })
+        };
+
+        this.Deprecate(declaration, attributes);
+        Some(declaration)
     }
 
-    fn ParseFunctionDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>, _class: bool) -> Option<&mut ASTFunctionDeclaration> {
-        let token = this.Current();
-        let (mut no_mangle, mut track_caller, mut must_use) = (false, false, false);
+    fn ParseInlineKind(&this, arguments: &Vector<&ASTExpression>, token: Token) -> Option<ASTInlineKind> {
+        if arguments.Empty() { return Some(ASTInlineKind::Hint); }
 
-        for attribute in attributes {
-            if attribute.0 != "nomangle" && attribute.0 != "track_caller" && attribute.0 != "must_use" {
+        if arguments.Length() == 1 && arguments[0].kind == ASTExpressionKind::Path {
+            match (arguments[0] as &ASTPathExpression).path.ToString() {
+                "always" => { return Some(ASTInlineKind::Always); },
+                "never" => { return Some(ASTInlineKind::Never); },
+                _ => {}
+            }
+        }
+
+        Logger::Log("Attribute 'inline' is written as '@inline', '@inline(always)' or '@inline(never)'.", &token, LogSeverity::Error);
+        None
+    }
+
+    fn ParseFunctionDeclaration(&mut this, attributes: &ASTAttributes, _class: bool) -> Option<&mut ASTFunctionDeclaration> {
+        let token = this.Current();
+        let function = this.ParseFunction(attributes, _class)?;
+
+        if function.inline != ASTInlineKind::None && function.body.IsNone() {
+            Logger::Log("Attribute 'inline' cannot be used on a function without a body.", &token, LogSeverity::Error);
+        }
+
+        if attributes.deprecated.IsSome() && function.name.StartsWith('~') {
+            Logger::Log("Attribute 'deprecated' cannot be used on destructors.", &token, LogSeverity::Error);
+        }
+
+        this.Deprecate(function, attributes);
+        Some(function)
+    }
+
+    fn ParseFunction(&mut this, attributes: &ASTAttributes, _class: bool) -> Option<&mut ASTFunctionDeclaration> {
+        let token = this.Current();
+        let (mut no_mangle, mut track_caller, mut must_use, mut inline) = (false, false, false, ASTInlineKind::None);
+
+        for attribute in attributes.items {
+            if attribute.0 != "nomangle" && attribute.0 != "track_caller" && attribute.0 != "must_use" && attribute.0 != "inline" {
                 Logger::Log("Invalid attribute '" + attribute.0 + "'.", &token, LogSeverity::Error);
                 return None;
             }
 
-            if attribute.1.Length() != 0 {
+            if attribute.1.Length() != 0 && attribute.0 != "inline" {
                 Logger::Log("Invalid number of arguments for attribute '" + attribute.0 + "'.", &token, LogSeverity::Error);
                 return None;
             }
 
-            if (attribute.0 == "nomangle" && no_mangle) || (attribute.0 == "track_caller" && track_caller) || (attribute.0 == "must_use" && must_use) {
+            if (attribute.0 == "nomangle" && no_mangle) || (attribute.0 == "track_caller" && track_caller) || (attribute.0 == "must_use" && must_use) || (attribute.0 == "inline" && inline != ASTInlineKind::None) {
                 Logger::Log("Attribute '" + attribute.0 + "' already set.", &token, LogSeverity::Error);
                 return None;
             }
@@ -1813,6 +1885,8 @@ pub class Parser {
                 no_mangle = true;
             } else if attribute.0 == "must_use" {
                 must_use = true;
+            } else if attribute.0 == "inline" {
+                inline = this.ParseInlineKind(&attribute.1, token)?;
             } else {
                 track_caller = true;
             }
@@ -1864,7 +1938,7 @@ pub class Parser {
             return None;
         }
 
-        let function = this.New<ASTFunctionDeclaration>(name, public, no_mangle, track_caller, must_use, _virtual, _override, _unsafe, token.span);
+        let function = this.New<ASTFunctionDeclaration>(name, public, no_mangle, track_caller, must_use, inline, _virtual, _override, _unsafe, token.span);
 
         if this.Match(TokenType::Less) {
             function.generic = true;
@@ -2019,11 +2093,11 @@ pub class Parser {
         false
     }
 
-    fn ParseClassDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&mut ASTClassDeclaration> {
+    fn ParseClassDeclaration(&mut this, attributes: &ASTAttributes) -> Option<&mut ASTClassDeclaration> {
         let token = this.Expect(TokenType::Class);
         if token._type == TokenType::Unknown { return None; }
 
-        for attribute in attributes {
+        for attribute in attributes.items {
             if attribute.0 == "packed" {
                 Logger::Log("Attribute 'packed' can only be used on structures, not classes.", &token, LogSeverity::Error);
             } else {
@@ -2115,12 +2189,12 @@ pub class Parser {
         Some(_class)
     }
 
-    fn ParseStructureDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&mut ASTStructureDeclaration> {
+    fn ParseStructureDeclaration(&mut this, attributes: &ASTAttributes) -> Option<&mut ASTStructureDeclaration> {
         let token = this.Expect(TokenType::Structure);
         if token._type == TokenType::Unknown { return None; }
         let mut packed = false;
 
-        for attribute in attributes {
+        for attribute in attributes.items {
             if attribute.0 != "packed" {
                 Logger::Log("Invalid attribute '" + attribute.0 + "'.", &token, LogSeverity::Error);
                 return None;
@@ -2227,11 +2301,11 @@ pub class Parser {
         Some(this.New<ASTFieldDeclaration>(token.Text(), _type, initializer, public, token.span))
     }
 
-    fn ParseEnumerationDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&mut ASTEnumerationDeclaration> {
+    fn ParseEnumerationDeclaration(&mut this, attributes: &ASTAttributes) -> Option<&mut ASTEnumerationDeclaration> {
         let token = this.Expect(TokenType::Enumeration);
         if token._type == TokenType::Unknown { return None; }
 
-        for attribute in attributes {
+        for attribute in attributes.items {
             Logger::Log("Invalid attribute '" + attribute.0 + "'.", &token, LogSeverity::Error);
             return None;
         }
@@ -2281,11 +2355,11 @@ pub class Parser {
         Some(enumeration)
     }
 
-    fn ParseVariantDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&mut ASTVariantDeclaration> {
+    fn ParseVariantDeclaration(&mut this, attributes: &ASTAttributes) -> Option<&mut ASTVariantDeclaration> {
         let token = this.Expect(TokenType::Enumeration);
         if token._type == TokenType::Unknown { return None; }
 
-        for attribute in attributes {
+        for attribute in attributes.items {
             Logger::Log("Invalid attribute '" + attribute.0 + "'.", &token, LogSeverity::Error);
             return None;
         }
@@ -2461,12 +2535,12 @@ pub class Parser {
         Some(this.New<ASTConstantDeclaration>(identifier.Text(), _type, initializer, token.span))
     }
 
-    fn ParseStaticDeclaration(&mut this, attributes: &Vector<(String, Vector<&ASTExpression>)>) -> Option<&mut ASTStaticDeclaration> {
+    fn ParseStaticDeclaration(&mut this, attributes: &ASTAttributes) -> Option<&mut ASTStaticDeclaration> {
         let token = this.Expect(TokenType::Static);
         if token._type == TokenType::Unknown { return None; }
         let mut alignment: Option<&ASTExpression> = None;
 
-        for attribute in attributes {
+        for attribute in attributes.items {
             if attribute.0 == "align" {
                 if attribute.1.Length() != 1 {
                     Logger::Log("Invalid number of arguments for attribute '" + attribute.0 + "'.", &token, LogSeverity::Error);
@@ -2497,6 +2571,7 @@ pub class Parser {
         }
 
         if !this.ExpectSuccess(TokenType::Semicolon) { return None; }
+        this.Deprecate(_static, attributes);
         Some(_static)
     }
 
@@ -2563,12 +2638,13 @@ pub class Parser {
     pub fn ParseSynthesizedMethod(&mut this, tokens: &Vector<Token>) -> Option<&ASTFunctionDeclaration> {
         this.previous = if tokens.Empty() { SourceSpan { file: 0, start: 0, end: 0 } } else { tokens[0].span };
         (this.tokens, this.index) = (tokens.Copy(), 0);
-        Some(this.ParseFunctionDeclaration(&Vector<(String, Vector<&ASTExpression>)>(), true)?)
+        Some(this.ParseFunctionDeclaration(&ASTAttributes(), true)?)
     }
 
     pub fn Parse(&mut this, tokens: &Vector<Token>) -> Option<&ASTModule> {
         let module = this.Create<ASTModule>();
         this.uses.Clear();
+        this.deprecated.Clear();
         this.previous = if tokens.Empty() { SourceSpan { file: 0, start: 0, end: 0 } } else { tokens[0].span };
         (this.tokens, this.index) = (tokens.Copy(), 0);
 
@@ -2583,6 +2659,7 @@ pub class Parser {
             }
         }
 
+        module.deprecated = this.deprecated.Copy();
         Some(module)
     }
 }
