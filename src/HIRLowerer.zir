@@ -80,6 +80,23 @@ pub class HIRLoweringFrame {
     }
 }
 
+class HIRConstantEntry {
+    pub source: &ASTConstantDeclaration,
+    pub declaration: &mut HIRConstantDeclaration,
+    pub scope: &mut Scope,
+    pub generic: Option<&mut GenericDeclaration>,
+    pub _type: Option<&HIRType>,
+    pub instantiated: bool,
+    pub probe: bool,
+    pub active = false,
+    pub completed = false;
+
+    HIRConstantEntry(&mut this, source: &ASTConstantDeclaration, declaration: &mut HIRConstantDeclaration, scope: &mut Scope, generic: Option<&mut GenericDeclaration>, _type: Option<&HIRType>, instantiated: bool, probe: bool) {
+        (this.source, this.declaration, this.scope, this.generic, this._type) = (source, declaration, scope, generic, _type);
+        (this.instantiated, this.probe) = (instantiated, probe);
+    }
+}
+
 class HIRDeferredMethod {
     pub function: &mut HIRFunctionDeclaration,
     pub method: &ASTFunctionDeclaration,
@@ -112,9 +129,12 @@ pub class HIRLowerer {
     function_data = Map<*ASTNode, &mut HIRFunctionDeclaration>(),
     pending = false,
     lowered_types = Set<*ASTNode>(),
-    lowered_constants = Set<*ASTConstantDeclaration>(),
-    lowering_constants = Set<*ASTConstantDeclaration>(),
-    failed_constants = Set<*ASTConstantDeclaration>(),
+    constants = Vector<&mut HIRConstantEntry>(),
+    extension_scopes = Map<*ASTNode, &mut Scope>(),
+    extension_modules = Map<*ASTNode, &Module>(),
+    conforming_modules = Set<*Module>(),
+    used_extensions = Map<*Module, Vector<&Module>>(),
+    declared_statics = Vector<(&ASTStaticDeclaration, &mut HIRStaticDeclaration)>(),
 
     temporaries = Vector<&HIRExpression>(),
     temporary_stack = Vector<Vector<&HIRExpression>>(),
@@ -135,6 +155,7 @@ pub class HIRLowerer {
     constructor_fields = Set<*HIRFieldDeclaration>(),
     annotated_fields = Set<*ASTFieldDeclaration>(),
     unsafe_block: Option<&ASTBlockExpression> = None,
+    evaluating = false,
     unsafe_blocks = Vector<&ASTBlockExpression>(),
     registered_unsafe_blocks = Set<*ASTBlockExpression>(),
     used_unsafe_blocks = Set<*ASTBlockExpression>(),
@@ -270,6 +291,109 @@ pub class HIRLowerer {
         this.scope_manager.CheckImportedTwice(module.scope.Unwrap());
     }
 
+    fn RecordExtension(&mut this, _extend: &ASTExtendDeclaration, module: &mut Module) {
+        for method in _extend.methods { this.extension_modules[method as &ASTNode] = module; }
+        for constant in _extend.constants { this.extension_modules[constant as &ASTNode] = module; }
+        for alias in _extend.aliases { this.extension_modules[alias as &ASTNode] = module; }
+        if !_extend.protocols.Empty() { this.conforming_modules.Insert(module); }
+    }
+
+    pub fn UseExtension(&mut this, node: &ASTNode) {
+        let Some(owner) = this.extension_modules.Lookup(&(node as *ASTNode)) else { return; };
+        let Some(user) = this.scope_manager.Home().module else { return; };
+        if SameObject(owner, user) { return; }
+        let owners = this.used_extensions.GetOrInsert(user as *Module, Vector<&Module>());
+        if !HoldsObject(&*owners, owner) { owners.PushBack(owner); }
+    }
+
+    fn IsKept(&this, module: &Module, import: &Import) -> bool {
+        module.library || import.public || import.Used()
+    }
+
+    fn FindChain(&this, module: &Module, target: &Module, kept: bool) -> Option<Vector<&mut Import>> {
+        let mut steps = Vector<(&Module, Option<&mut Import>, usize)>();
+        let mut visited = Set<*Module>();
+        let mut i: usize = 0;
+        steps.PushBack((module, None, 0));
+        visited.Insert(module);
+
+        while i < steps.Length() {
+            let current = steps[i].0;
+
+            if SameObject(current, target) {
+                let mut chain = Vector<&mut Import>();
+
+                while let Some(import) = steps[i].1 {
+                    chain.PushBack(import);
+                    i = steps[i].2;
+                }
+
+                return Some(chain);
+            }
+
+            if let Some(scope) = current.scope {
+                for import in scope.imports {
+                    let Some(next) = import.module else { continue; };
+                    if (kept && !this.IsKept(current, import)) || !visited.Insert(next) { continue; }
+                    steps.PushBack((next, Some(import), i));
+                }
+            }
+
+            i += 1;
+        }
+
+        None
+    }
+
+    fn KeepChain(&this, module: &Module, target: &Module) -> bool {
+        if this.FindChain(module, target, true).IsSome() { return true; }
+        let Some(chain) = this.FindChain(module, target, false) else { return false; };
+        for import in chain { import.used = true; }
+        true
+    }
+
+    fn KeepDirect(&this, module: &Module, target: &Module) {
+        let mut found: Option<&mut Import> = None;
+
+        for import in module.scope.Unwrap().imports {
+            if import.module.IsNone() || !SameObject(import.module.Unwrap(), target) { continue; }
+            if this.IsKept(module, import) { return; }
+            if found.IsNone() || (import.NamesModule() && !found.Unwrap().NamesModule()) { found = Some(import); }
+        }
+
+        if let Some(import) = found { import.used = true; }
+    }
+
+    fn MarkLoaded(&this, module: &Module, loaded: &mut Set<*Module>) {
+        if !loaded.Insert(module) || module.scope.IsNone() { return; }
+        for import in module.scope.Unwrap().imports { if let Some(next) = import.module { this.MarkLoaded(next, loaded); } }
+    }
+
+    fn KeepExtensionImports(&this) {
+        let Some(main) = this.modules.Iter().Find(|module| module.name.Empty()) else { return; };
+        let mut loaded = Set<*Module>();
+        let mut needed = Vector<(&Module, &Module)>();
+        if let Some(prelude) = main.prelude { this.MarkLoaded(prelude, &mut loaded); }
+
+        for module in this.modules {
+            if module.scope.IsNone() { continue; }
+
+            for owner in this.used_extensions.Get(&(module as *Module), Vector<&Module>()) {
+                if !loaded.Contains(&(owner as *Module)) { needed.PushBack((module, owner)); }
+            }
+
+            for import in module.scope.Unwrap().imports {
+                let Some(owner) = import.module else { continue; };
+                if this.conforming_modules.Contains(&(owner as *Module)) && !loaded.Contains(&(owner as *Module)) { needed.PushBack((module, owner)); }
+            }
+
+            if this.conforming_modules.Contains(&(module as *Module)) && !loaded.Contains(&(module as *Module)) { needed.PushBack((main, module)); }
+        }
+
+        for pair in needed { this.KeepDirect(pair.0, pair.1); }
+        for pair in needed { if !this.KeepChain(pair.0, pair.1) { this.KeepChain(main, pair.1); } }
+    }
+
     fn ReportUnusedImports(&this, module: &Module) {
         if module.library { return; }
 
@@ -327,8 +451,7 @@ pub class HIRLowerer {
                 if !scope.types.Contains(name) { scope.types[name] = declaration; }
             },
             ASTDeclarationKind::Constant => {
-                let constant = declaration as &ASTConstantDeclaration;
-                if !scope.constants.Contains(&constant.name) { scope.constants[&constant.name] = constant; }
+                this.module.Add(this.DeclareConstant(declaration as &ASTConstantDeclaration, scope, None, false));
             },
             _ => {}
         }
@@ -341,7 +464,11 @@ pub class HIRLowerer {
         for module in modules {
             this.modules.PushBack(module);
             this.scope_manager.AddModule(module);
-            for declaration in module.declarations { if declaration.kind != ASTDeclarationKind::Use { declarations.PushBack(declaration); } }
+
+            for declaration in module.declarations {
+                if declaration.kind != ASTDeclarationKind::Use { declarations.PushBack(declaration); }
+                if declaration.kind == ASTDeclarationKind::Extend { this.RecordExtension(declaration as &ASTExtendDeclaration, module); }
+            }
         }
 
         this.RegisterProtocols(&declarations);
@@ -354,9 +481,16 @@ pub class HIRLowerer {
 
         for declaration in declarations { this.RecordPending(declaration); }
         this.pending = true;
+        this.current_pass = HIRLoweringPass::Second;
+
+        for library in [true, false] {
+            for declaration in declarations {
+                if declaration.kind != ASTDeclarationKind::Extend || this.IsLibraryNode(declaration) != library { continue; }
+                this.DeclareExtensionConstants(declaration as &ASTExtendDeclaration);
+            }
+        }
 
         for declaration in declarations {
-            this.current_pass = HIRLoweringPass::Second;
             this.Enter(declaration);
             declared[declaration] |= this.LowerDeclarationSecondPass(declaration);
         }
@@ -371,6 +505,8 @@ pub class HIRLowerer {
             declared[declaration] |= this.LowerDeclarationThirdPass(declaration);
         }
 
+        this.LowerStaticInitializers();
+        this.CompleteConstants(None);
         this.CheckForeignFunctions();
         for module in modules { this.ValidateImports(module); }
         this.LowerGenericInstances();
@@ -405,7 +541,12 @@ pub class HIRLowerer {
         }
 
         this.ProbeGenerics();
-        if !Logger::HasError() { for module in modules { this.ReportUnusedImports(module); } }
+
+        if !Logger::HasError() {
+            this.KeepExtensionImports();
+            for module in modules { this.ReportUnusedImports(module); }
+        }
+
         this.class_data.Clear();
         this.structure_data.Clear();
         this.variant_data.Clear();
@@ -704,7 +845,7 @@ pub class HIRLowerer {
         }
     }
 
-    fn NominalDeclaration(&this, _type: &HIRType) -> Option<&HIRTypedDeclaration> {
+    pub fn NominalDeclaration(&this, _type: &HIRType) -> Option<&HIRTypedDeclaration> {
         if _type.IsClass() { return Some((_type as &HIRClassType).declaration); }
         if _type.IsStructure() { return Some((_type as &HIRStructureType).declaration); }
         if _type.IsVariant() { return Some((_type as &HIRVariantType).declaration); }
@@ -973,6 +1114,10 @@ pub class HIRLowerer {
                 if method.name == name { declared = true; }
             }
 
+            for constant in _extend.constants {
+                if constant.name == name { declared = true; }
+            }
+
             if name.Empty() {
                 if _extend.aliases.Empty() { continue; }
             } else if !declared && !this.ProvidesDefault(&_extend.protocols, name) { continue; }
@@ -1022,7 +1167,7 @@ pub class HIRLowerer {
         }
 
         this.pending_extensions.PushBack((_extend, receiver));
-        let pair = this.LowerExtensionFirstPass(receiver, &_extend.methods, &_extend.aliases, &this.ResolveProtocols(&_extend.protocols), false);
+        let pair = this.LowerExtensionFirstPass(receiver, Some(_extend), &_extend.methods, &this.ResolveProtocols(&_extend.protocols), false);
         this.pending_extensions.PopBack();
         this.scope_manager.PopScope();
         this.SwapFrame(&mut frame);
@@ -2131,6 +2276,7 @@ pub class HIRLowerer {
             this.type_scopes[_type] = scope;
         }
 
+        scope.owner = Some(_type);
         let name = "This".ToString();
 
         if !scope.Has(&name) {
@@ -2517,6 +2663,8 @@ pub class HIRLowerer {
         let clauses = if generic.declaration.kind == ASTDeclarationKind::Function { (generic.declaration as &ASTFunctionDeclaration).where_clauses.Copy() } else { Vector<(&ASTType, Vector<&ASTType>)>() };
         let Some(instance) = this.ProbeInstance(generic, &bounds, &clauses, generic.declaration) else { return; };
 
+        if generic.declaration.kind != ASTDeclarationKind::Function { this.CompleteConstants(Some(instance.declaration.Unwrap()._type)); }
+
         for function in this.InstanceMethods(instance) {
             let key = function as &HIRFunctionDeclaration;
 
@@ -2564,6 +2712,8 @@ pub class HIRLowerer {
             for function in declaration.methods {
                 if function.IsDeclaredBy(method) { function.referenced = true; }
             }
+        } else {
+            this.CompleteConstants(Some(receiver));
         }
 
         Some(declaration)
@@ -2666,9 +2816,7 @@ pub class HIRLowerer {
 
     fn LowerDeclarationSecondPass(&mut this, declaration: &ASTDeclaration) -> bool {
         match declaration.kind {
-            ASTDeclarationKind::Constant => {
-                this.LowerConstantDeclaration(declaration as &ASTConstantDeclaration);
-            },
+            ASTDeclarationKind::Constant => {},
             ASTDeclarationKind::Class => {
                 let _class = declaration as &ASTClassDeclaration;
 
@@ -2760,7 +2908,7 @@ pub class HIRLowerer {
             }
         }
 
-        if let Some((scope, name)) = this.scope_manager.DeclaringScope(&path.segments[0].name, path.span, false) { this.LowerPendingType(scope, &name); }
+        if let Some((scope, name)) = this.scope_manager.DeclaringScope(&path.segments[0].name, path.span) { this.LowerPendingType(scope, &name); }
     }
 
     pub fn LowerPendingImport(&mut this, import: &Import) {
@@ -2768,7 +2916,7 @@ pub class HIRLowerer {
 
         if let Some(module) = import.module {
             this.LowerPendingType(module.scope.Unwrap(), &import.path[0]);
-        } else if let Some((scope, name)) = this.scope_manager.DeclaringScope(&import.path[0], import.span, false) {
+        } else if let Some((scope, name)) = this.scope_manager.DeclaringScope(&import.path[0], import.span) {
             this.LowerPendingType(scope, &name);
         }
     }
@@ -2841,7 +2989,7 @@ pub class HIRLowerer {
                 let protocols = this.ResolveProtocols(&enumeration.protocols);
 
                 if _type.IsSome() && (!enumeration.methods.Empty() || !protocols.Empty()) {
-                    this.extend_data[declaration] = this.LowerExtensionFirstPass(_type.Unwrap(), &enumeration.methods, &Vector<&ASTTypeDeclaration>(), &protocols, true);
+                    this.extend_data[declaration] = this.LowerExtensionFirstPass(_type.Unwrap(), None, &enumeration.methods, &protocols, true);
                 }
 
                 if let Some(_type) = _type {
@@ -3282,7 +3430,11 @@ pub class HIRLowerer {
     }
 
     fn LowerArrayLength(&mut this, expression: &ASTExpression) -> isize {
-        let Some(length) = this.LowerExpression(expression) else { return -1; };
+        let evaluating = this.evaluating;
+        this.evaluating = true;
+        let lowered = this.LowerExpression(expression);
+        this.evaluating = evaluating;
+        let Some(length) = lowered else { return -1; };
         let mut value: HostUnsigned = 0;
 
         if !this.IntegerLiteralValue(length, &mut value) {
@@ -3664,72 +3816,71 @@ pub class HIRLowerer {
         }
     }
 
-    fn LowerPendingConstant(&mut this, path: &ASTPath, node: &ASTNode) -> bool {
-        if path.absolute || path.segments.Length() != 1 || (!this.pending && this.lowering_constants.Empty()) { return false; }
-        let Some((declaring, name)) = this.scope_manager.DeclaringScope(&path.segments[0].name, path.span, true) else { return false; };
-        let constant = declaring.constants[&name];
+    fn DeclareConstant(&mut this, source: &ASTConstantDeclaration, scope: &mut Scope, _type: Option<&HIRType>, instantiated: bool) -> &mut HIRConstantDeclaration {
+        let constant = this.context.New<HIRConstantDeclaration>(source.name.Copy(), this.context.UnitType(), this.constants.Length());
+        this.constants.PushBack(this.context.New<HIRConstantEntry>(source, constant, scope, this.current_generic, _type, instantiated, this.module.probing));
+        scope.Set(&source.name, constant, false, Some(source));
+        constant
+    }
 
-        if !this.lowering_constants.Empty() {
-            if this.failed_constants.Contains(constant) { return true; }
+    fn DeclareConstants(&mut this, constants: &Vector<&ASTConstantDeclaration>, scope: &mut Scope, _type: &HIRType, instantiated: bool) {
+        for constant in constants { this.DeclareConstant(constant, scope, Some(_type), instantiated); }
+    }
 
-            if this.lowering_constants.Contains(constant) {
-                Logger::Log("Constant '" + name + "' depends on itself.", node, LogSeverity::Error);
-                return true;
-            }
+    fn CompleteConstants(&mut this, owner: Option<&HIRType>) {
+        let mut i: usize = 0;
+
+        while i < this.constants.Length() {
+            let entry = this.constants[i];
+            i += 1;
+            let selected = if owner.IsSome() { entry._type.IsSome() && entry._type.Unwrap().IsSame(owner.Unwrap()) } else { !entry.instantiated };
+            if selected { this.CompleteConstant(entry.declaration, entry.source); }
+        }
+    }
+
+    fn CompleteConstant(&mut this, constant: &HIRConstantDeclaration, node: &ASTNode) -> Option<&HIRExpression> {
+        let entry = this.constants[constant.index];
+
+        if entry.active {
+            Logger::Log("Constant '" + constant.name + "' depends on itself.", node, LogSeverity::Error);
+            return None;
         }
 
-        if this.lowered_constants.Contains(constant) { return false; }
-        let scope = this.scope_manager.current;
-        this.scope_manager.current = declaring;
-        this.LowerConstantDeclaration(constant);
-        this.scope_manager.current = scope;
-        this.failed_constants.Contains(constant)
+        if !entry.completed {
+            let mut frame = HIRLoweringFrame(entry.scope, entry.generic, entry._type);
+            let probing = this.module.probing;
+            (entry.active, entry.completed, this.module.probing) = (true, true, entry.probe);
+            this.SwapFrame(&mut frame);
+            this.LowerConstantDeclaration(entry.source, entry.declaration);
+            this.SwapFrame(&mut frame);
+            (entry.active, this.module.probing) = (false, probing);
+        }
+
+        constant.initializer
     }
 
-    fn LowerConstantDeclaration(&mut this, constant: &ASTConstantDeclaration) {
-        if !this.lowered_constants.Insert(constant) { return; }
-        this.lowering_constants.Insert(constant);
-        if !this.LowerConstantInitializer(constant) { this.failed_constants.Insert(constant); }
-        this.lowering_constants.Remove(constant);
-    }
-
-    fn LowerConstantInitializer(&mut this, constant: &ASTConstantDeclaration) -> bool {
-        let Some(_type) = this.LowerType(constant._type) else { return false; };
-
-        let index = this.temporaries.Length();
+    fn LowerConstantDeclaration(&mut this, constant: &ASTConstantDeclaration, declaration: &mut HIRConstantDeclaration) {
+        let Some(_type) = this.LowerType(constant._type) else { return; };
+        let evaluating = this.evaluating;
+        this.evaluating = true;
         let lowered = this.LowerValidated(constant.initializer, _type, "Incompatible constant initializer types");
-        this.temporaries.Truncate(index);
-        let Some(initializer) = lowered else { return false; };
+        this.evaluating = evaluating;
+        let Some(initializer) = lowered else { return; };
 
         if !this.IsConstantExpression(initializer) {
             Logger::Log("Constant initializer must be a constant expression.", constant.initializer, LogSeverity::Error);
-            return false;
+            return;
         }
 
         let shared = unsafe { initializer as &mut HIRExpression };
         shared.shared = true;
-        let declaration = this.builder.BuildConstantDeclaration(constant.name.Copy(), _type, initializer);
-        this.scope_manager.current.Set(&constant.name, declaration, false, Some(constant));
-        true
+        (declaration._type, declaration.initializer) = (_type, Some(initializer));
     }
 
     fn LowerStaticDeclaration(&mut this, _static: &ASTStaticDeclaration) {
-        let mut initializer: Option<&HIRExpression> = None;
         let Some(_type) = this.LowerType(_static._type) else { return; };
 
-        if let Some(node) = _static.initializer {
-            let index = this.temporaries.Length();
-            initializer = this.LowerValidated(node, _type, "Incompatible static initializer types");
-            this.temporaries.Truncate(index);
-            if initializer.IsNone() { return; }
-
-            if !this.IsConstantExpression(initializer.Unwrap()) {
-                Logger::Log("Static initializer must be a constant expression.", node, LogSeverity::Error);
-                return;
-            }
-        }
-
-        if initializer.IsNone() && this.linkage != HIRDeclarationLinkage::External {
+        if _static.initializer.IsNone() && this.linkage != HIRDeclarationLinkage::External {
             if let Some(part) = this.InvalidPart(_type, true) {
                 Logger::Log("Static '" + _static.name + "' needs an initializer, '" + part.Name() + "' has no default value.", _static, LogSeverity::Error);
             } else if let Some(part) = this.ConstructedPart(_type) {
@@ -3750,8 +3901,27 @@ pub class HIRLowerer {
             }
         }
 
-        let declaration = this.builder.BuildStaticDeclaration(_static.name.Copy(), _type, initializer, alignment, _static.mutable, this.linkage);
+        let declaration = this.builder.BuildStaticDeclaration(_static.name.Copy(), _type, None, alignment, _static.mutable, this.linkage);
+        declaration.defined = _static.initializer.IsSome();
         this.scope_manager.current.Set(&_static.name, declaration, false, Some(_static));
+        this.declared_statics.PushBack((_static, declaration));
+    }
+
+    fn LowerStaticInitializers(&mut this) {
+        for (_static, declaration) in this.declared_statics {
+            let Some(node) = _static.initializer else { continue; };
+            this.Enter(_static);
+            let index = this.temporaries.Length();
+            let lowered = this.LowerValidated(node, declaration._type, "Incompatible static initializer types");
+            this.temporaries.Truncate(index);
+            let Some(initializer) = lowered else { continue; };
+
+            if this.IsConstantExpression(initializer) {
+                declaration.initializer = Some(initializer);
+            } else {
+                Logger::Log("Static initializer must be a constant expression.", node, LogSeverity::Error);
+            }
+        }
     }
 
     pub fn LowerFunctionDeclarationFirstPass(&mut this, function: &ASTFunctionDeclaration, instance: Option<&mut GenericInstance>) -> Option<&mut HIRFunctionDeclaration> {
@@ -4020,6 +4190,7 @@ pub class HIRLowerer {
         this.RecordProtocols(declaration, &_class.inherits, &_class.conditions);
         let scope = if instantiated { this.scope_manager.current } else { this.DeclareType(&_class.name, _type, _class) };
         this.BindThis(scope, _type, Some(_class));
+        this.DeclareConstants(&_class.constants, scope, _type, instantiated);
         (declaration, scope)
     }
 
@@ -5310,6 +5481,7 @@ pub class HIRLowerer {
         this.RecordProtocols(declaration, &structure.protocols, &structure.conditions);
         let scope = if instantiated { this.scope_manager.current } else { this.DeclareType(&structure.name, _type, structure) };
         this.BindThis(scope, _type, Some(structure));
+        this.DeclareConstants(&structure.constants, scope, _type, instantiated);
         (declaration, scope)
     }
 
@@ -5434,8 +5606,9 @@ pub class HIRLowerer {
         Logger::Log(subject + " is deprecated" + (if message.Empty() { ".".ToString() } else { ": " + message }), span, LogSeverity::Warning);
     }
 
-    fn CheckDeprecated(&this, function: &HIRFunctionDeclaration, node: Option<&ASTNode>) {
+    fn CheckDeprecated(&mut this, function: &HIRFunctionDeclaration, node: Option<&ASTNode>) {
         let (Some(declaration), Some(node)) = (function.node, node) else { return; };
+        this.UseExtension(declaration);
         let subject = "'" + function.name + "'";
         this.CheckDeprecated(declaration, if declaration.constructor { "This constructor of " + subject } else { subject }, this.CallSpan(node));
     }
@@ -5528,9 +5701,13 @@ pub class HIRLowerer {
         this.scope_manager.current.Set(&enumeration.name, _type, Some(enumeration));
         this.scope_manager.PushScope(&enumeration.name, true);
         this.type_scopes[_type] = this.scope_manager.current;
+        this.scope_manager.current.owner = Some(_type);
         let mut shadowed = false;
         for member in enumeration.members { shadowed = shadowed || member.name == "This"; }
         if !shadowed { this.BindThis(this.scope_manager.current, _type, Some(enumeration)); }
+        this.DeclareConstants(&enumeration.constants, this.scope_manager.current, _type, false);
+        let previous_type = this.current_type;
+        this.current_type = Some(_type);
 
         for member in enumeration.members {
             if let Some(node) = member.value {
@@ -5575,6 +5752,7 @@ pub class HIRLowerer {
             declaration.members.PushBack(member_declaration);
         }
 
+        this.current_type = previous_type;
         this.scope_manager.PopScope();
     }
 
@@ -5582,19 +5760,20 @@ pub class HIRLowerer {
         let declaration = this.builder.BuildVariantDeclaration(variant.name.Copy());
         let _type = declaration._type;
         this.RecordProtocols(declaration, &variant.protocols, &variant.conditions);
-        (declaration, if instantiated { this.scope_manager.current } else { this.DeclareType(&variant.name, _type, variant) })
+        let scope = if instantiated { this.scope_manager.current } else { this.DeclareType(&variant.name, _type, variant) };
+        if !this.type_scopes.Contains(&_type) { this.type_scopes[_type] = scope; }
+        scope.owner = Some(_type);
+        let shadowed = variant.members.Iter().Any(|member| member.name == "This");
+        if !shadowed { this.BindThis(scope, _type, Some(variant)); }
+        this.DeclareConstants(&variant.constants, scope, _type, instantiated);
+        (declaration, scope)
     }
 
     pub fn LowerVariantDeclarationSecondPass(&mut this, declaration: &mut HIRVariantDeclaration, variant: &ASTVariantDeclaration, scope: &mut Scope) {
         let (previous_type, previous_scope) = (this.current_type, this.scope_manager.current);
         (this.current_type, this.scope_manager.current) = (Some(declaration._type), scope);
         this.BindAliases(&variant.aliases);
-        if !this.type_scopes.Contains(&declaration._type) { this.type_scopes[declaration._type] = scope; }
         let mut index: usize = 0;
-
-        let mut shadowed = false;
-        for member in variant.members { shadowed = shadowed || member.name == "This"; }
-        if !shadowed { this.BindThis(scope, declaration._type, Some(variant)); }
 
         for member in variant.members {
             let lowered_member = this.builder.BuildVariantMember(member.name.Copy(), declaration._type, index);
@@ -5735,15 +5914,59 @@ pub class HIRLowerer {
             return None;
         }
 
-        Some(this.LowerExtensionFirstPass(_type, &_extend.methods, &_extend.aliases, &this.ResolveProtocols(&_extend.protocols), true))
+        Some(this.LowerExtensionFirstPass(_type, Some(_extend), &_extend.methods, &this.ResolveProtocols(&_extend.protocols), true))
     }
 
-    fn LowerExtensionFirstPass(&mut this, _type: &HIRType, methods: &Vector<&ASTFunctionDeclaration>, aliases: &Vector<&ASTTypeDeclaration>, protocols: &Vector<&HIRProtocol>, register: bool) -> (&mut HIRExtendDeclaration, &mut Scope) {
-        let declaration = this.builder.BuildExtendDeclaration(_type);
+    fn PushConstantScope(&mut this, _type: &HIRType) {
+        this.scope_manager.PushScope(_type.ToString(), true);
+
+        for entry in this.constants {
+            if entry._type.IsNone() || !entry._type.Unwrap().IsSame(_type) { continue; }
+            this.scope_manager.current.Set(&entry.source.name, entry.declaration, false, Some(entry.source));
+        }
+    }
+
+    fn ExtensionScope(&mut this, _type: &HIRType, _extend: Option<&ASTExtendDeclaration>, instantiated: bool) -> &mut Scope {
+        if let Some(_extend) = _extend {
+            if let Some(scope) = this.extension_scopes.Lookup(&(_extend as *ASTNode)) { return scope; }
+        }
+
+        let previous = this.scope_manager.current;
+        if _extend.IsNone() { this.PushConstantScope(_type); }
         this.scope_manager.PushScope(_type.ToString(), true);
         let scope = this.scope_manager.current;
+        this.scope_manager.current = previous;
         this.BindThis(scope, _type, None);
-        if !aliases.Empty() { this.BindExtensionAliases(_type, aliases); }
+        if let Some(_extend) = _extend { this.DeclareConstants(&_extend.constants, scope, _type, instantiated); }
+        scope
+    }
+
+    fn DeclareExtensionConstants(&mut this, _extend: &ASTExtendDeclaration) {
+        if !_extend.types.Empty() || _extend.constants.Empty() { return; }
+        this.Enter(_extend);
+        let Some(_type) = this.LowerType(_extend._type) else { return; };
+        if this.NominalDeclaration(_type).IsSome() { return; }
+
+        for constant in _extend.constants {
+            let declared = this.extension_registry.Scopes(_type, &constant.name).Iter().Any(|scope| scope.Get(&constant.name).Iter().Any(|symbol| symbol.Constant().IsSome()));
+            if declared { Logger::Log("Constant '" + constant.name + "' is already declared for '" + _type.Name() + "' by another 'extend'.", constant, LogSeverity::Error); }
+        }
+
+        let scope = this.ExtensionScope(_type, Some(_extend), false);
+        this.extension_scopes[_extend as &ASTNode] = scope;
+        this.extension_registry.RegisterScope(_type, scope);
+    }
+
+    fn LowerExtensionFirstPass(&mut this, _type: &HIRType, _extend: Option<&ASTExtendDeclaration>, methods: &Vector<&ASTFunctionDeclaration>, protocols: &Vector<&HIRProtocol>, register: bool) -> (&mut HIRExtendDeclaration, &mut Scope) {
+        let declaration = this.builder.BuildExtendDeclaration(_type);
+        let previous_scope = this.scope_manager.current;
+        let scope = this.ExtensionScope(_type, _extend, !register);
+        this.scope_manager.current = scope;
+
+        if let Some(_extend) = _extend {
+            if !_extend.aliases.Empty() { this.BindExtensionAliases(_type, &_extend.aliases); }
+        }
+
         let previous_type = this.current_type;
         this.current_type = Some(_type);
 
@@ -5754,8 +5977,7 @@ pub class HIRLowerer {
         }
 
         this.AddDefaultMethods(_type, protocols, &mut declaration.methods);
-        this.current_type = previous_type;
-        this.scope_manager.PopScope();
+        (this.current_type, this.scope_manager.current) = (previous_type, previous_scope);
         this.extension_registry.RegisterScope(_type, scope);
         if register { this.extension_registry.Register(declaration); }
         (declaration, scope)
@@ -6536,7 +6758,6 @@ pub class HIRLowerer {
                 let path = (expression as &ASTPathExpression).path;
                 let hidden = !path.absolute && path.segments.Length() == 1 && path.segments[0].name.StartsWith('<');
                 if path.segments.Length() > 1 { this.LowerPendingType(path); }
-                if this.LowerPendingConstant(path, expression) { return None; }
                 if let Some(variant) = this.InferredVariant(path) { return this.LowerInferredVariant(&variant, &Vector<&HIRExpression>(), expression); }
                 let symbols = this.scope_manager.Resolve(path, hidden);
                 if symbols.Empty() { return None; }
@@ -6584,14 +6805,14 @@ pub class HIRLowerer {
                                     return Some(literal);
                                 },
                                 HIRDeclarationKind::Constant => {
-                                    return Some((declaration as &HIRConstantDeclaration).initializer);
+                                    return this.CompleteConstant(declaration as &HIRConstantDeclaration, expression);
                                 },
                                 HIRDeclarationKind::Static => {
                                     let _static = declaration as &HIRStaticDeclaration;
 
                                     if _static.mutable {
                                         this.RequireUnsafe(Some(expression), "Using mutable static '" + path.ToString() + "'");
-                                    } else if _static.linkage == HIRDeclarationLinkage::External && _static.initializer.IsNone() {
+                                    } else if _static.linkage == HIRDeclarationLinkage::External && !_static.defined {
                                         this.RequireUnsafe(Some(expression), "Using extern static '" + path.ToString() + "'");
                                     }
 
@@ -8302,6 +8523,10 @@ pub class HIRLowerer {
         name == "size_of" || name == "align_of" || name == "offset_of" || name == "type_id" || name == "type_name"
     }
 
+    fn IsScalar(&this, _type: &HIRType) -> bool {
+        _type.IsBoolean() || _type.IsCharacter() || _type.IsInteger() || _type.IsFloat() || _type.IsEnumeration() || _type.IsPointer()
+    }
+
     fn LowerTypeIntrinsic(&mut this, call: &ASTCallExpression, path: &ASTPath) -> Option<&HIRExpression> {
         let name = path.segments[0].name.Copy();
         let types = path.segments[0].types.Copy();
@@ -8331,7 +8556,10 @@ pub class HIRLowerer {
         }
 
         match name {
-            "size_of" => { return Some(this.builder.Intrinsic(HIRIntrinsicKind::SizeOf, _type)); },
+            "size_of" => {
+                if this.evaluating && this.IsScalar(_type) { return Some(this.builder.IntegerLiteral(_type.Size() as HostUnsigned, this.context.IntegerPointerType(false))); }
+                return Some(this.builder.Intrinsic(HIRIntrinsicKind::SizeOf, _type));
+            },
             "align_of" => { return Some(this.builder.Intrinsic(HIRIntrinsicKind::AlignOf, _type)); },
             "type_name" => { return Some(this.builder.StringLiteral(_type.Name(), this.context.TextLiteralType())); },
             "type_id" => {
@@ -11776,7 +12004,7 @@ pub class HIRLowerer {
         let expected = match expected {
             Some(expected) if expected.IsInteger() || expected.IsCharacter() => expected,
             _ => {
-                let name = if let Some(expected) = expected { expected.ToString() } else { "unknown".ToString() };
+                let name = if let Some(expected) = expected { expected.Name() } else { "unknown".ToString() };
                 Logger::Log("Range patterns can only match integers and characters, not '" + name + "'.", range, LogSeverity::Error);
                 return None;
             }
@@ -12119,17 +12347,18 @@ pub class HIRLowerer {
         left.IsSlice() && right.IsSlice() && left.Element().IsSame(right.Element()) && left.IsText() == right.IsText()
     }
 
-    fn ByteConstant(&this, constant: &HIRConstantDeclaration) -> Option<&HIRStringLiteral> {
-        let mut value = constant.initializer;
+    fn ByteConstant(&this, initializer: &HIRExpression) -> Option<&HIRStringLiteral> {
+        let mut value = initializer;
         if value.kind == HIRExpressionKind::Unary && (value as &HIRUnaryExpression).kind == HIRUnaryKind::Dereference { value = (value as &HIRUnaryExpression).operand; }
         if this.IsByteString(value) { Some(value as &HIRStringLiteral) } else { None }
     }
 
     fn LowerConstantPattern(&mut this, constant: &HIRConstantDeclaration, pattern: &ASTPattern, target_type: Option<&HIRType>, value: Option<&HIRExpression>) -> Option<&HIRPattern> {
+        let initializer = this.CompleteConstant(constant, pattern)?;
         let _type = constant._type;
 
         if let Some(expected) = this.PatternType(target_type, value) {
-            if let Some(literal) = this.ByteConstant(constant) {
+            if let Some(literal) = this.ByteConstant(initializer) {
                 let array = if _type.IsReference() { _type.Pointee() } else { _type };
                 if array.IsSame(expected) { return Some(this.ByteStringPattern(&literal.value, array.Element(), array)); }
             }
@@ -12141,7 +12370,7 @@ pub class HIRLowerer {
         }
 
         if _type.IsEnumeration() {
-            if let Some(number) = this.EnumerationConstant(constant.initializer) {
+            if let Some(number) = this.EnumerationConstant(initializer) {
                 for member in (_type as &HIREnumerationType).declaration.members {
                     let Some(own) = this.EnumerationConstant(member.value) else { continue; };
                     if own.value == number.value { return Some(this.builder.EnumerationPattern(member)); }
@@ -12149,23 +12378,22 @@ pub class HIRLowerer {
             }
         }
 
-        if _type.IsVariant() && constant.initializer.kind == HIRExpressionKind::Literal && (constant.initializer as &HIRLiteral).kind == HIRLiteralKind::Variant {
-            return Some(this.builder.VariantPattern((constant.initializer as &HIRVariantLiteral).member, Vector<&HIRPattern>()));
+        if _type.IsVariant() && initializer.kind == HIRExpressionKind::Literal && (initializer as &HIRLiteral).kind == HIRLiteralKind::Variant {
+            return Some(this.builder.VariantPattern((initializer as &HIRVariantLiteral).member, Vector<&HIRPattern>()));
         }
 
-        let text = _type.IsSlice() && constant.initializer.kind == HIRExpressionKind::Literal;
+        let text = _type.IsSlice() && initializer.kind == HIRExpressionKind::Literal;
 
         if !text && !_type.IsInteger() && !_type.IsCharacter() && !_type.IsBoolean() && !_type.IsFloat() && !_type.IsEnumeration() {
             Logger::Log("Constant '" + constant.name + "' of type '" + _type.Name() + "' cannot be used as a pattern.", pattern, LogSeverity::Error);
             return None;
         }
 
-        Some(this.builder.LiteralPattern(constant.initializer))
+        Some(this.builder.LiteralPattern(initializer))
     }
 
     fn LowerPathPattern(&mut this, pattern: &ASTPattern, target_type: Option<&HIRType>, value: Option<&HIRExpression>) -> Option<&HIRPattern> {
         let path = (pattern as &ASTPathPattern).path;
-        if this.LowerPendingConstant(path, pattern) { return None; }
         let symbols = this.PatternSymbols(path, if let Some(value) = value { Some(value._type) } else { target_type }, pattern);
         if symbols.Empty() { return None; }
 

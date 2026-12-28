@@ -3901,7 +3901,10 @@ pub class HIRExtensionRegistry {
     scopes = Map<String, Vector<(&HIRType, &mut Scope)>>();
 
     pub fn RegisterScope(&mut this, _type: &HIRType, scope: &mut Scope) {
-        for name in scope.Names() { this.scopes.GetOrInsert(name.Copy(), Vector<(&HIRType, &mut Scope)>()).PushBack((_type, scope)); }
+        for name in scope.Names() {
+            let entries = this.scopes.GetOrInsert(name.Copy(), Vector<(&HIRType, &mut Scope)>());
+            if !entries.Iter().Any(|entry| SameObject(entry.1, scope)) { entries.PushBack((_type, scope)); }
+        }
     }
 
     pub fn Register(&mut this, extension: &HIRExtendDeclaration) {
@@ -3962,21 +3965,29 @@ pub class HIRExtensionRegistry {
 }
 
 pub class HIRConstantDeclaration: HIRTypedDeclaration {
-    pub initializer: &HIRExpression;
+    pub initializer: Option<&HIRExpression> = None,
+    pub index: usize;
 
-    HIRConstantDeclaration(&mut this, name: String, _type: &HIRType, initializer: &HIRExpression): HIRTypedDeclaration(HIRDeclarationKind::Constant, name, _type) {
-        this.initializer = initializer;
+    HIRConstantDeclaration(&mut this, name: String, _type: &HIRType, index: usize): HIRTypedDeclaration(HIRDeclarationKind::Constant, name, _type) {
+        this.index = index;
     }
 
     pub override fn ToString(&this) -> String {
-        "const @" + this.name + ": " + this._type.ToString() + " = " + this.initializer.ToString()
+        let mut result = "const @" + this.name + ": " + this._type.ToString();
+
+        if let Some(initializer) = this.initializer {
+            result += " = " + initializer.ToString();
+        }
+
+        result
     }
 }
 
 pub class HIRStaticDeclaration: HIRLinkableDeclaration {
     pub initializer: Option<&HIRExpression>,
     pub alignment: Option<&HIRExpression>,
-    pub mutable: bool;
+    pub mutable: bool,
+    pub defined = false;
 
     HIRStaticDeclaration(&mut this, name: String, _type: &HIRType, initializer: Option<&HIRExpression>, alignment: Option<&HIRExpression>, mutable: bool, linkage: HIRDeclarationLinkage): HIRLinkableDeclaration(HIRDeclarationKind::Static, name, _type, HIRDeclarationABI::Native, linkage) {
         (this.initializer, this.alignment, this.mutable) = (initializer, alignment, mutable);
@@ -4429,6 +4440,12 @@ pub class HIRBuilder {
     }
 
 #[if !SVAROG]
+    fn FoldedFloat(&mut this, value: f64, _type: &HIRType) -> &mut HIRFloatLiteral {
+        if value == value { return this.FloatLiteral(value, _type); }
+        let quiet: u64 = 0x7FF8000000000000;
+        this.FloatLiteral(unsafe { *(&quiet as *u64 as *f64) }, _type)
+    }
+
     fn SaturateToInteger(&this, value: f64, target: &HIRType) -> HostUnsigned {
         let width = target.Width();
         let limit = (1 as HostUnsigned << (width - 1)) - 1;
@@ -4589,10 +4606,10 @@ pub class HIRBuilder {
                 let right = (right as &HIRFloatLiteral).value;
 
                 match kind {
-                    HIRBinaryKind::Add => Some(this.FloatLiteral(left + right, _type)),
-                    HIRBinaryKind::Subtract => Some(this.FloatLiteral(left - right, _type)),
-                    HIRBinaryKind::Multiply => Some(this.FloatLiteral(left * right, _type)),
-                    HIRBinaryKind::Divide => Some(this.FloatLiteral(left / right, _type)),
+                    HIRBinaryKind::Add => Some(this.FoldedFloat(left + right, _type)),
+                    HIRBinaryKind::Subtract => Some(this.FoldedFloat(left - right, _type)),
+                    HIRBinaryKind::Multiply => Some(this.FoldedFloat(left * right, _type)),
+                    HIRBinaryKind::Divide => Some(this.FoldedFloat(left / right, _type)),
                     HIRBinaryKind::Equal => Some(this.BooleanLiteral(left == right, this.context.BooleanType())),
                     HIRBinaryKind::NotEqual => Some(this.BooleanLiteral(left != right, this.context.BooleanType())),
                     HIRBinaryKind::Less => Some(this.BooleanLiteral(left < right, this.context.BooleanType())),
@@ -4938,12 +4955,6 @@ pub class HIRBuilder {
 
     pub fn BuildExtendDeclaration(&mut this, _type: &HIRType) -> &mut HIRExtendDeclaration {
         let declaration = this.context.New<HIRExtendDeclaration>(_type);
-        this.module.Add(declaration);
-        declaration
-    }
-
-    pub fn BuildConstantDeclaration(&mut this, name: String, _type: &HIRType, initializer: &HIRExpression) -> &mut HIRConstantDeclaration {
-        let declaration = this.context.New<HIRConstantDeclaration>(name, _type, initializer);
         this.module.Add(declaration);
         declaration
     }

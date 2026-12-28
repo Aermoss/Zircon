@@ -939,7 +939,7 @@ pub class Parser {
             return Some(this.New<ASTIdentifierPattern>(identifier.Text(), true, false, token.span));
         }
 
-        if token._type == TokenType::Identifier && this.Peek(1)._type != TokenType::DoubleColon && this.Peek(1)._type != TokenType::LeftParen && this.Peek(1)._type != TokenType::LeftBrace && this.Peek(1)._type != TokenType::Less {
+        if token._type == TokenType::Identifier && this.Peek(1)._type != TokenType::DoubleColon && this.Peek(1)._type != TokenType::LeftParen && this.Peek(1)._type != TokenType::LeftBrace && this.Peek(1)._type != TokenType::Less && this.Peek(1)._type != TokenType::TwoDot {
             this.Advance();
             return Some(this.New<ASTIdentifierPattern>(token.Text(), false, false, token.span));
         }
@@ -984,24 +984,25 @@ pub class Parser {
                 return Some(variant);
             }
 
+            if this.Current()._type == TokenType::TwoDot { return this.ParseRangePattern(this.New<ASTPathExpression>(path, token.span), token); }
             return Some(this.New<ASTPathPattern>(path, token.span));
         }
 
         let start = this.ParsePatternBound()?;
-
-        if this.Match(TokenType::TwoDot) {
-            let inclusive = this.Match(TokenType::Assign);
-            let end = if inclusive || this.IsPatternBound() { Some(this.ParsePatternBound()?) } else { None };
-
-            return Some(this.New<ASTRangePattern>(Some(start), end, inclusive, token.span));
-        }
-
+        if this.Current()._type == TokenType::TwoDot { return this.ParseRangePattern(start, token); }
         Some(this.New<ASTLiteralPattern>(start, token.span))
+    }
+
+    fn ParseRangePattern(&mut this, start: &ASTExpression, token: Token) -> Option<&ASTPattern> {
+        this.Advance();
+        let inclusive = this.Current().span.start == this.previous.end && this.Match(TokenType::Assign);
+        let end = if inclusive || this.IsPatternBound() { Some(this.ParsePatternBound()?) } else { None };
+        Some(this.New<ASTRangePattern>(Some(start), end, inclusive, token.span))
     }
 
     fn IsPatternBound(&this) -> bool {
         match this.Current()._type {
-            TokenType::Integer | TokenType::Float | TokenType::Character | TokenType::Byte | TokenType::Minus => true,
+            TokenType::Integer | TokenType::Float | TokenType::Character | TokenType::Byte | TokenType::Minus | TokenType::Identifier | TokenType::DoubleColon => true,
             _ => false
         }
     }
@@ -2164,6 +2165,13 @@ pub class Parser {
                 }
 
                 let attributes = this.ParseAttributes();
+
+                if this.IsConstantAhead() {
+                    let constant = this.ParseMemberConstant(&attributes)?;
+                    _class.constants.PushBack(constant);
+                    continue;
+                }
+
                 let token = this.Current();
                 let function = this.ParseFunctionDeclaration(&attributes, true)?;
 
@@ -2270,6 +2278,13 @@ pub class Parser {
                 }
 
                 let attributes = this.ParseAttributes();
+
+                if this.IsConstantAhead() {
+                    let constant = this.ParseMemberConstant(&attributes)?;
+                    structure.constants.PushBack(constant);
+                    continue;
+                }
+
                 let function = this.ParseFunctionDeclaration(&attributes, false)?;
                 structure.methods.PushBack(function);
             }
@@ -2346,6 +2361,13 @@ pub class Parser {
 
             while this.Current()._type != TokenType::RightBrace && this.Current()._type != TokenType::EndOfFile {
                 let attributes = this.ParseAttributes();
+
+                if this.IsConstantAhead() {
+                    let constant = this.ParseMemberConstant(&attributes)?;
+                    enumeration.constants.PushBack(constant);
+                    continue;
+                }
+
                 let function = this.ParseFunctionDeclaration(&attributes, false)?;
                 enumeration.methods.PushBack(function);
             }
@@ -2435,6 +2457,13 @@ pub class Parser {
                 }
 
                 let attributes = this.ParseAttributes();
+
+                if this.IsConstantAhead() {
+                    let constant = this.ParseMemberConstant(&attributes)?;
+                    variant.constants.PushBack(constant);
+                    continue;
+                }
+
                 let function = this.ParseFunctionDeclaration(&attributes, false)?;
                 variant.methods.PushBack(function);
             }
@@ -2470,6 +2499,13 @@ pub class Parser {
             }
 
             let attributes = this.ParseAttributes();
+
+            if this.IsConstantAhead() {
+                let constant = this.ParseMemberConstant(&attributes)?;
+                _extend.constants.PushBack(constant);
+                continue;
+            }
+
             let function = this.ParseFunctionDeclaration(&attributes, false)?;
             _extend.methods.PushBack(function);
         }
@@ -2520,6 +2556,19 @@ pub class Parser {
 
         if !this.ExpectSuccess(TokenType::RightBrace) { return None; }
         Some(extern_block)
+    }
+
+    fn IsConstantAhead(&this) -> bool {
+        this.Current()._type == TokenType::Const || (this.Current()._type == TokenType::Public && this.Peek(1)._type == TokenType::Const)
+    }
+
+    fn ParseMemberConstant(&mut this, attributes: &ASTAttributes) -> Option<&ASTConstantDeclaration> {
+        let public = this.Match(TokenType::Public);
+        if !this.CheckAttributes(attributes, this.Current()) { return None; }
+        let constant = this.ParseConstantDeclaration()?;
+        constant.exported = public;
+        this.Deprecate(constant, attributes);
+        Some(constant)
     }
 
     fn ParseConstantDeclaration(&mut this) -> Option<&mut ASTConstantDeclaration> {
