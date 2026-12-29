@@ -15,11 +15,12 @@
  */
 
 use std::file::*;
+use std::map::Map;
 use std::path::Path;
 use std::set::Set;
 use src::Lexer::{Lexer, LexerError};
 use src::Logger::{LogSeverity, Logger};
-use src::Source::{SourceSpan, Sources};
+use src::Source::{PathKey, SourceSpan, Sources};
 use src::Token::{StringToDirective, Token, TokenType};
 
 class ConditionalBlock {
@@ -37,6 +38,8 @@ pub class Preprocessor {
     pub defines = Set<String>(),
     pub include_paths = Vector<String>(),
     pub includes = Vector<(String, SourceSpan)>(),
+    pub dependencies = Vector<String>(),
+    pub texts: Option<&Map<String, String>> = None,
     included_paths = Set<String>(),
     blocks = Vector<ConditionalBlock>(),
     tokens = Vector<Token>(),
@@ -204,15 +207,17 @@ pub class Preprocessor {
         }
 
         if path.Empty() {
+            this.dependencies.PushBack(String());
             Logger::Log("Module '" + name + (if missing_entry { "' entry point not found." } else { "' not found." }), &token, LogSeverity::Error);
             return;
         }
 
-        let key = path.Copy() #[if WINDOWS || DARWIN] .ToLower() #[endif];
+        let key = PathKey(Path(&path));
         if this.included_paths.Contains(&key) { return; }
+        this.dependencies.PushBack(key.Copy());
         this.includes.PushBack((key, token.span));
 
-        let source = match File::ReadText(&path) {
+        let source = match this.ReadFile(Path(&path)) {
             Ok(source) => source,
             Err(error) => {
                 Logger::Log("Failed to read module '" + name + "': " + error.ToString() + ".", &token, LogSeverity::Error);
@@ -274,31 +279,50 @@ pub class Preprocessor {
         if broken { None } else { Some(token) }
     }
 
-    fn ReadEmbedded(&this, token: Token) -> String {
+    fn ReadFile(&this, path: &Path) -> Result<String, IOError> {
+        if let Some(texts) = this.texts {
+            if let Some(text) = texts.Get(PathKey(AbsolutePath(path)?)) { return Ok(text.Copy()); }
+        }
+
+        File::ReadText(path)
+    }
+
+    fn ReadBytes(&this, path: &Path) -> Result<Vector<u8>, IOError> {
+        if let Some(texts) = this.texts {
+            if let Some(text) = texts.Get(PathKey(AbsolutePath(path)?)) { return Ok(Vector<u8>(text.AsBytes())); }
+        }
+
+        File::ReadBytes(path)
+    }
+
+    fn ReadEmbedded(&mut this, token: Token) -> Vector<u8> {
         let name = Lexer::Unescape(token.span);
         let path = this.FindFile(&name);
 
         if name.Empty() || path.Empty() {
+            this.dependencies.PushBack(String());
             Logger::Log("File '" + name + "' not found.", &token, LogSeverity::Error);
-            return String();
+            return Vector<u8>();
         }
 
         if FolderExists(&path) {
             Logger::Log("'" + name + "' is a folder, only a file can be embedded.", &token, LogSeverity::Error);
-            return String();
+            return Vector<u8>();
         }
 
-        match File::ReadText(&path) {
+        this.dependencies.PushBack(PathKey(AbsolutePath(&path).UnwrapOr(path.Copy())));
+
+        match this.ReadBytes(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
                 Logger::Log("Failed to read file '" + name + "': " + error.ToString() + ".", &token, LogSeverity::Error);
-                String()
+                Vector<u8>()
             }
         }
     }
 
     fn ProcessEmbed(&mut this, start: Token, result: &mut Vector<Token>) {
-        let bytes = if let Some(token) = this.ExpectText() { this.ReadEmbedded(token) } else { String() };
+        let bytes = if let Some(token) = this.ExpectText() { this.ReadEmbedded(token) } else { Vector<u8>() };
         let last = if this.Current()._type == TokenType::PreprocessorEnd { this.Current() } else { this.tokens[this.index - 1] };
         let span = SourceSpan { file: start.span.file, start: start.span.start, end: last.span.end };
         Sources().Embed(span, bytes);
@@ -329,7 +353,6 @@ pub class Preprocessor {
         }
 
         let last = this.blocks.Length() - 1;
-
         let reachable = last == 0 || this.blocks[last - 1].active;
 
         if this.blocks[last].closed {
@@ -408,7 +431,7 @@ pub class Preprocessor {
         this.tokens = lexer.Lex(source, file);
         this.errors = lexer.errors.Copy();
         (this.index, this.error_index, this.file) = (0, 0, AbsolutePath(file).UnwrapOr(Path(file)).ToString());
-        this.included_paths.Insert(this.file.Copy() #[if WINDOWS || DARWIN] .ToLower() #[endif]);
+        this.included_paths.Insert(PathKey(Path(&this.file)));
         let mut result = Vector<Token>();
 
         loop {

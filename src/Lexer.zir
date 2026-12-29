@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use std::sys::HostUnsigned;
 use src::Source::{SourceFile, SourceSpan, Sources};
 use src::Token::{StringToDirective, StringToKeyword, Token, TokenType};
 
@@ -77,11 +78,15 @@ pub class Lexer {
         this.length = this.file.Unwrap().text.Length();
     }
 
-    pub fn Unescape(span: SourceSpan) -> String {
+    pub fn UnescapeBytes(span: SourceSpan) -> Vector<u8> {
         let mut lexer = Lexer();
         lexer.Open(span.file);
         lexer.index = span.start as usize;
         lexer.ScanString(false)
+    }
+
+    pub fn Unescape(span: SourceSpan) -> String {
+        Lexer::UnescapeBytes(span).AsSlice().ToValidUtf8()
     }
 
     pub fn UnescapeCharacter(span: SourceSpan) -> Option<char> {
@@ -94,7 +99,7 @@ pub class Lexer {
         let unicode = escaped && lexer.PeekChar(start + 1) == b'u';
         let value = lexer.ScanString(false);
         if byte { return if value.Length() == 1 && !unicode && (escaped || value[0].IsAscii()) { Some(value[0] as char) } else { None }; }
-        let (character, length) = char::Decode(value.AsBytes())?;
+        let (character, length) = char::Decode(value.AsSlice())?;
         if length != value.Length() || (escaped && !unicode && length != 1) { return None; }
         Some(character)
     }
@@ -157,9 +162,9 @@ pub class Lexer {
         this.CurrentChar() == b'b' && (this.PeekChar(1) == b'"' || this.IsRawString())
     }
 
-    fn ScanRawString(&mut this, report: bool) -> String {
+    fn ScanRawString(&mut this, report: bool) -> Vector<u8> {
         let span = this.Span();
-        let mut value = String();
+        let mut value = Vector<u8>();
         let mut hashes: usize = 0;
         this.Advance(if this.IsByteString() { 2 } else { 1 });
 
@@ -184,7 +189,7 @@ pub class Lexer {
                 }
             }
 
-            value.PushByte(this.CurrentChar());
+            value.PushBack(this.CurrentChar());
             this.Advance(1);
         }
 
@@ -195,15 +200,16 @@ pub class Lexer {
         value
     }
 
-    fn ScanString(&mut this, report: bool) -> String {
+    fn ScanString(&mut this, report: bool) -> Vector<u8> {
         if this.IsRawString() {
             return this.ScanRawString(report);
         }
 
-        if this.IsByteLiteral() || this.IsByteString() { this.Advance(1); }
+        let text = !this.IsByteLiteral() && !this.IsByteString();
+        if !text { this.Advance(1); }
         let span = this.Span();
         let quote_char = this.CurrentChar();
-        let mut value = String();
+        let mut value = Vector<u8>();
         this.Advance(1);
 
         while this.CurrentChar() != quote_char && this.CurrentChar() != b'\n' && this.CurrentChar() != 0 {
@@ -214,30 +220,31 @@ pub class Lexer {
                     let escaped = this.CurrentChar();
 
                     match escaped {
-                        _ if escaped == b'\'' => { value += "'"; },
-                        b'"' => { value += "\""; },
-                        b'?' => { value += "\?"; },
-                        b'\\' => { value += "\\"; },
-                        b'a' => { value += "\a"; },
-                        b'b' => { value += "\b"; },
-                        b'f' => { value += "\f"; },
-                        b'n' => { value += "\n"; },
-                        b'r' => { value += "\r"; },
-                        b't' => { value += "\t"; },
-                        b'v' => { value += "\v"; },
+                        _ if escaped == b'\'' => { value.PushBack(b'\''); },
+                        b'"' => { value.PushBack(b'"'); },
+                        b'?' => { value.PushBack(b'?'); },
+                        b'\\' => { value.PushBack(b'\\'); },
+                        b'a' => { value.PushBack(b'\a'); },
+                        b'b' => { value.PushBack(b'\b'); },
+                        b'f' => { value.PushBack(b'\f'); },
+                        b'n' => { value.PushBack(b'\n'); },
+                        b'r' => { value.PushBack(b'\r'); },
+                        b't' => { value.PushBack(b'\t'); },
+                        b'v' => { value.PushBack(b'\v'); },
                         b'x' => {
                             this.Advance(1);
                             let mut digits = String();
 
                             while digits.Length() < 2 && this.CurrentChar().IsAsciiHexDigit() {
-                                digits.PushByte(this.CurrentChar());
+                                digits += this.CurrentChar() as char;
                                 this.Advance(1);
                             }
 
                             if report && digits.Empty() { this.Report("Invalid hexadecimal escape sequence.", span, false); }
 
                             if !digits.Empty() {
-                                value.PushByte(digits.ToUnsignedInteger(16).Unwrap() as u8);
+                                value.PushBack(digits.ToUnsignedInteger(16).Unwrap() as u8);
+                                if report && text && quote_char == b'"' { this.CheckTextByte(value[value.Length() - 1], span); }
                             }
 
                             this.index -= 1;
@@ -251,7 +258,7 @@ pub class Lexer {
                                 this.Advance(1);
 
                                 while this.CurrentChar().IsAsciiHexDigit() {
-                                    digits.PushByte(this.CurrentChar());
+                                    digits += this.CurrentChar() as char;
                                     this.Advance(1);
                                 }
 
@@ -261,7 +268,8 @@ pub class Lexer {
                             let character = if valid { char::FromCodePoint(digits.ToUnsignedInteger(16).Unwrap() as u32) } else { None };
 
                             if let Some(character) = character {
-                                value += character;
+                                let mut buffer = [0u8; 4];
+                                for byte in character.Encode(&mut buffer).AsBytes() { value.PushBack(*byte); }
                             } else {
                                 if report { this.Report("Invalid Unicode escape sequence, expected '\\u{...}' with 1 to 6 hexadecimal digits of a valid code point.", span, false); }
                                 if this.CurrentChar() != b'}' { this.index -= 1; }
@@ -269,10 +277,8 @@ pub class Lexer {
                         },
                         _ if !escaped.ToDigit(8).IsSome() => {
                             if report {
-                                let mut message = "Unknown escape sequence '\\".ToString();
-                                message.PushByte(escaped);
-                                message += "'.";
-                                this.Report(&message, span, false);
+                                let character = char::Decode(this.file.Unwrap().text.AsBytes()[this.index..]).Unwrap().0;
+                                this.Report("Unknown escape sequence '\\" + character + "'.", span, false);
                             }
 
                             this.index -= 1;
@@ -281,21 +287,22 @@ pub class Lexer {
                             let mut digits = String();
 
                             while digits.Length() < 3 && this.CurrentChar().ToDigit(8).IsSome() {
-                                digits.PushByte(this.CurrentChar());
+                                digits += this.CurrentChar() as char;
                                 this.Advance(1);
                             }
 
                             let code = digits.ToUnsignedInteger(8).UnwrapOr(0);
                             if report && digits.Empty() { this.Report("Invalid octal escape sequence.", span, false); }
                             if report && code > 0xFF { this.Report("Octal escape sequence '\\" + digits + "' does not fit in a byte.", span, false); }
-                            if !digits.Empty() { value.PushByte(code as u8); }
+                            if !digits.Empty() { value.PushBack(code as u8); }
+                            if report && text && quote_char == b'"' && code <= 0xFF { this.CheckTextByte(code as u8, span); }
 
                             this.index -= 1;
                         }
                     } this.Advance(1);
                 }
             } else {
-                value.PushByte(this.CurrentChar());
+                value.PushBack(this.CurrentChar());
                 this.Advance(1);
             }
         }
@@ -307,6 +314,12 @@ pub class Lexer {
         }
 
         value
+    }
+
+    fn CheckTextByte(&mut this, byte: u8, span: SourceSpan) {
+        if byte.IsAscii() { return; }
+        let code = String::FromInteger(byte as HostUnsigned, 16);
+        this.Report("Text is UTF-8 and cannot hold the byte 0x" + code + "; write '\\u{" + code + "}' for the character, or a byte string for the byte.", span, false);
     }
 
     fn LexString(&mut this) -> Token {
@@ -327,12 +340,12 @@ pub class Lexer {
             let unicode = !raw && text[i] == b'\\' && i + 1 < text.Length() && text[i + 1] == b'u';
 
             if unicode || !text[i].IsAscii() {
-                let span = SourceSpan { file: this.file_id, start: (start + i) as u32, end: (start + i + 1) as u32 };
+                let span = SourceSpan { file: this.file_id, start: (start + i) as u32, end: (start + i + char::Decode(text.AsBytes()[i..]).Unwrap().1) as u32 };
                 this.Report("A byte string can only hold ASCII characters and bytes such as '\\xFF'; write other text as '\"...\".AsBytes()'.", span, false);
                 return;
             }
 
-            i += if !raw && text[i] == b'\\' { 2 } else { 1 };
+            i += if !raw && text[i] == b'\\' && i + 1 < text.Length() && text[i + 1].IsAscii() { 2 } else { 1 };
         }
     }
 
@@ -720,7 +733,7 @@ pub class Lexer {
         let mut name = String();
 
         while this.IsAlphaNum(this.PeekChar(offset)) {
-            name.PushByte(this.PeekChar(offset));
+            name += this.PeekChar(offset) as char;
             offset += 1;
         }
 
@@ -741,7 +754,7 @@ pub class Lexer {
     fn ScanAssembly(&mut this, report: bool) -> String {
         let span = this.Span();
         let (mut state, mut indent) = (true, 1usize);
-        let (mut value, mut accumulator) = (String(), String());
+        let (mut value, mut accumulator) = (Vector<u8>(), Vector<u8>());
         this.Advance(1);
 
         while this.CurrentChar() != 0 {
@@ -774,10 +787,10 @@ pub class Lexer {
                 }
 
                 state = false;
-                value.PushByte(character);
+                value.PushBack(character);
             } else if !state {
                 state = character == b'\n';
-                accumulator.PushByte(character);
+                accumulator.PushBack(character);
             } this.Advance(1);
         }
 
@@ -787,7 +800,7 @@ pub class Lexer {
 
         this.Advance(1);
         this.assembly = false;
-        value
+        value.AsSlice().ToValidUtf8()
     }
 
     fn LexAssembly(&mut this) -> Token {
@@ -798,7 +811,11 @@ pub class Lexer {
     }
 
     pub fn Lex(&mut this, text: &String, file: &String) -> Vector<Token> {
-        this.Open(Sources().Add(file, text));
+        this.Scan(Sources().Add(file, text))
+    }
+
+    pub fn Scan(&mut this, file: u32) -> Vector<Token> {
+        this.Open(file);
         this.index = 0;
         let mut tokens = Vector<Token>();
 

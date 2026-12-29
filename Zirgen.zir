@@ -79,24 +79,16 @@ fn EnsureBlankLine(string: &mut String) {
 }
 
 fn NormalizePath(path: &String) -> String {
-    let mut result = AbsolutePath(path).UnwrapOr(Path(path)).ToString();
-
-    for i in 0..result.Length() {
-        if result[i] == b'\\' {
-            result[i] = b'/';
-        }
-    }
-
-    result
+    AbsolutePath(path).UnwrapOr(Path(path)).ToString().Replace("\\", "/")
 }
 
 fn GetRelativePath(path: &String, root_directory: &String) -> String {
     let normalized = NormalizePath(path);
     let root = NormalizePath(root_directory);
 
-    let inside = normalized.Length() > root.Length() && (normalized[root.Length()] == b'/' || root[root.Length() - 1] == b'/');
+    let inside = !root.Empty() && normalized.Length() > root.Length() && (normalized[root.Length()] == b'/' || root[root.Length() - 1] == b'/');
 
-    if !root.Empty() && normalized.StartsWith(&root) && inside {
+    if inside && normalized.StartsWith(&root) {
         let mut start = root.Length();
 
         while start < normalized.Length() && (normalized[start] == b'/' || normalized[start] == b'\\') {
@@ -295,8 +287,8 @@ fn QualifyConstants(state: &mut GlobalState, expression: &String, enumeration: &
             if i == start {
                 let character = expression[i];
                 if character != b' ' && character != b'(' && character != b')' && character != b'|' && character != b'&' && character != b'^' { bitwise = false; }
-                result.PushByte(character);
-                i += 1;
+                i = expression.CeilBoundary(i + 1);
+                result += expression[start..i];
                 continue;
             }
 
@@ -724,7 +716,8 @@ fn TranslateMacro(state: &mut GlobalState, file_state: &mut FileState, cursor: C
 
     let kind = unsafe { clang_getTokenKind(tokens[1]) };
     let value_spelling = unsafe { clang_getTokenSpelling(state.translation_unit, tokens[1]) };
-    let value = unsafe { FromC(clang_getCString(value_spelling)) }.ToString();
+    let raw = Vector<u8>(unsafe { CBytes(clang_getCString(value_spelling)) });
+    let value = raw.AsSlice().ToValidUtf8();
     unsafe { clang_disposeString(value_spelling); }
     let (mut depth, mut separated) = (0i32, false);
 
@@ -743,7 +736,7 @@ fn TranslateMacro(state: &mut GlobalState, file_state: &mut FileState, cursor: C
     if num_tokens == 2 && kind == CXTokenKind::CXToken_Identifier && state.enum_constants.Contains(&value) && IsIdentifier(&state.enum_constants[&value]) {
         let enumeration = state.enum_constants[&value].Copy();
         file_state.names.Insert(name.Copy());
-file_state.macros += "pub const " + name + ": " + enumeration + " = " + enumeration + "::" + value + ";\n";
+        file_state.macros += "pub const " + name + ": " + enumeration + " = " + enumeration + "::" + value + ";\n";
         return;
     }
 
@@ -758,17 +751,81 @@ file_state.macros += "pub const " + name + ": " + enumeration + " = " + enumerat
     let _type = InferMacroType(&value);
     if _type.Empty() { return; }
 
+    let constant = if value[0] == b'"' { StringLiteral(raw.AsSlice()) } else { StripCSuffix(&value, &_type) };
     file_state.names.Insert(name.Copy());
-file_state.macros += "pub const " + name + ": " + _type + " = " + (if value[0] == b'\'' { "b" } else { "" }) + StripCSuffix(&value, &_type) + ";\n";
+    file_state.macros += "pub const " + name + ": " + _type + " = " + (if value[0] == b'\'' { "b" } else { "" }) + constant + ";\n";
+}
+
+unsafe fn CBytes(pointer: *i8) -> &[u8] {
+    let mut length: usize = 0;
+    while unsafe { pointer[length] } != 0 { length += 1; }
+    unsafe { slice(pointer as *u8, length) }
+}
+
+fn StringConstant(bytes: &[u8]) -> String {
+    match bytes.AsText() {
+        Some(text) => "\"" + text.Escape() + "\"",
+        None => "unsafe { b\"" + bytes.EscapeAscii() + "\\0\" as *i8 }"
+    }
+}
+
+fn IsByteEscape(value: &String, index: usize) -> bool {
+    if value[index + 1] == b'x' { return index + 3 < value.Length() && (value[index + 2] as char).ToDigit(16).UnwrapOr(0) >= 8 && value[index + 3].IsAsciiHexDigit(); }
+    let mut code: u32 = 0;
+    let mut i = index + 1;
+
+    while i < value.Length() && i < index + 4 && value[i] >= b'0' && value[i] <= b'7' {
+        code = code * 8 + (value[i] - b'0') as u32;
+        i += 1;
+    }
+
+    code >= 0x80
+}
+
+fn HasByteEscape(value: &String) -> bool {
+    let mut i: usize = 0;
+
+    while i + 1 < value.Length() {
+        if value[i] == b'\\' && IsByteEscape(value, i) { return true; }
+        i += if value[i] == b'\\' { 2 } else { 1 };
+    }
+
+    false
+}
+
+fn HasUnknownEscape(value: &String) -> bool {
+    let mut i: usize = 0;
+
+    while i + 1 < value.Length() {
+        if value[i] == b'\\' && "eEuU".Contains(value[i + 1] as char) { return true; }
+        i += if value[i] == b'\\' { 2 } else { 1 };
+    }
+
+    false
+}
+
+fn StringLiteral(spelling: &[u8]) -> String {
+    let text = spelling.ToValidUtf8();
+    if text.StartsWith("u8\"") { return StringLiteral(spelling[2..]); }
+    if !text.StartsWith('"') { return String(); }
+    if spelling.IsValidUtf8() && !HasByteEscape(&text) { return text; }
+    let mut result = "unsafe { b".ToString();
+
+    for i in 0..spelling.Length() - 1 {
+        if spelling[i].IsAscii() { result += spelling[i] as char; } else { result += spelling[i..i + 1].EscapeAscii(); }
+    }
+
+    result + "\\0\" as *i8 }"
 }
 
 fn IsPlainLiteral(value: &String) -> bool {
     if value.Empty() { return false; }
+    if value[0] == b'"' { return !HasUnknownEscape(value); }
 
     if value[0] != b'\'' {
         let point = value.Find('.');
         let fraction = point.IsNone() || (point.Unwrap() + 1 < value.Length() && value[point.Unwrap() + 1].IsAsciiDigit());
-        return value[0] == b'"' || (value[0].IsAsciiDigit() && fraction);
+        return value[0].IsAsciiDigit() && fraction;
     }
 
     if value.Length() == 3 { return value[1].IsAscii(); }
@@ -806,13 +863,15 @@ fn ConstantValue(cursor: CXCursor, _type: CXType) -> (String, String) {
     let kind = unsafe { clang_EvalResult_getKind(result) };
     let integer = canonical.kind >= CXTypeKind::CXType_Bool && canonical.kind <= CXTypeKind::CXType_Int128;
     let floating = canonical.kind == CXTypeKind::CXType_Float || canonical.kind == CXTypeKind::CXType_Double;
+    let pointee = unsafe { clang_getCanonicalType(if canonical.kind == CXTypeKind::CXType_Pointer { clang_getPointeeType(canonical) } else { clang_getArrayElementType(canonical) }) }.kind;
+    let narrow = pointee == CXTypeKind::CXType_Char_S || pointee == CXTypeKind::CXType_Char_U || pointee == CXTypeKind::CXType_SChar || pointee == CXTypeKind::CXType_UChar;
 
     let value = match kind {
         CXEvalResultKind::CXEval_Int => if !integer { String() }
             else if unsafe { clang_EvalResult_isUnsignedInt(result) != 0 } { String::FromInteger(unsafe { clang_EvalResult_getAsUnsigned(result) }) }
             else { String::FromInteger(unsafe { clang_EvalResult_getAsLongLong(result) }) },
         CXEvalResultKind::CXEval_Float => if floating { FloatLiteral(unsafe { clang_EvalResult_getAsDouble(result) }, canonical.kind == CXTypeKind::CXType_Float) } else { String() },
-        CXEvalResultKind::CXEval_StrLiteral => "\"" + unsafe { FromC(clang_EvalResult_getAsStr(result)) }.Escape() + "\"",
+        CXEvalResultKind::CXEval_StrLiteral => if !narrow { String() } else { StringConstant(unsafe { CBytes(clang_EvalResult_getAsStr(result)) }) },
         _ => String()
     };
 
@@ -841,7 +900,7 @@ fn EmitVariable(state: &mut GlobalState, file_state: &mut FileState, cursor: CXC
 
     state.transpile_states[&name] = TranspileState::Defined;
     file_state.names.Insert(name.Copy());
-file_state.declarations += "pub const " + name + ": " + type_name + " = " + value + ";\n";
+    file_state.declarations += "pub const " + name + ": " + type_name + " = " + value + ";\n";
 }
 
 fn EvaluateMacros(state: &mut GlobalState, header: &String, clang_args: &Vector<*i8>) {
@@ -854,7 +913,11 @@ fn EvaluateMacros(state: &mut GlobalState, header: &String, clang_args: &Vector<
         source += "static const __auto_type zirgen_value_" + String::FromInteger(i as u64) + " = (" + state.pending[i].name + ");\n";
     }
 
-    let mut unsaved = CXUnsavedFile { Filename: probe.Data(), Contents: source.Data(), Length: source.Length() as u32 };
+    let mut unsaved = CXUnsavedFile {
+        Filename: probe.Data(),
+        Contents: source.Data(),
+        Length: source.Length() as u32
+    };
 
     unsafe {
         let index = clang_createIndex(0, 0);
@@ -995,7 +1058,7 @@ fn TranslateExpression(cursor: CXCursor) -> String {
                 return "_" + value;
             }
 
-            value
+            if kind == CXCursorKind::CXCursor_StringLiteral { StringLiteral(value.AsBytes()) } else { value }
         },
         CXCursorKind::CXCursor_CStyleCastExpr => {
             let mut operand = String();
@@ -1132,7 +1195,7 @@ extern "C" {
         if !type_name.Empty() {
             let &pending = state.pending[index];
             pending.file_state.names.Insert(pending.name.Copy());
-pending.file_state.macros += "pub const " + pending.name + ": " + type_name + " = " + value + ";\n";
+            pending.file_state.macros += "pub const " + pending.name + ": " + type_name + " = " + value + ";\n";
         }
 
         CXChildVisitResult::CXChildVisit_Continue
@@ -1268,7 +1331,7 @@ pending.file_state.macros += "pub const " + pending.name + ": " + type_name + " 
                 FlushAnonymousEnum(state, Some(file_state));
                 state.transpile_states[&name] = TranspileState::Defined;
                 file_state.names.Insert(name.Copy());
-file_state.declarations += "pub type " + name + " = " + TypeToString(underlying) + ";\n";
+                file_state.declarations += "pub type " + name + " = " + TypeToString(underlying) + ";\n";
             },
             CXCursorKind::CXCursor_MacroDefinition => {
                 FlushAnonymousEnum(state, Some(file_state));
@@ -1498,7 +1561,6 @@ fn Main(args: Vector<String>) -> i32 {
     }
 
     FlushAnonymousEnum(&mut state, None);
-
     let files = state.files.Values();
     let mut valid_files = Vector<String>();
 

@@ -15,9 +15,11 @@
  */
 
 use std::map::{Map, MapKeys};
-use src::AST::{ASTConstantDeclaration, ASTDeclaration, ASTDeclarationKind, ASTNode, ASTNodeKind};
+use src::AST::{ASTDeclaration, ASTDeclarationKind, ASTNode, ASTNodeKind};
 use src::Generic::GenericDeclaration;
 use src::HIR::*;
+use src::HIRLowerer::HIRLowerer;
+use src::Index::SemanticIndex;
 use src::Logger::{LogSeverity, Logger};
 use src::Module::{Import, Module};
 use src::Symbol::{Symbol, SymbolKind};
@@ -33,14 +35,22 @@ pub class Scope {
     pub owner: Option<&HIRType> = None,
     pub imports = Vector<&mut Import>(),
     pub types = Map<String, &ASTDeclaration>(),
-    pub name: String, pub global: bool;
+    pub name: String, pub global: bool,
+    pub nested = false;
 
     Scope(&mut this, parent: Option<&mut Scope>, name: &String, global: bool) {
         (this.parent, this.name, this.global) = (parent, name.Copy(), global);
+        if let Some(parent) = parent { this.nested = parent.nested; }
     }
 
     fn Add(&mut this, name: &String, mut symbol: Unique<Symbol>, node: Option<&ASTNode>) -> &Symbol {
         if let Some(node) = node { if node.kind == ASTNodeKind::Declaration { symbol.node = Some(node as &ASTDeclaration); } }
+
+        if SemanticIndex::Enabled() {
+            (symbol.span, symbol.parameter) = SemanticIndex::Definition(&*symbol, name, node);
+            if node.IsSome() && !SemanticIndex::IsParameter(&*symbol) && name != "This" { SemanticIndex::Name(symbol.span, &*symbol); }
+        }
+
         let symbols = this.symbols.GetOrInsert(name.Copy(), Vector<Unique<Symbol>>());
         symbols.PushBack(symbol);
         &*symbols[symbols.Length() - 1]
@@ -55,6 +65,7 @@ pub class Scope {
     pub fn BindParameter(&mut this, name: &String, _type: &HIRType, node: &ASTNode) {
         this.Set(name, _type, Some(node));
         this.parameters.PushBack(_type);
+        if SemanticIndex::Enabled() && !HIRLowerer::Get().IsArchetypeOf(_type, name) { this.nested = true; }
     }
 
     pub fn BindsParameter(&this, _type: &HIRType) -> bool {

@@ -1,0 +1,932 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::hash::Hasher;
+use std::sys::HostUnsigned;
+
+#[if !TRIGLAV]
+use std::file::{IOError, LastError};
+use std::math::Min;
+use std::mem::memset;
+use std::time::Duration;
+
+#[if WINDOWS]
+use std::atom::{AtomicExchange32, AtomicLoad32};
+#[else]
+use std::file::{ErrorFromCode, LastErrorCode};
+#[endif]
+#[endif]
+
+pub enum IPAddress: Equatable, Hashable, Display {
+    V4([u8; 4]), V6([u8; 16]);
+
+    pub fn Bytes(&this) -> &[u8] {
+        match this {
+            IPAddress::V4(bytes) => bytes[..],
+            IPAddress::V6(bytes) => bytes[..]
+        }
+    }
+
+    pub fn operator==(&this, other: &IPAddress) -> bool {
+        this.Bytes() == other.Bytes()
+    }
+
+    pub fn Hash(&this, hasher: &mut Hasher) {
+        this.Bytes().Hash(hasher);
+    }
+
+    pub fn IsLoopback(&this) -> bool {
+        match this {
+            IPAddress::V4(bytes) => bytes[0] == 127,
+            IPAddress::V6(bytes) => bytes[15] == 1 && bytes[..15].Iter().All(|byte| *byte == 0)
+        }
+    }
+
+    pub fn IsUnspecified(&this) -> bool {
+        this.Bytes().Iter().All(|byte| *byte == 0)
+    }
+
+    pub fn Parse(text: &str) -> Option<IPAddress> {
+        if text.Contains(':') { ParseV6(text) } else { Some(IPAddress::V4(ParseV4(text)?)) }
+    }
+
+    pub fn ToString(&this) -> String {
+        match this {
+            IPAddress::V4(bytes) => bytes.Join("."),
+            IPAddress::V6(bytes) => FormatV6(bytes)
+        }
+    }
+}
+
+pub struct SocketAddress: Equatable, Hashable, Display {
+    pub address: IPAddress,
+    pub port: u16,
+    pub scope: u32 = 0;
+
+    pub fn Parse(text: &str) -> Option<SocketAddress> {
+        let (host, port) = SplitPort(text)?;
+        if !text.StartsWith('[') { return Some(SocketAddress { address: IPAddress::V4(ParseV4(&host)?), port: port }); }
+
+        let Some(percent) = host.Find('%') else {
+            return Some(SocketAddress { address: ParseV6(&host)?, port: port });
+        };
+
+        let address = ParseV6(host.SubString(0, percent))?;
+        Some(SocketAddress { address: address, port: port, scope: ParseNumber(host.SubString(percent + 1), 10, 10, u32::MAX)? })
+    }
+
+    pub fn ToString(&this) -> String {
+        match this.address {
+            IPAddress::V4(_) => this.address.ToString() + ":" + this.port.ToString(),
+            IPAddress::V6(_) => "[" + this.address.ToString() + (if this.scope == 0 { String() } else { "%" + this.scope.ToString() }) + "]:" + this.port.ToString()
+        }
+    }
+}
+
+fn ParseNumber(text: &str, base: u32, digits: usize, limit: u32) -> Option<u32> {
+    if text.Empty() || text.Length() > digits { return None; }
+    let mut value: u32 = 0;
+
+    for character in text.Chars() {
+        let digit = character.ToDigit(base)?;
+        if digit > limit || value > (limit - digit) / base { return None; }
+        value = value * base + digit;
+    }
+
+    Some(value)
+}
+
+fn ParseV4(text: &str) -> Option<[u8; 4]> {
+    let parts = text.Split('.');
+    if parts.Length() != 4 || text.EndsWith('.') { return None; }
+    let mut bytes = [0u8; 4];
+
+    for i in 0usize..4 {
+        if parts[i].Length() > 1 && parts[i].StartsWith('0') { return None; }
+        bytes[i] = ParseNumber(&parts[i], 10, 3, 255)? as u8;
+    }
+
+    Some(bytes)
+}
+
+fn ParseGroups(text: &str) -> Option<Vector<u8>> {
+    let mut bytes = Vector<u8>();
+    if text.Empty() { return Some(bytes); }
+    if text.EndsWith(':') { return None; }
+    let groups = text.Split(':');
+
+    for i in 0..groups.Length() {
+        if i + 1 == groups.Length() && groups[i].Contains('.') {
+            for byte in ParseV4(&groups[i])? { bytes.PushBack(*byte); }
+            return Some(bytes);
+        }
+
+        let value = ParseNumber(&groups[i], 16, 4, 0xFFFF)?;
+        bytes.PushBack((value >> 8) as u8);
+        bytes.PushBack(value as u8);
+    }
+
+    Some(bytes)
+}
+
+fn ParseV6(text: &str) -> Option<IPAddress> {
+    let mut bytes = [0u8; 16];
+
+    let Some(gap) = text.Find("::") else {
+        let groups = ParseGroups(text)?;
+        if groups.Length() != 16 { return None; }
+        for i in 0usize..16 { bytes[i] = groups[i]; }
+        return Some(IPAddress::V6(bytes));
+    };
+
+    let head_text = text.SubString(0, gap);
+    if head_text.Contains('.') { return None; }
+    let head = ParseGroups(&head_text)?;
+    let tail = ParseGroups(text.SubString(gap + 2))?;
+    if head.Length() + tail.Length() > 14 { return None; }
+    for i in 0..head.Length() { bytes[i] = head[i]; }
+    for i in 0..tail.Length() { bytes[16 - tail.Length() + i] = tail[i]; }
+    Some(IPAddress::V6(bytes))
+}
+
+fn SplitPort(text: &str) -> Option<(String, u16)> {
+    let mut colon: Option<usize> = None;
+
+    for (position, byte) in text.AsBytes().Iter().Enumerate() {
+        if *byte == b':' { colon = Some(position); }
+    }
+
+    let colon = colon?;
+    let port = ParseNumber(text.SubString(colon + 1), 10, 5, 65535)? as u16;
+    let host = text.SubString(0, colon);
+    if !host.StartsWith('[') { return Some((host, port)); }
+    if !host.EndsWith(']') { return None; }
+    Some((host.SubString(1, host.Length() - 2), port))
+}
+
+fn FormatV6(bytes: &[u8; 16]) -> String {
+    let mut groups = [0u32; 8];
+    for i in 0usize..8 { groups[i] = ((bytes[i * 2] as u32) << 8) | bytes[i * 2 + 1] as u32; }
+
+    if groups[..5].Iter().All(|group| *group == 0) && groups[5] == 0xFFFF {
+        return "::ffff:" + bytes[12..].Join(".");
+    }
+
+    let (mut start, mut length) = (0usize, 0usize);
+    let mut i: usize = 0;
+
+    while i < 8 {
+        let run = groups[i..].Iter().TakeWhile(|group| **group == 0).Count();
+        if run > length && run > 1 { (start, length) = (i, run); }
+        i += run + 1;
+    }
+
+    if length == 0 { return JoinGroups(&groups); }
+    JoinGroups(groups[..start]) + "::" + JoinGroups(groups[start + length..])
+}
+
+fn JoinGroups(groups: &[u32]) -> String {
+    groups.Iter().Map(|group| String::FromInteger(*group as HostUnsigned, 16).ToLower()).Join(":")
+}
+
+#[if !TRIGLAV]
+const AF_INET: i32 = 2;
+const SOCK_STREAM: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
+const IPPROTO_TCP: i32 = 6;
+const TCP_NODELAY: i32 = 1;
+const BACKLOG: i32 = 128;
+const CHUNK_SIZE: usize = 16384;
+const NATIVE_ADDRESS_SIZE: usize = 128;
+
+#[if WINDOWS]
+type NativeSocket = usize;
+type NativeLength = i32;
+
+const INVALID_SOCKET: NativeSocket = usize::MAX;
+const AF_INET6: i32 = 23;
+const SOL_SOCKET: i32 = 0xFFFF;
+const SO_BROADCAST: i32 = 0x20;
+const SO_SNDTIMEO: i32 = 0x1005;
+const SO_RCVTIMEO: i32 = 0x1006;
+const MESSAGE_FLAGS: i32 = 0;
+const WSA_VERSION: u16 = 0x0202;
+const WSA_FLAG_OVERLAPPED: u32 = 0x01;
+const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
+const WSAEMSGSIZE: i32 = 10040;
+const WSAESHUTDOWN: i32 = 10058;
+const WSAHOST_NOT_FOUND: i32 = 11001;
+const WSANO_DATA: i32 = 11004;
+
+class addrinfo {
+    pub ai_flags: i32,
+    pub ai_family: i32,
+    pub ai_socktype: i32,
+    pub ai_protocol: i32,
+    pub ai_addrlen: usize,
+    pub ai_canonname: *mut i8,
+    pub ai_addr: *mut u8,
+    pub ai_next: *mut addrinfo
+}
+
+extern "C" {
+    fn WSAStartup(wVersionRequested: u16, lpWSAData: *mut u8) -> i32;
+    safe fn WSAGetLastError() -> i32;
+    fn WSASocketW(af: i32, _type: i32, _protocol: i32, lpProtocolInfo: *mut void, g: u32, dwFlags: u32) -> NativeSocket;
+    fn closesocket(s: NativeSocket) -> i32;
+}
+
+static mut started: u32 = 0;
+#[else]
+type NativeSocket = i32;
+type NativeLength = u32;
+
+const INVALID_SOCKET: NativeSocket = -1;
+const EINTR: i32 = 4;
+const POLLOUT: i16 = 4;
+#[if DARWIN]
+const AF_INET6: i32 = 30;
+const SOL_SOCKET: i32 = 0xFFFF;
+const SO_REUSEADDR: i32 = 0x04;
+const SO_BROADCAST: i32 = 0x20;
+const SO_SNDTIMEO: i32 = 0x1005;
+const SO_RCVTIMEO: i32 = 0x1006;
+const SO_ERROR: i32 = 0x1007;
+const SO_NOSIGPIPE: i32 = 0x1022;
+const MESSAGE_FLAGS: i32 = 0;
+const EAGAIN: i32 = 35;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
+const EAI_NONAME: i32 = 8;
+const EAI_SYSTEM: i32 = 11;
+#[else]
+const AF_INET6: i32 = 10;
+const SOL_SOCKET: i32 = 1;
+const SO_REUSEADDR: i32 = 2;
+const SO_ERROR: i32 = 4;
+const SO_BROADCAST: i32 = 6;
+const SO_RCVTIMEO: i32 = 20;
+const SO_SNDTIMEO: i32 = 21;
+const SOCK_CLOEXEC: i32 = 0x80000;
+const MESSAGE_FLAGS: i32 = 0x4000;
+const EAGAIN: i32 = 11;
+const EAI_NONAME: i32 = -2;
+const EAI_NODATA: i32 = -5;
+const EAI_SYSTEM: i32 = -11;
+#[endif]
+
+class addrinfo {
+    pub ai_flags: i32,
+    pub ai_family: i32,
+    pub ai_socktype: i32,
+    pub ai_protocol: i32,
+    pub ai_addrlen: u32,
+#[if DARWIN]
+    pub ai_canonname: *mut i8,
+    pub ai_addr: *mut u8,
+#[else]
+    pub ai_addr: *mut u8,
+    pub ai_canonname: *mut i8,
+#[endif]
+    pub ai_next: *mut addrinfo
+}
+
+class timeval {
+    pub tv_sec: i64,
+    pub tv_usec: i64
+}
+
+class pollfd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16
+}
+
+extern "C" {
+    fn socket(domain: i32, _type: i32, _protocol: i32) -> NativeSocket;
+    fn close(descriptor: NativeSocket) -> i32;
+    fn getsockopt(s: NativeSocket, level: i32, name: i32, value: *mut u8, length: *mut NativeLength) -> i32;
+#[if DARWIN]
+    fn fcntl(descriptor: i32, command: i32, ...) -> i32;
+    fn poll(descriptors: *mut pollfd, count: u32, timeout: i32) -> i32;
+#[else]
+    fn poll(descriptors: *mut pollfd, count: usize, timeout: i32) -> i32;
+#[endif]
+}
+#[endif]
+
+#[if WINDOWS]
+type NativeCount = i32;
+type NativeSize = i32;
+#[else]
+type NativeCount = isize;
+type NativeSize = usize;
+#[endif]
+
+extern "C" {
+    fn connect(s: NativeSocket, name: *u8, length: NativeLength) -> i32;
+    fn bind(s: NativeSocket, name: *u8, length: NativeLength) -> i32;
+    fn listen(s: NativeSocket, backlog: i32) -> i32;
+#[if LINUX]
+    fn accept4(s: NativeSocket, name: *mut u8, length: *mut NativeLength, flags: i32) -> NativeSocket;
+#[else]
+    fn accept(s: NativeSocket, name: *mut u8, length: *mut NativeLength) -> NativeSocket;
+#[endif]
+    fn shutdown(s: NativeSocket, how: i32) -> i32;
+    fn send(s: NativeSocket, buffer: *u8, length: NativeSize, flags: i32) -> NativeCount;
+    fn recv(s: NativeSocket, buffer: *mut u8, length: NativeSize, flags: i32) -> NativeCount;
+    fn sendto(s: NativeSocket, buffer: *u8, length: NativeSize, flags: i32, to: *u8, to_length: NativeLength) -> NativeCount;
+    fn recvfrom(s: NativeSocket, buffer: *mut u8, length: NativeSize, flags: i32, from: *mut u8, from_length: *mut NativeLength) -> NativeCount;
+    fn setsockopt(s: NativeSocket, level: i32, name: i32, value: *u8, length: NativeLength) -> i32;
+    fn getsockname(s: NativeSocket, name: *mut u8, length: *mut NativeLength) -> i32;
+    fn getpeername(s: NativeSocket, name: *mut u8, length: *mut NativeLength) -> i32;
+    fn getaddrinfo(node: *i8, service: *i8, hints: *addrinfo, result: *mut *mut addrinfo) -> i32;
+    fn freeaddrinfo(result: *mut addrinfo);
+}
+
+class NativeAddress {
+    words: [u64; 16] = [0; 16],
+    length: NativeLength = NATIVE_ADDRESS_SIZE as NativeLength;
+
+    fn Bytes(&mut this) -> &mut [u8] {
+        unsafe { slice(&mut this.words[0] as *mut u64 as *mut u8, NATIVE_ADDRESS_SIZE) }
+    }
+
+    pub fn Data(&mut this) -> *mut u8 {
+        this.Bytes().Data()
+    }
+
+    pub fn Length(&mut this) -> *mut NativeLength {
+        &mut this.length
+    }
+
+    pub fn Size(&this) -> NativeLength {
+        this.length
+    }
+
+    pub fn Write(&mut this, address: &SocketAddress) {
+        let bytes = this.Bytes();
+
+        let (family, length) = match address.address {
+            IPAddress::V4(_) => (AF_INET, 16),
+            IPAddress::V6(_) => (AF_INET6, 28)
+        };
+
+#[if DARWIN]
+        (bytes[0], bytes[1]) = (length as u8, family as u8);
+#[else]
+        bytes[0] = family as u8;
+#[endif]
+        (bytes[2], bytes[3]) = ((address.port >> 8) as u8, address.port as u8);
+
+        match address.address {
+            IPAddress::V4(value) => {
+                for i in 0usize..4 { bytes[4 + i] = value[i]; }
+            },
+            IPAddress::V6(value) => {
+                for i in 0usize..16 { bytes[8 + i] = value[i]; }
+                for i in 0usize..4 { bytes[24 + i] = (address.scope >> (i as u32 * 8)) as u8; }
+            }
+        }
+
+        this.length = length as NativeLength;
+    }
+
+    pub fn Read(&mut this) -> Result<SocketAddress, IOError> {
+        unsafe { ReadAddress(this.Data()) }
+    }
+}
+
+unsafe fn ReadAddress(data: *u8) -> Result<SocketAddress, IOError> {
+    let head = unsafe { slice(data, 4) };
+#[if DARWIN]
+    let family = head[1] as i32;
+#[else]
+    let family = head[0] as i32;
+#[endif]
+    let port = ((head[2] as u16) << 8) | head[3] as u16;
+
+    if family == AF_INET {
+        let bytes = unsafe { slice(data + 4, 4) };
+        return Ok(SocketAddress { address: IPAddress::V4([bytes[0], bytes[1], bytes[2], bytes[3]]), port: port });
+    }
+
+    if family != AF_INET6 { return Err(IOError::Unsupported); }
+    let bytes = unsafe { slice(data + 8, 20) };
+    let mut value = [0u8; 16];
+    let mut scope: u32 = 0;
+    for i in 0usize..16 { value[i] = bytes[i]; }
+    for i in 0usize..4 { scope |= (bytes[16 + i] as u32) << (i as u32 * 8); }
+    Ok(SocketAddress { address: IPAddress::V6(value), port: port, scope: scope })
+}
+
+#[if WINDOWS]
+fn Start() -> Result<(), IOError> {
+    if AtomicLoad32(unsafe { &started }) != 0 { return Ok(()); }
+    let mut data = [0u64; 64];
+    let code = unsafe { WSAStartup(WSA_VERSION, &mut data[0] as *mut u64 as *mut u8) };
+    if code != 0 { return Err(IOError::Other(code)); }
+    AtomicExchange32(unsafe { &mut started }, 1);
+    Ok(())
+}
+
+fn SocketError() -> IOError {
+    LastError()
+}
+
+fn Interrupted() -> bool {
+    false
+}
+
+fn Disconnected() -> bool {
+    WSAGetLastError() == WSAESHUTDOWN
+}
+
+fn Truncated() -> bool {
+    WSAGetLastError() == WSAEMSGSIZE
+}
+
+fn LookupError(code: i32) -> IOError {
+    if code == WSAHOST_NOT_FOUND || code == WSANO_DATA { IOError::NotFound } else { IOError::Other(code) }
+}
+
+fn OpenSocket(family: i32, kind: i32) -> Result<NativeSocket, IOError> {
+    Start()?;
+    let handle = unsafe { WSASocketW(family, kind, 0, null, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT) };
+    if handle == INVALID_SOCKET { return Err(SocketError()); }
+    Ok(handle)
+}
+
+fn AcceptSocket(handle: NativeSocket, address: &mut NativeAddress) -> NativeSocket {
+    unsafe { accept(handle, address.Data(), address.Length()) }
+}
+
+fn CloseSocket(handle: NativeSocket) {
+    unsafe { closesocket(handle); }
+}
+#[else]
+fn Start() -> Result<(), IOError> {
+    Ok(())
+}
+
+fn SocketError() -> IOError {
+    let code = LastErrorCode();
+    if code == EAGAIN { IOError::TimedOut } else { ErrorFromCode(code) }
+}
+
+fn Interrupted() -> bool {
+    LastErrorCode() == EINTR
+}
+
+fn Disconnected() -> bool {
+    false
+}
+
+fn Truncated() -> bool {
+    false
+}
+
+fn LookupError(code: i32) -> IOError {
+    if code == EAI_SYSTEM { return LastError(); }
+#[if LINUX]
+    if code == EAI_NODATA { return IOError::NotFound; }
+#[endif]
+    if code == EAI_NONAME { IOError::NotFound } else { IOError::Other(code) }
+}
+
+#[if DARWIN]
+fn PrepareSocket(handle: NativeSocket) {
+    let enabled = 1i32;
+
+    unsafe {
+        fcntl(handle, F_SETFD, FD_CLOEXEC);
+        setsockopt(handle, SOL_SOCKET, SO_NOSIGPIPE, &enabled as *i32 as *u8, 4);
+    }
+}
+
+fn OpenSocket(family: i32, kind: i32) -> Result<NativeSocket, IOError> {
+    let handle = unsafe { socket(family, kind, 0) };
+    if handle == INVALID_SOCKET { return Err(SocketError()); }
+    PrepareSocket(handle);
+    Ok(handle)
+}
+
+fn AcceptSocket(handle: NativeSocket, address: &mut NativeAddress) -> NativeSocket {
+    let accepted = unsafe { accept(handle, address.Data(), address.Length()) };
+    if accepted != INVALID_SOCKET { PrepareSocket(accepted); }
+    accepted
+}
+#[else]
+fn AcceptSocket(handle: NativeSocket, address: &mut NativeAddress) -> NativeSocket {
+    unsafe { accept4(handle, address.Data(), address.Length(), SOCK_CLOEXEC) }
+}
+
+fn OpenSocket(family: i32, kind: i32) -> Result<NativeSocket, IOError> {
+    let handle = unsafe { socket(family, kind | SOCK_CLOEXEC, 0) };
+    if handle == INVALID_SOCKET { return Err(SocketError()); }
+    Ok(handle)
+}
+#[endif]
+
+fn CloseSocket(handle: NativeSocket) {
+    unsafe { close(handle); }
+}
+#[endif]
+
+pub enum ShutdownMode: i32 {
+    Read, Write, Both
+}
+
+class Socket {
+    handle: NativeSocket;
+
+    Socket(&mut this, handle: NativeSocket) {
+        this.handle = handle;
+    }
+
+    ~Socket(&mut this) {
+        CloseSocket(this.handle);
+    }
+
+    pub fn Open(address: &SocketAddress, kind: i32) -> Result<Socket, IOError> {
+        let family = match address.address {
+            IPAddress::V4(_) => AF_INET,
+            IPAddress::V6(_) => AF_INET6
+        };
+
+        Ok(Socket(OpenSocket(family, kind)?))
+    }
+
+    fn Check(result: i32) -> Result<(), IOError> {
+        if result != 0 { return Err(SocketError()); }
+        Ok(())
+    }
+
+    pub fn Connect(&this, address: &SocketAddress) -> Result<(), IOError> {
+        let mut native = NativeAddress();
+        native.Write(address);
+        if unsafe { connect(this.handle, native.Data(), native.Size()) } == 0 { return Ok(()); }
+        if !Interrupted() { return Err(SocketError()); }
+        this.FinishConnect()
+    }
+
+#[if WINDOWS]
+    fn FinishConnect(&this) -> Result<(), IOError> {
+        Err(SocketError())
+    }
+#[else]
+    fn FinishConnect(&this) -> Result<(), IOError> {
+        let mut descriptor: pollfd = undefined;
+        (descriptor.fd, descriptor.events, descriptor.revents) = (this.handle, POLLOUT, 0);
+
+        while unsafe { poll(&mut descriptor, 1, -1) } < 0 {
+            if !Interrupted() { return Err(SocketError()); }
+        }
+
+        let mut code = 0i32;
+        let mut length: NativeLength = 4;
+        This::Check(unsafe { getsockopt(this.handle, SOL_SOCKET, SO_ERROR, &mut code as *mut i32 as *mut u8, &mut length) })?;
+        if code != 0 { return Err(ErrorFromCode(code)); }
+        Ok(())
+    }
+#[endif]
+
+    pub fn Bind(&this, address: &SocketAddress) -> Result<(), IOError> {
+        let mut native = NativeAddress();
+        native.Write(address);
+        This::Check(unsafe { bind(this.handle, native.Data(), native.Size()) })
+    }
+
+    pub fn Listen(&this) -> Result<(), IOError> {
+        This::Check(unsafe { listen(this.handle, BACKLOG) })
+    }
+
+    pub fn Accept(&this) -> Result<(Socket, SocketAddress), IOError> {
+        loop {
+            let mut native = NativeAddress();
+            let handle = AcceptSocket(this.handle, &mut native);
+
+            if handle != INVALID_SOCKET {
+                let accepted = Socket(handle);
+                return Ok((accepted, native.Read()?));
+            }
+
+            if !Interrupted() { return Err(SocketError()); }
+        }
+    }
+
+    fn Transferred(count: NativeCount) -> Option<Result<usize, IOError>> {
+        if count >= 0 { return Some(Ok(count as usize)); }
+        if Interrupted() { None } else { Some(Err(SocketError())) }
+    }
+
+    pub fn Send(&this, data: &[u8]) -> Result<usize, IOError> {
+        loop {
+            let count = unsafe { send(this.handle, data.Data(), Min(data.Length(), i32::MAX as usize) as NativeSize, MESSAGE_FLAGS) };
+            if let Some(result) = This::Transferred(count) { return result; }
+        }
+    }
+
+    pub fn Receive(&this, buffer: &mut [u8]) -> Result<usize, IOError> {
+        loop {
+            let count = unsafe { recv(this.handle, buffer.Data(), Min(buffer.Length(), i32::MAX as usize) as NativeSize, 0) };
+            if count < 0 && Disconnected() { return Ok(0); }
+            if count < 0 && Truncated() { return Ok(buffer.Length()); }
+            if let Some(result) = This::Transferred(count) { return result; }
+        }
+    }
+
+    pub fn SendTo(&this, data: &[u8], address: &SocketAddress) -> Result<usize, IOError> {
+        if data.Length() > i32::MAX as usize { return Err(IOError::InvalidInput); }
+        let mut native = NativeAddress();
+        native.Write(address);
+
+        loop {
+            let count = unsafe { sendto(this.handle, data.Data(), data.Length() as NativeSize, MESSAGE_FLAGS, native.Data(), native.Size()) };
+            if let Some(result) = This::Transferred(count) { return result; }
+        }
+    }
+
+    pub fn ReceiveFrom(&this, buffer: &mut [u8]) -> Result<(usize, SocketAddress), IOError> {
+        loop {
+            let mut native = NativeAddress();
+            let count = unsafe { recvfrom(this.handle, buffer.Data(), Min(buffer.Length(), i32::MAX as usize) as NativeSize, 0, native.Data(), native.Length()) };
+            let result = if count < 0 && Truncated() { Some(Ok(buffer.Length())) } else { This::Transferred(count) };
+            if let Some(result) = result { return Ok((result?, native.Read()?)); }
+        }
+    }
+
+    pub fn Shutdown(&this, mode: ShutdownMode) -> Result<(), IOError> {
+        This::Check(unsafe { shutdown(this.handle, mode as i32) })
+    }
+
+    pub fn SetOption(&this, level: i32, name: i32, enabled: bool) -> Result<(), IOError> {
+        let value = enabled as i32;
+        This::Check(unsafe { setsockopt(this.handle, level, name, &value as *i32 as *u8, 4) })
+    }
+
+    pub fn SetTimeout(&this, name: i32, timeout: Option<Duration>) -> Result<(), IOError> {
+        let nanoseconds = if let Some(duration) = timeout { duration.nanoseconds } else { 0 };
+        if nanoseconds < 0 || (nanoseconds == 0 && timeout.IsSome()) { return Err(IOError::InvalidInput); }
+#[if WINDOWS]
+        let value = Min((nanoseconds - 1) / 1000000 + 1, i32::MAX as i64) as u32;
+        This::Check(unsafe { setsockopt(this.handle, SOL_SOCKET, name, &value as *u32 as *u8, 4) })
+#[else]
+        let mut value: timeval = undefined;
+        let microseconds = (nanoseconds - 1) / 1000 + 1;
+        (value.tv_sec, value.tv_usec) = (microseconds / 1000000, microseconds % 1000000);
+        This::Check(unsafe { setsockopt(this.handle, SOL_SOCKET, name, &value as *timeval as *u8, size_of(value) as NativeLength) })
+#[endif]
+    }
+
+    pub fn LocalAddress(&this) -> Result<SocketAddress, IOError> {
+        let mut native = NativeAddress();
+        This::Check(unsafe { getsockname(this.handle, native.Data(), native.Length()) })?;
+        native.Read()
+    }
+
+    pub fn RemoteAddress(&this) -> Result<SocketAddress, IOError> {
+        let mut native = NativeAddress();
+        This::Check(unsafe { getpeername(this.handle, native.Data(), native.Length()) })?;
+        native.Read()
+    }
+}
+
+pub fn Resolve(host: &str, port: u16) -> Result<Vector<SocketAddress>, IOError> {
+    let mut addresses = Vector<SocketAddress>();
+
+    if let Some(address) = IPAddress::Parse(host) {
+        addresses.PushBack(SocketAddress { address: address, port: port });
+        return Ok(addresses);
+    }
+
+    if host.Empty() || host.Contains('\0') { return Err(IOError::InvalidInput); }
+    Start()?;
+    let mut hints: addrinfo = undefined;
+    unsafe { memset(&mut hints, 0, size_of(hints)); }
+    hints.ai_socktype = SOCK_STREAM;
+    let mut list: *mut addrinfo = null;
+    let code = unsafe { getaddrinfo(host.ToString().Data(), null, &hints, &mut list) };
+    if code != 0 { return Err(LookupError(code)); }
+    let mut current = list;
+
+    while current != null {
+        let &entry = unsafe { *current };
+
+        if let Ok(address) = unsafe { ReadAddress(entry.ai_addr) } {
+            let mut address = address;
+            address.port = port;
+            if !addresses.Contains(&address) { addresses.PushBack(address); }
+        }
+
+        current = entry.ai_next;
+    }
+
+    unsafe { freeaddrinfo(list); }
+    if addresses.Empty() { return Err(IOError::NotFound); }
+    Ok(addresses)
+}
+
+fn TryEach<T, F: fn(&SocketAddress) -> Result<T, IOError>>(host: &str, port: u16, attempt: F) -> Result<T, IOError> {
+    let mut error = IOError::NotFound;
+
+    for address in Resolve(host, port)? {
+        match attempt(address) {
+            Ok(value) => { return Ok(value); },
+            Err(failure) => { error = failure; }
+        }
+    }
+
+    Err(error)
+}
+
+pub class TcpStream {
+    socket: Socket;
+
+    TcpStream(&mut this, socket: Socket) {
+        this.socket = socket;
+    }
+
+    pub fn Connect(address: &SocketAddress) -> Result<TcpStream, IOError> {
+        let socket = Socket::Open(address, SOCK_STREAM)?;
+        socket.Connect(address)?;
+        Ok(TcpStream(socket))
+    }
+
+    pub fn Connect(host: &str, port: u16) -> Result<TcpStream, IOError> {
+        TryEach(host, port, |address| TcpStream::Connect(address))
+    }
+
+    pub fn Read(&this, buffer: &mut [u8]) -> Result<usize, IOError> {
+        this.socket.Receive(buffer)
+    }
+
+    pub fn ReadExact(&this, buffer: &mut [u8]) -> Result<(), IOError> {
+        let mut total: usize = 0;
+
+        while total < buffer.Length() {
+            let count = this.Read(buffer[total..])?;
+            if count == 0 { return Err(IOError::UnexpectedEnd); }
+            total += count;
+        }
+
+        Ok(())
+    }
+
+    pub fn ReadToEnd(&this) -> Result<Vector<u8>, IOError> {
+        let mut result = Vector<u8>();
+        let mut total: usize = 0;
+
+        loop {
+            result.Resize(total + CHUNK_SIZE);
+            let count = this.Read(result.AsSlice()[total..])?;
+            total += count;
+
+            if count == 0 {
+                result.Truncate(total);
+                return Ok(result);
+            }
+        }
+    }
+
+    pub fn Write(&this, data: &[u8]) -> Result<(), IOError> {
+        let mut total: usize = 0;
+        while total < data.Length() { total += this.socket.Send(data[total..])?; }
+        Ok(())
+    }
+
+    pub fn Write(&this, text: &str) -> Result<(), IOError> {
+        this.Write(text.AsBytes())
+    }
+
+    pub fn Shutdown(&this, mode: ShutdownMode) -> Result<(), IOError> {
+        this.socket.Shutdown(mode)
+    }
+
+    pub fn SetNoDelay(&this, enabled: bool) -> Result<(), IOError> {
+        this.socket.SetOption(IPPROTO_TCP, TCP_NODELAY, enabled)
+    }
+
+    pub fn SetReadTimeout(&this, timeout: Option<Duration>) -> Result<(), IOError> {
+        this.socket.SetTimeout(SO_RCVTIMEO, timeout)
+    }
+
+    pub fn SetWriteTimeout(&this, timeout: Option<Duration>) -> Result<(), IOError> {
+        this.socket.SetTimeout(SO_SNDTIMEO, timeout)
+    }
+
+    pub fn LocalAddress(&this) -> Result<SocketAddress, IOError> {
+        this.socket.LocalAddress()
+    }
+
+    pub fn RemoteAddress(&this) -> Result<SocketAddress, IOError> {
+        this.socket.RemoteAddress()
+    }
+}
+
+pub class TcpListener {
+    socket: Socket;
+
+    TcpListener(&mut this, socket: Socket) {
+        this.socket = socket;
+    }
+
+    pub fn Bind(address: &SocketAddress) -> Result<TcpListener, IOError> {
+        let socket = Socket::Open(address, SOCK_STREAM)?;
+#[if !WINDOWS]
+        socket.SetOption(SOL_SOCKET, SO_REUSEADDR, true)?;
+#[endif]
+        socket.Bind(address)?;
+        socket.Listen()?;
+        Ok(TcpListener(socket))
+    }
+
+    pub fn Bind(host: &str, port: u16) -> Result<TcpListener, IOError> {
+        TryEach(host, port, |address| TcpListener::Bind(address))
+    }
+
+    pub fn Accept(&this) -> Result<(TcpStream, SocketAddress), IOError> {
+        let (socket, address) = this.socket.Accept()?;
+        Ok((TcpStream(socket), address))
+    }
+
+    pub fn LocalAddress(&this) -> Result<SocketAddress, IOError> {
+        this.socket.LocalAddress()
+    }
+}
+
+pub class UdpSocket {
+    socket: Socket;
+
+    UdpSocket(&mut this, socket: Socket) {
+        this.socket = socket;
+    }
+
+    pub fn Bind(address: &SocketAddress) -> Result<UdpSocket, IOError> {
+        let socket = Socket::Open(address, SOCK_DGRAM)?;
+        socket.Bind(address)?;
+        Ok(UdpSocket(socket))
+    }
+
+    pub fn Bind(host: &str, port: u16) -> Result<UdpSocket, IOError> {
+        TryEach(host, port, |address| UdpSocket::Bind(address))
+    }
+
+    pub fn Connect(&this, address: &SocketAddress) -> Result<(), IOError> {
+        this.socket.Connect(address)
+    }
+
+    pub fn Connect(&this, host: &str, port: u16) -> Result<(), IOError> {
+        TryEach(host, port, |address| this.socket.Connect(address))
+    }
+
+    pub fn Send(&this, data: &[u8]) -> Result<usize, IOError> {
+        this.socket.Send(data)
+    }
+
+    pub fn Receive(&this, buffer: &mut [u8]) -> Result<usize, IOError> {
+        this.socket.Receive(buffer)
+    }
+
+    pub fn SendTo(&this, data: &[u8], address: &SocketAddress) -> Result<usize, IOError> {
+        this.socket.SendTo(data, address)
+    }
+
+    pub fn ReceiveFrom(&this, buffer: &mut [u8]) -> Result<(usize, SocketAddress), IOError> {
+        this.socket.ReceiveFrom(buffer)
+    }
+
+    pub fn SetBroadcast(&this, enabled: bool) -> Result<(), IOError> {
+        this.socket.SetOption(SOL_SOCKET, SO_BROADCAST, enabled)
+    }
+
+    pub fn SetReadTimeout(&this, timeout: Option<Duration>) -> Result<(), IOError> {
+        this.socket.SetTimeout(SO_RCVTIMEO, timeout)
+    }
+
+    pub fn SetWriteTimeout(&this, timeout: Option<Duration>) -> Result<(), IOError> {
+        this.socket.SetTimeout(SO_SNDTIMEO, timeout)
+    }
+
+    pub fn LocalAddress(&this) -> Result<SocketAddress, IOError> {
+        this.socket.LocalAddress()
+    }
+
+    pub fn RemoteAddress(&this) -> Result<SocketAddress, IOError> {
+        this.socket.RemoteAddress()
+    }
+}
+#[endif]

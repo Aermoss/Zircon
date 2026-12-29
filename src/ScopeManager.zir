@@ -20,6 +20,7 @@ use std::ptr::SameObject;
 use src::AST::*;
 use src::Generic::{GenericDeclaration, GenericInstance};
 use src::HIR::*;
+use src::Index::{DefinitionOf, NoSpan, SemanticIndex, SemanticKind};
 use src::Logger::{LogSeverity, Logger};
 use src::Module::{Import, Module};
 use src::Scope::Scope;
@@ -94,7 +95,9 @@ pub class ScopeManager {
 
     pub fn AddImports(&mut this, declaration: &ASTUseDeclaration) {
         for item in declaration.items {
+            if item.broken { continue; }
             let import = this.arena.New<Import>(item, declaration, this.current);
+            import.item = Some(item);
             this.current.imports.PushBack(import);
             let Some(owner) = item.owner else { continue; };
             let twin = this.arena.New<Import>(import, owner);
@@ -114,7 +117,7 @@ pub class ScopeManager {
 
     pub fn Home(&this) -> &mut Scope { this.HomeOf(this.current) }
 
-    fn HomeOf(&this, mut scope: &mut Scope) -> &mut Scope {
+    pub fn HomeOf(&this, mut scope: &mut Scope) -> &mut Scope {
         while scope.module.IsNone() {
             let Some(parent) = scope.parent else { return scope; };
             scope = parent;
@@ -123,7 +126,7 @@ pub class ScopeManager {
         scope
     }
 
-    fn Located(&this, scope: &Scope, span: SourceSpan) -> &Scope {
+    pub fn Located(&this, scope: &Scope, span: SourceSpan) -> &Scope {
         if scope.module.IsNone() { scope } else { this.ScopeOf(span) }
     }
 
@@ -206,7 +209,7 @@ pub class ScopeManager {
         symbols
     }
 
-    fn OwnerScope(&this, import: &mut Import) -> Option<&Scope> {
+    pub fn OwnerScope(&this, import: &mut Import) -> Option<&Scope> {
         for symbol in this.OwnerSymbols(import) {
             if symbol.kind != SymbolKind::Type || symbol._type.IsNone() { continue; }
             let _type = symbol._type.Unwrap();
@@ -270,7 +273,7 @@ pub class ScopeManager {
         result
     }
 
-    fn ExportedMember(&this, module: &mut Module, name: &String) -> Option<GenericVariant> {
+    pub fn ExportedMember(&this, module: &mut Module, name: &String) -> Option<GenericVariant> {
         let previous = this.state.Begin();
         let result = this.MemberIn(module, name);
         this.state.query = previous;
@@ -425,7 +428,7 @@ pub class ScopeManager {
         None
     }
 
-    fn Visible(&this, scope: &Scope, name: &String, span: SourceSpan) -> Vector<&Symbol> {
+    pub fn Visible(&this, scope: &Scope, name: &String, span: SourceSpan) -> Vector<&Symbol> {
         if let Some(module) = scope.module { if !SameObject(scope, this.ScopeOf(span)) { return this.Exported(module, name); } }
         this.Find(scope, name, span)
     }
@@ -435,7 +438,9 @@ pub class ScopeManager {
         !SameObject(scope, this.ScopeOf(span)) && !module.exported.Contains(name)
     }
 
-    fn Use(&this, symbol: &Symbol, name: &String, path: &ASTPath) {
+    fn Use(&this, symbol: &Symbol, segment: &ASTPathSegment, path: &ASTPath) {
+        SemanticIndex::Name(segment.span, symbol);
+        let name = &segment.name;
         if symbol.IsFunction() || symbol.IsMember() { return; }
         let Some(node) = symbol.node else { return; };
         HIRLowerer::Get().UseExtension(node);
@@ -443,12 +448,13 @@ pub class ScopeManager {
     }
 
     fn Use(&this, symbols: Vector<&Symbol>, path: &ASTPath) -> Vector<&Symbol> {
-        for symbol in symbols { this.Use(symbol, &path.segments.Back().Unwrap().name, path); }
+        for symbol in symbols { this.Use(symbol, path.segments.Back().Unwrap(), path); }
         symbols
     }
 
     pub fn ResolveProtocol(&this, path: &ASTPath) -> Option<&mut HIRProtocol> {
         let mut symbols = Vector<&Symbol>();
+        SemanticIndex::ReceivePath(path);
         if !path.segments.Back().Unwrap().types.Empty() { return None; }
 
         if path.segments.Length() == 1 {
@@ -459,7 +465,7 @@ pub class ScopeManager {
 
         for symbol in symbols {
             if symbol.kind != SymbolKind::Protocol { continue; }
-            this.Use(symbol, &path.segments.Back().Unwrap().name, path);
+            this.Use(symbol, path.segments.Back().Unwrap(), path);
             return symbol._protocol;
         }
 
@@ -480,7 +486,7 @@ pub class ScopeManager {
                 if symbol.kind != SymbolKind::Generic { continue; }
                 let generic = symbol.generic.Unwrap();
                 if generic.declaration.kind == ASTDeclarationKind::Function { continue; }
-                this.Use(symbol, &segment.name, path);
+                this.Use(symbol, segment, path);
                 let instance = generic.Instantiate(&types, Some(path))?;
                 HIRLowerer::Get().CompleteInstance(instance);
                 return Some(instance.scope?);
@@ -488,16 +494,23 @@ pub class ScopeManager {
         } else {
             if !this.HidesScope(scope, &segment.name, path.span) {
                 for child in scope.children {
-                    if child.global && child.name == segment.name { return Some(child); }
+                    if !child.global || child.name != segment.name { continue; }
+                    if let Some(owner) = child.owner { SemanticIndex::Record(segment.span, SemanticKind::Type, DefinitionOf(owner), Some(owner), None); }
+                    return Some(child);
                 }
             }
 
             let named = this.ModuleNamed(scope, &segment.name);
-            if let Some(module) = named { if module.exported.Contains(&path.segments[index + 1].name) { return Some(module.scope?); } }
+            if let Some(module) = named {
+                if module.exported.Contains(&path.segments[index + 1].name) {
+                    SemanticIndex::ModuleName(segment.span, module);
+                    return Some(module.scope?);
+                }
+            }
 
             for symbol in this.Visible(scope, &segment.name, path.span) {
                 if symbol.kind != SymbolKind::Type { continue; }
-                this.Use(symbol, &segment.name, path);
+                this.Use(symbol, segment, path);
 
                 if let Some(_type) = symbol._type {
                     if segment.name != "This" { HIRLowerer::Get().CompleteType(_type); }
@@ -507,7 +520,10 @@ pub class ScopeManager {
                 if segment.name == "This" && scope.global { return Some(scope); }
             }
 
-            if let Some(module) = named { return Some(module.scope?); }
+            if let Some(module) = named {
+                SemanticIndex::ModuleName(segment.span, module);
+                return Some(module.scope?);
+            }
         }
 
         None
@@ -531,7 +547,7 @@ pub class ScopeManager {
             if !types.Empty() {
                 if symbol.kind != SymbolKind::Generic { continue; }
                 let generic = symbol.generic.Unwrap();
-                this.Use(symbol, &segment.name, path);
+                this.Use(symbol, segment, path);
 
                 if generic.HasPack() {
                     symbols.PushBack(symbol);
@@ -551,7 +567,7 @@ pub class ScopeManager {
 
     pub fn ResolveScope(&this, path: &ASTPath) -> Option<&Scope> { this.ResolvePrefix(path, path.segments.Length() - 1) }
 
-    fn ResolvePrefix(&this, path: &ASTPath, count: usize) -> Option<&Scope> {
+    pub fn ResolvePrefix(&this, path: &ASTPath, count: usize) -> Option<&Scope> {
         let mut scope: Option<&Scope> = None;
 
         if path.absolute {
@@ -577,7 +593,7 @@ pub class ScopeManager {
         scope
     }
 
-    fn IsReachable(&this, symbol: &Symbol, owner: Option<&HIRType>) -> bool {
+    pub fn IsReachable(&this, symbol: &Symbol, owner: Option<&HIRType>) -> bool {
         if owner.IsNone() || (!symbol.IsFunction() && symbol.Constant().IsNone()) { return true; }
         this.IsPublic(symbol) || HIRLowerer::Get().IsCurrentType(owner.Unwrap())
     }
@@ -612,7 +628,7 @@ pub class ScopeManager {
         if let Some(owner) = this.OwnerType(path) { owner.Name() } else { path.segments[path.segments.Length() - 2].name.Copy() }
     }
 
-    fn OwnerType(&this, path: &ASTPath) -> Option<&HIRType> {
+    pub fn OwnerType(&this, path: &ASTPath) -> Option<&HIRType> {
         if path.segments.Length() < 2 { return None; }
         let index = path.segments.Length() - 2;
         let owner = &path.segments[index];
@@ -658,7 +674,7 @@ pub class ScopeManager {
         symbols
     }
 
-    fn IsPublic(&this, symbol: &Symbol) -> bool {
+    pub fn IsPublic(&this, symbol: &Symbol) -> bool {
         match symbol.kind {
             SymbolKind::Declaration if symbol.declaration.Unwrap().kind == HIRDeclarationKind::Function => (symbol.declaration.Unwrap() as &HIRFunctionDeclaration).public,
             SymbolKind::Generic if symbol.generic.Unwrap().declaration.kind == ASTDeclarationKind::Function => (symbol.generic.Unwrap().declaration as &ASTFunctionDeclaration).public,
@@ -668,6 +684,8 @@ pub class ScopeManager {
     }
 
     pub fn Resolve(&this, path: &ASTPath, test: bool) -> Vector<&Symbol> {
+        SemanticIndex::ReceivePath(path);
+
         if path.segments.Empty() {
             return Vector<&Symbol>();
         }
@@ -701,8 +719,55 @@ pub class ScopeManager {
         None
     }
 
+    fn RecordFolder(&this, item: &ASTUseItem, count: usize) {
+        let path = item.path.Iter().Take(count).Join("::");
+
+        for module in HIRLowerer::Get().modules {
+            if module.name != path { continue; }
+            SemanticIndex::ModuleName(item.spans[count - 1], module);
+            return;
+        }
+
+        SemanticIndex::Record(item.spans[count - 1], SemanticKind::Module, NoSpan(), None, None);
+    }
+
+    pub fn RecordImport(&this, import: &mut Import) {
+        if import.optional {
+            let used = import.used;
+            for symbol in this.OwnerSymbols(import) { SemanticIndex::Name(import.span, symbol); }
+            import.used = used;
+            return;
+        }
+
+        let Some(item) = import.item else { return; };
+
+        if let Some(module) = import.module {
+            let last = item.path.Length() - item.rest.Length();
+            for i in 1..last { this.RecordFolder(item, i); }
+            if last > 0 && last <= item.spans.Length() { SemanticIndex::ModuleName(item.spans[last - 1], module); }
+            if last > 0 && last == item.path.Length() { SemanticIndex::ModuleName(item.alias_span, module); }
+        }
+
+        if import.path.Empty() { return; }
+        let used = import.used;
+        let owner = item.spans[item.path.Length() - item.rest.Length()];
+        for symbol in this.OwnerSymbols(import) { SemanticIndex::Name(owner, symbol); }
+
+        if import.path.Length() == 1 && !import.glob {
+            for symbol in this.OwnerSymbols(import) { SemanticIndex::Name(item.alias_span, symbol); }
+        } else if import.path.Length() == 2 && !import.glob {
+            let mut symbols = Vector<&Symbol>();
+            this.Collect(import, import.path.Back().Unwrap(), &mut symbols);
+            for symbol in symbols { SemanticIndex::Name(import.span, symbol); }
+        }
+
+        import.used = used;
+    }
+
     fn ReportMissing(&this, path: &ASTPath) {
         let (first, name) = (&path.segments[0].name, &path.segments.Back().Unwrap().name);
+
+        if name.Empty() { return; }
 
         if let Some(import) = this.FailedImport(first, path.span) {
             this.ReportImport(import);
@@ -826,7 +891,7 @@ pub class ScopeManager {
         }
     }
 
-    fn Enclosing(&this, mut scope: &Scope, level: &mut usize) -> &Scope {
+    pub fn Enclosing(&this, mut scope: &Scope, level: &mut usize) -> &Scope {
         while scope.global && *level > 0 {
             *level -= 1;
             scope = this.lambdas[*level].scope;
@@ -858,6 +923,8 @@ pub class ScopeManager {
     }
 
     pub fn ResolveType(&this, path: &ASTPath, test: bool) -> Vector<&Symbol> {
+        SemanticIndex::ReceivePath(path);
+
         if path.segments.Empty() {
             return Vector<&Symbol>();
         }
@@ -906,6 +973,7 @@ pub class ScopeManager {
         let mut symbols = Vector<&Symbol>();
         let mut result = Vector<&HIRFunctionDeclaration>();
         if path.segments.Empty() { return result; }
+        SemanticIndex::ReceivePath(path);
         let segment = path.segments.Back().Unwrap();
 
         if path.segments.Length() == 1 && !path.absolute {

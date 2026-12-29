@@ -15,7 +15,7 @@
  */
 
 use std::arena::Arena;
-use std::file::{AbsolutePath, File, FileExists, FolderExists, ListFolder};
+use std::file::{AbsolutePath, File, FileExists, FolderExists, IOError, ListFolder};
 use std::hash::Hasher;
 use std::map::Map;
 use std::path::Path;
@@ -25,23 +25,33 @@ use src::AST::ASTUseItem;
 use src::Logger::{LogSeverity, Logger};
 use src::Module::Module;
 use src::Parser::Parser;
-use src::Preprocessor::Preprocessor;
-use src::Source::{SourceSpan, Sources};
+use src::Source::{PathKey, SourceSpan, Sources};
 use src::Token::{Token, TokenType};
+use src::Unit::{Unit, UnitStore};
 
 pub class Loader {
     arena = Arena(),
     parser: &mut Parser,
+    store: Option<&mut UnitStore> = None,
     include_paths: Vector<String>,
     defines: Set<String>,
     found = Map<String, String>(),
     loaded = Map<String, &mut Module>(),
     includes = Vector<(String, SourceSpan)>(),
+    pub dependencies = Set<String>(),
     prelude: Option<&mut Module> = None,
     pub modules = Vector<&mut Module>();
 
     Loader(&mut this, parser: &mut Parser, include_paths: Vector<String>, defines: Set<String>) {
         (this.parser, this.include_paths, this.defines) = (parser, include_paths, defines);
+    }
+
+    Loader(&mut this, store: &mut UnitStore, include_paths: Vector<String>, defines: Set<String>) {
+        (this.parser, this.store, this.include_paths, this.defines) = (&mut store.parser, Some(store), include_paths, defines);
+    }
+
+    pub fn IsModule(&this, key: &String) -> bool {
+        this.loaded.Contains(key)
     }
 
     fn FindFile(&this, name: &String) -> String {
@@ -56,17 +66,14 @@ pub class Loader {
         String()
     }
 
-    fn FileOf(&mut this, path: &Vector<String>, count: usize) -> String {
+    pub fn FileOf(&mut this, path: &Vector<String>, count: usize) -> String {
         let mut name = path[0].Copy();
         for i in 1..count { name = name + "/" + path[i]; }
-        if let Some(file) = this.found.Lookup(&name) { return file.Copy(); }
+        let found = if let Some(store) = this.store { &mut store.found } else { &mut this.found };
+        if let Some(file) = found.Lookup(&name) { return file.Copy(); }
         let file = this.FindFile(&name);
-        this.found[name] = file.Copy();
+        found[name] = file.Copy();
         file
-    }
-
-    fn Key(path: &String) -> String {
-        path.Copy() #[if WINDOWS || DARWIN] .ToLower() #[endif]
     }
 
     fn OwnerOf(&mut this, path: &Vector<String>, span: SourceSpan) -> Option<&mut Module> {
@@ -83,6 +90,8 @@ pub class Loader {
     }
 
     fn Resolve(&mut this, item: &mut ASTUseItem) {
+        (item.module, item.owner) = (None, None);
+        item.rest.Clear();
         let mut count = item.path.Length();
 
         while count > 0 {
@@ -99,6 +108,7 @@ pub class Loader {
             count -= 1;
         }
 
+        if item.broken { return; }
         item.rest = item.path.Copy();
         if item.rest.Length() == 1 && !item.glob { Logger::Log("Module '" + item.path[0] + "' not found.", item.span, LogSeverity::Error); }
     }
@@ -160,11 +170,19 @@ pub class Loader {
         }
     }
 
-    fn Load(&mut this, file: &String, name: String, span: SourceSpan) -> Option<&mut Module> {
-        if let Some(module) = this.loaded.Lookup(Loader::Key(file)) { return Some(module); }
+    fn Read(&mut this, file: &String) -> Result<&mut Unit, IOError> {
+        if let Some(store) = this.store { return store.Open(file, &this.include_paths, &this.defines); }
+        let source = File::ReadText(file)?;
+        let unit = this.arena.New<Unit>();
+        unit.Parse(this.parser, &source, file, &this.include_paths, &this.defines, None);
+        Ok(unit)
+    }
 
-        match File::ReadText(file) {
-            Ok(source) => Some(this.Add(&source, file, name)),
+    fn Load(&mut this, file: &String, name: String, span: SourceSpan) -> Option<&mut Module> {
+        if let Some(module) = this.loaded.Lookup(PathKey(Path(file))) { return Some(module); }
+
+        match this.Read(file) {
+            Ok(unit) => Some(this.AddUnit(unit, file, name)),
             Err(error) => {
                 Logger::Log("Failed to read module '" + name + "': " + error.ToString() + ".", span, LogSeverity::Error);
                 None
@@ -182,31 +200,30 @@ pub class Loader {
             if token._type != TokenType::Embedded { continue; }
             let bytes = Sources().Embedded(token.span);
             hasher.Write(bytes.Length() as HostUnsigned);
-            for byte in bytes.AsBytes() { hasher.Write(*byte as HostUnsigned); }
+            for byte in bytes { hasher.Write(*byte as HostUnsigned); }
         }
 
         hasher.Finish()
     }
 
     pub fn Add(&mut this, source: &String, file: &String, name: String) -> &mut Module {
-        let mut preprocessor = Preprocessor();
-        preprocessor.include_paths = this.include_paths.Copy();
-        preprocessor.defines = this.defines.Copy();
-        let tokens = preprocessor.Process(source, file);
-        this.includes += preprocessor.includes;
-        let mut files = Vector<u32>();
+        let unit = this.arena.New<Unit>();
+        unit.Parse(this.parser, source, file, &this.include_paths, &this.defines, None);
+        this.AddUnit(unit, file, name)
+    }
 
-        for token in tokens {
-            if files.Empty() || (files.Back().Unwrap() != token.span.file && !files.Contains(&token.span.file)) { files.PushBack(token.span.file); }
-        }
+    pub fn Open(&mut this, file: &String) -> Option<&mut Module> {
+        this.Load(file, String(), SourceSpan { file: 0, start: 0, end: 0 })
+    }
 
-        let ast = this.parser.Parse(&tokens).Unwrap();
-        let uses = this.parser.uses.Copy();
-        let module = this.arena.New<Module>(name, files, ast.declarations.Copy(), ast.deprecated.Copy());
-        if module.packaged { module.digest = this.Digest(&tokens); }
-        this.loaded[Loader::Key(AbsolutePath(file).UnwrapOr(Path(file)).Text())] = module;
+    fn AddUnit(&mut this, unit: &mut Unit, file: &String, name: String) -> &mut Module {
+        this.includes += unit.includes;
+        for dependency in unit.dependencies { this.dependencies.Insert(dependency.Copy()); }
+        let module = this.arena.New<Module>(name, unit.files.Copy(), unit.declarations.Copy(), unit.deprecated.Copy());
+        if module.packaged { module.digest = this.Digest(&unit.tokens); }
+        this.loaded[PathKey(AbsolutePath(file).UnwrapOr(Path(file)))] = module;
 
-        for declaration in uses {
+        for declaration in unit.uses {
             for item in declaration.items { this.Resolve(item); }
         }
 

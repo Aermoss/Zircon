@@ -1,0 +1,585 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::map::Map;
+use std::set::Set;
+use std::sys::HostUnsigned;
+use src::AST::*;
+use src::Generic::GenericInstance;
+use src::HIR::*;
+use src::HIRLowerer::{HIRLowerer, HIRLoweringFrame};
+use src::Module::Module;
+use src::Scope::Scope;
+use src::Source::SourceSpan;
+use src::Symbol::{Symbol, SymbolKind};
+
+pub enum SemanticKind: u8 {
+    Module, Type, TypeParameter, Primitive, Protocol, Function, Field, Member, Constant, Parameter, Local, Builtin
+}
+
+pub enum LinkKind: u8 {
+    Constructor, Override, Requirement, Conformance, Base
+}
+
+pub fn NoSpan() -> SourceSpan {
+    SourceSpan { file: 0, start: 0, end: 0 }
+}
+
+pub fn IsSameSpan(left: SourceSpan, right: SourceSpan) -> bool {
+    left.file == right.file && left.start == right.start && left.end == right.end
+}
+
+pub type SpanKey = (u32, u32);
+
+pub fn KeyOf(span: SourceSpan) -> SpanKey {
+    (span.file, span.start)
+}
+
+pub struct Reference {
+    pub span: SourceSpan,
+    pub target: SourceSpan,
+    pub kind: SemanticKind,
+    pub text: u32,
+    pub _type: u32
+}
+
+pub class IndexedType {
+    pub name: String,
+    pub target: SourceSpan;
+
+    IndexedType(&mut this, name: String, target: SourceSpan) {
+        (this.name, this.target) = (name, target);
+    }
+}
+
+pub struct Link {
+    pub kind: LinkKind,
+    pub from: SourceSpan,
+    pub to: SourceSpan
+}
+
+pub class Index {
+    pub files = Map<u32, Vector<Reference>>(),
+    pub texts = Vector<String>(),
+    pub types = Vector<IndexedType>(),
+    pub links = Vector<Link>(),
+    pub writes = Set<SpanKey>(),
+    pub arguments = Vector<String>(),
+    pub values = Map<SpanKey, String>(),
+    pub results = Map<SpanKey, u32>();
+
+    Index(&mut this) {
+        this.texts.PushBack(String());
+        this.arguments.PushBack(String());
+        this.types.PushBack(IndexedType(String(), NoSpan()));
+    }
+
+    pub fn ValueAt(&this, span: SourceSpan) -> Option<&String> {
+        this.values.Get(&KeyOf(span))
+    }
+
+    pub fn At(&this, file: u32, offset: u32) -> Vector<Reference> {
+        let mut result = Vector<Reference>();
+        let Some(references) = this.files.Get(&file) else { return result; };
+        let (mut low, mut high) = (0usize, references.Length());
+
+        while low < high {
+            let middle = (low + high) / 2;
+            if references[middle].span.end < offset { low = middle + 1; } else { high = middle; }
+        }
+
+        while low < references.Length() && references[low].span.start <= offset {
+            if offset < references[low].span.end || result.Empty() { result.PushBack(references[low]); }
+            low += 1;
+        }
+
+        if result.Length() > 1 && result[0].span.end == offset && result[result.Length() - 1].span.start == offset {
+            while result[0].span.end == offset { result.RemoveAt(0); }
+        }
+
+        result
+    }
+}
+
+struct Record {
+    pub span: SourceSpan,
+    pub target: SourceSpan,
+    pub kind: SemanticKind,
+    pub probe: bool,
+    pub settled: bool,
+    pub dropped: bool,
+    pub _type: Option<&HIRType>,
+    pub function: Option<&HIRFunctionDeclaration>,
+    pub next: u32
+}
+
+pub enum ReceiverKind: u8 {
+    Member, Name, Pattern, Literal, Callee
+}
+
+pub class Receiver {
+    pub kind: ReceiverKind,
+    pub span: SourceSpan,
+    pub _type: Option<&HIRType> = None,
+    pub mutable = true,
+    pub member: Option<&HIRVariantMember> = None,
+    pub path: Option<&ASTPath> = None,
+    pub literal: Option<&ASTStructureLiteral> = None,
+    pub structure: Option<&ASTStructurePattern> = None,
+    pub owner: Option<&HIRType>,
+    pub expected: Option<&HIRType> = None,
+    pub scope: &mut Scope,
+    pub lambdas: Vector<&mut HIRClosure>;
+
+    Receiver(&mut this, kind: ReceiverKind, span: SourceSpan) {
+        let lowerer = HIRLowerer::Get();
+        (this.kind, this.span, this.owner, this.scope, this.lambdas) = (kind, span, lowerer.current_type, lowerer.scope_manager.current, lowerer.scope_manager.lambdas.Copy());
+    }
+}
+
+pub class CursorListener {
+    virtual ~CursorListener(&mut this) {}
+
+    pub virtual fn Receive(&mut this, receiver: &Receiver) -> bool;
+    pub virtual fn Miss(&mut this, scope: &mut Scope);
+    pub virtual fn Argue(&mut this, index: usize, _type: &HIRType);
+}
+
+pub class SemanticIndex {
+    records = Vector<Record>(),
+    heads = Map<SpanKey, u32>(),
+    links = Vector<Link>(),
+    linked = Set<(SpanKey, SpanKey)>(),
+    writes = Set<SpanKey>(),
+    constants = Map<SpanKey, &HIRTypedDeclaration>(),
+    results = Map<SpanKey, (&HIRType, bool)>(),
+    waiting = Vector<Unique<Receiver>>(),
+    settled = false,
+    busy = false,
+    finished = false,
+    expected: Option<&HIRType> = None,
+    pub _match: Option<&ASTMatchExpression> = None,
+    pub listener: Option<&mut CursorListener> = None,
+    pub cursor: SourceSpan = SourceSpan { file: 0, start: 0, end: 0 };
+
+    SemanticIndex(&mut this) {
+        unsafe { semantic_index = this; }
+    }
+
+    ~SemanticIndex(&mut this) {
+        unsafe { semantic_index = null; }
+    }
+
+    pub fn Enabled() -> bool {
+        unsafe { semantic_index != null }
+    }
+
+    pub fn Get() -> &mut SemanticIndex {
+        unsafe { &mut *semantic_index }
+    }
+
+    pub fn Record(span: SourceSpan, kind: SemanticKind, target: SourceSpan, _type: Option<&HIRType>, function: Option<&HIRFunctionDeclaration>) {
+        if !SemanticIndex::Enabled() || span.end <= span.start { return; }
+        SemanticIndex::Get().Store(span, kind, target, _type, function, HIRLowerer::Get().module.probing);
+    }
+
+    fn Store(&mut this, span: SourceSpan, kind: SemanticKind, target: SourceSpan, _type: Option<&HIRType>, function: Option<&HIRFunctionDeclaration>, probe: bool) {
+        let settled = probe && !HIRLowerer::Get().scope_manager.current.nested;
+        let key = KeyOf(span);
+        let head = if let Some(head) = this.heads.Get(&key) { *head } else { 0 };
+        let mut next = head;
+
+        while next != 0 {
+            let record = &mut this.records[next as usize - 1];
+
+            if !record.dropped {
+                if record.probe && !probe { return; }
+
+                if !record.probe && probe {
+                    record.dropped = true;
+                } else if record.kind == kind && (IsSameSpan(record.target, target) || target.end == 0) {
+                    if record.settled && !settled { return; }
+                    record.settled = settled;
+                    if _type.IsSome() { record._type = _type; }
+                    if function.IsSome() { record.function = function; }
+                    return;
+                }
+            }
+
+            next = record.next;
+        }
+
+        this.records.PushBack(Record { span: span, target: target, kind: kind, probe: probe, settled: settled, dropped: false, _type: _type, function: function, next: head });
+        this.heads[key] = this.records.Length() as u32;
+    }
+
+    pub fn Chosen(span: SourceSpan, function: &HIRFunctionDeclaration) {
+        let target = if let Some(node) = function.node { node.name_span } else { NoSpan() };
+        SemanticIndex::DropFunctions(span, target);
+        if target.end != 0 { SemanticIndex::Record(span, SemanticKind::Function, target, None, Some(function)); }
+    }
+
+    pub fn DropFunctions(span: SourceSpan, target: SourceSpan) {
+        if !SemanticIndex::Enabled() || span.end <= span.start { return; }
+        let index = SemanticIndex::Get();
+        let mut next = if let Some(head) = index.heads.Get(&KeyOf(span)) { *head } else { 0 };
+
+        while next != 0 {
+            let record = &mut index.records[next as usize - 1];
+            if record.kind == SemanticKind::Function && !IsSameSpan(record.target, target) { record.dropped = true; }
+            next = record.next;
+        }
+    }
+
+    pub fn Result(span: SourceSpan, _type: &HIRType) {
+        if !SemanticIndex::Enabled() { return; }
+        let (index, probe, nested) = (SemanticIndex::Get(), HIRLowerer::Get().module.probing, HIRLowerer::Get().scope_manager.current.nested);
+
+        if let Some(known) = index.results.Get(&KeyOf(span)) {
+            if known.1 && (!probe || nested) { return; }
+        }
+
+        index.results[KeyOf(span)] = (_type, probe);
+    }
+
+    pub fn Connect(kind: LinkKind, from: SourceSpan, to: SourceSpan) {
+        if !SemanticIndex::Enabled() || from.end <= from.start || to.end <= to.start || IsSameSpan(from, to) { return; }
+        let index = SemanticIndex::Get();
+        if index.linked.Insert((KeyOf(from), KeyOf(to))) { index.links.PushBack(Link { kind: kind, from: from, to: to }); }
+    }
+
+    pub fn Write(target: &ASTExpression) {
+        if !SemanticIndex::Enabled() { return; }
+
+        match target.kind {
+            ASTExpressionKind::Path => { SemanticIndex::Get().writes.Insert(KeyOf((target as &ASTPathExpression).path.segments.Back().Unwrap().span)); },
+            ASTExpressionKind::MemberAccess => { SemanticIndex::Get().writes.Insert(KeyOf((target as &ASTMemberAccessExpression).member_span)); },
+            _ => {}
+        }
+    }
+
+    pub fn Focused() -> bool {
+        SemanticIndex::Enabled() && SemanticIndex::Get().cursor.end != 0
+    }
+
+    pub fn Finished() -> bool {
+        SemanticIndex::Enabled() && SemanticIndex::Get().finished
+    }
+
+    pub fn Awaits(span: SourceSpan) -> bool {
+        if !SemanticIndex::Focused() { return false; }
+        let index = SemanticIndex::Get();
+        IsSameSpan(span, index.cursor) && !index.finished && !index.busy
+    }
+
+    fn Deliver(&mut this, receiver: Unique<Receiver>) {
+        if !this.settled {
+            this.waiting.PushBack(receiver);
+            return;
+        }
+
+        this.busy = true;
+        this.finished = this.listener.Unwrap().Receive(&*receiver);
+        this.busy = false;
+    }
+
+    pub fn Settle() {
+        if !SemanticIndex::Focused() { return; }
+        let (index, lowerer) = (SemanticIndex::Get(), HIRLowerer::Get());
+        index.settled = true;
+
+        for receiver in index.waiting {
+            if index.finished { return; }
+            let mut frame = HIRLoweringFrame(receiver.scope, None, receiver.owner);
+            frame.lambdas = receiver.lambdas.Copy();
+            lowerer.SwapFrame(&mut frame);
+            index.busy = true;
+            index.finished = index.listener.Unwrap().Receive(&**receiver);
+            index.busy = false;
+            lowerer.SwapFrame(&mut frame);
+        }
+    }
+
+    fn IsCalled(call: &ASTCallExpression) -> bool {
+        if call.expression.kind == ASTExpressionKind::MemberAccess { return SemanticIndex::Awaits((call.expression as &ASTMemberAccessExpression).member_span); }
+        if call.expression.kind != ASTExpressionKind::Path { return false; }
+        let &segments = (call.expression as &ASTPathExpression).path.segments;
+        !segments.Empty() && SemanticIndex::Awaits(segments.Back().Unwrap().span)
+    }
+
+    pub fn Argue(node: &ASTNode, index: usize, _type: &HIRType) {
+        if !SemanticIndex::Focused() || node.kind != ASTNodeKind::Expression || (node as &ASTExpression).kind != ASTExpressionKind::Call || !SemanticIndex::IsCalled(node as &ASTCallExpression) { return; }
+        SemanticIndex::Get().listener.Unwrap().Argue(index, _type);
+    }
+
+    pub fn Argued(node: &ASTNode) {
+        if !SemanticIndex::Focused() || node.kind != ASTNodeKind::Expression || (node as &ASTExpression).kind != ASTExpressionKind::Call || !SemanticIndex::IsCalled(node as &ASTCallExpression) { return; }
+        SemanticIndex::Get().finished = SemanticIndex::Get().settled;
+    }
+
+    pub fn Expect(span: SourceSpan, _type: Option<&HIRType>) {
+        if SemanticIndex::Awaits(span) { SemanticIndex::Get().expected = _type; }
+    }
+
+    pub fn Receive(span: SourceSpan, value: &HIRExpression) {
+        if !SemanticIndex::Awaits(span) { return; }
+        let mut receiver = Unique<Receiver>(ReceiverKind::Member, span);
+        (receiver._type, receiver.mutable) = (Some(value._type), value.mutable || value.category != HIRExpressionCategory::Place);
+        SemanticIndex::Get().Deliver(receiver);
+    }
+
+    pub fn ReceivePath(path: &ASTPath) {
+        if !SemanticIndex::Focused() { return; }
+
+        for segment in path.segments {
+            if !SemanticIndex::Awaits(segment.span) { continue; }
+            let mut receiver = Unique<Receiver>(ReceiverKind::Name, segment.span);
+            (receiver.path, receiver.expected) = (Some(path), SemanticIndex::Get().expected);
+            SemanticIndex::Get().Deliver(receiver);
+            return;
+        }
+    }
+
+    pub fn ReceivePattern(span: SourceSpan, _type: Option<&HIRType>) {
+        if !SemanticIndex::Awaits(span) { return; }
+        let mut receiver = Unique<Receiver>(ReceiverKind::Pattern, span);
+        receiver._type = _type;
+        SemanticIndex::Get().Deliver(receiver);
+    }
+
+    pub fn ReceiveLiteral(literal: &ASTStructureLiteral, _type: &HIRType, member: Option<&HIRVariantMember>) {
+        if !SemanticIndex::Focused() { return; }
+
+        for span in literal.spans {
+            if !SemanticIndex::Awaits(span) { continue; }
+            let mut receiver = Unique<Receiver>(ReceiverKind::Literal, span);
+            (receiver._type, receiver.member, receiver.literal) = (Some(_type), member, Some(literal));
+            SemanticIndex::Get().Deliver(receiver);
+            return;
+        }
+    }
+
+    pub fn ReceiveStructure(structure: &ASTStructurePattern, _type: &HIRType, member: Option<&HIRVariantMember>) {
+        if !SemanticIndex::Focused() { return; }
+
+        for pattern in structure.patterns {
+            if !SemanticIndex::Awaits(pattern.span) { continue; }
+            let mut receiver = Unique<Receiver>(ReceiverKind::Literal, pattern.span);
+            (receiver._type, receiver.member, receiver.structure) = (Some(_type), member, Some(structure));
+            SemanticIndex::Get().Deliver(receiver);
+            return;
+        }
+    }
+
+    pub fn Definition(symbol: &Symbol, name: &String, node: Option<&ASTNode>) -> (SourceSpan, bool) {
+        if let Some(pattern) = symbol.pattern { return ((pattern as &HIRIdentifierPattern).span, false); }
+
+        if let Some(declaration) = symbol.declaration {
+            match declaration.kind {
+                HIRDeclarationKind::Parameter | HIRDeclarationKind::EnumerationMember | HIRDeclarationKind::VariantMember => { return (declaration.span, false); },
+                HIRDeclarationKind::Function => {
+                    if let Some(node) = (declaration as &HIRFunctionDeclaration).node { return (node.name_span, false); }
+                },
+                _ => {}
+            }
+        }
+
+        if let Some(generic) = symbol.generic { return (generic.declaration.name_span, false); }
+        if let Some(_protocol) = symbol._protocol { return (_protocol.node.name_span, false); }
+        let Some(node) = node else { return (NoSpan(), false); };
+        if node.kind != ASTNodeKind::Declaration { return (NoSpan(), false); }
+        let declaration = node as &ASTDeclaration;
+
+        for parameter in declaration.type_spans {
+            if parameter.0 == name { return (parameter.1, true); }
+        }
+
+        (declaration.name_span, false)
+    }
+
+    pub fn IsParameter(symbol: &Symbol) -> bool {
+        symbol.pattern.IsSome() || (symbol.declaration.IsSome() && symbol.declaration.Unwrap().kind == HIRDeclarationKind::Parameter)
+    }
+
+    pub fn Name(span: SourceSpan, symbol: &Symbol) {
+        if !SemanticIndex::Enabled() { return; }
+        let target = symbol.span;
+        if target.end != 0 && (symbol.Constant().IsSome() || symbol.EnumerationMember().IsSome()) { SemanticIndex::Get().constants[KeyOf(target)] = symbol.declaration.Unwrap() as &HIRTypedDeclaration; }
+
+        match symbol.kind {
+            SymbolKind::Pattern => { SemanticIndex::Record(span, SemanticKind::Local, target, Some((symbol.pattern.Unwrap() as &HIRIdentifierPattern)._type), None); },
+            SymbolKind::Protocol => { SemanticIndex::Record(span, SemanticKind::Protocol, target, None, None); },
+            SymbolKind::Generic => { SemanticIndex::Record(span, if symbol.IsFunction() { SemanticKind::Function } else { SemanticKind::Type }, target, None, None); },
+            SymbolKind::Type if target.end == 0 && symbol.node.IsNone() => {},
+            SymbolKind::Type => { SemanticIndex::Record(span, if symbol.parameter { SemanticKind::TypeParameter } else { SemanticKind::Type }, target, symbol._type, None); },
+            SymbolKind::Declaration => {
+                let declaration = symbol.declaration.Unwrap();
+
+                match declaration.kind {
+                    HIRDeclarationKind::Function => { SemanticIndex::Record(span, SemanticKind::Function, target, None, Some(declaration as &HIRFunctionDeclaration)); },
+                    HIRDeclarationKind::Parameter => { SemanticIndex::Record(span, SemanticKind::Parameter, target, Some((declaration as &HIRTypedDeclaration)._type), None); },
+                    HIRDeclarationKind::EnumerationMember | HIRDeclarationKind::VariantMember => { SemanticIndex::Record(span, SemanticKind::Member, target, Some((declaration as &HIRTypedDeclaration)._type), None); },
+                    HIRDeclarationKind::Constant | HIRDeclarationKind::Static => { SemanticIndex::Record(span, SemanticKind::Constant, target, Some((declaration as &HIRTypedDeclaration)._type), None); },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+
+    pub fn ModuleName(span: SourceSpan, module: &Module) {
+        if module.files.Empty() { return; }
+        SemanticIndex::Record(span, SemanticKind::Module, SourceSpan { file: module.files[0], start: 0, end: 1 }, None, None);
+    }
+
+    pub fn Finish(&this, sources: u32) -> Index {
+        let mut index = Index();
+        let mut writer = IndexWriter(&mut index, sources);
+        for record in this.records { if !record.dropped && record.span.file < sources { writer.Write(record); } }
+        for (_, references) in index.files { references.SortBy(|left, right| left.span.start < right.span.start || (left.span.start == right.span.start && left.span.end < right.span.end)); }
+        for link in this.links { if link.from.file < sources && link.to.file < sources { index.links.PushBack(*link); } }
+        index.writes = this.writes.Copy();
+        for (key, declaration) in this.constants { if let Some(text) = ValueOf(*declaration) { index.values[*key] = text; } }
+        for (key, result) in this.results { index.results[*key] = writer.TypeOf(result.0); }
+        index
+    }
+}
+
+class IndexWriter {
+    index: &mut Index,
+    sources: u32,
+    types = Map<*HIRType, u32>(),
+    functions = Map<*HIRFunctionDeclaration, u32>();
+
+    IndexWriter(&mut this, index: &mut Index, sources: u32) {
+        (this.index, this.sources) = (index, sources);
+    }
+
+    pub fn Write(&mut this, record: &Record) {
+        let mut reference = Reference { span: record.span, target: this.Kept(record.target), kind: record.kind, text: 0, _type: 0 };
+
+        if let Some(function) = record.function {
+            if function.name.StartsWith("~closure") { return; }
+            reference.text = this.TextOf(function);
+            reference._type = this.TypeOf(function._return);
+        } else if let Some(_type) = record._type {
+            reference._type = this.TypeOf(_type);
+        }
+
+        this.index.files.GetOrInsert(record.span.file, Vector<Reference>()).PushBack(reference);
+    }
+
+    fn Kept(&this, target: SourceSpan) -> SourceSpan {
+        if target.file < this.sources { target } else { NoSpan() }
+    }
+
+    pub fn TypeOf(&mut this, _type: &HIRType) -> u32 {
+        if let Some(known) = this.types.Get(&(_type as *HIRType)) { return *known; }
+        let mut nominal = _type;
+        while nominal.IsReference() { nominal = nominal.Pointee(); }
+        this.index.types.PushBack(IndexedType(_type.Name(), this.Kept(DefinitionOf(nominal))));
+        let number = this.index.types.Length() as u32 - 1;
+        this.types[_type] = number;
+        number
+    }
+
+    fn TextOf(&mut this, function: &HIRFunctionDeclaration) -> u32 {
+        if let Some(known) = this.functions.Get(&(function as *HIRFunctionDeclaration)) { return *known; }
+        this.index.texts.PushBack(Signature(function));
+        this.index.arguments.PushBack(ArgumentsOf(function));
+        let number = this.index.texts.Length() as u32 - 1;
+        this.functions[function] = number;
+        number
+    }
+}
+
+fn ValueOf(declaration: &HIRTypedDeclaration) -> Option<String> {
+    let value = if declaration.kind == HIRDeclarationKind::Constant { (declaration as &HIRConstantDeclaration).initializer? } else { (declaration as &HIREnumerationMember).value };
+    if value.kind != HIRExpressionKind::Literal || (value as &HIRLiteral).kind != HIRLiteralKind::Integer { return None; }
+    let (_type, mut number) = (value._type, (value as &HIRIntegerLiteral).value);
+    if !_type.IsInteger() && !_type.IsEnumeration() { return None; }
+    let text = HIRLowerer::Get().FormatInteger(number, _type);
+    let width = _type.Width();
+    if width != 0 && width < 64 { number = number & ((1 as HostUnsigned << width) - 1); }
+    if number < 10 { return Some(text); }
+    Some(text + " (0x" + String::FromInteger(number, 16) + ")")
+}
+
+fn InstanceOf(_type: &HIRType) -> Option<&GenericInstance> {
+    match _type.kind {
+        HIRTypeKind::Class => (_type as &HIRClassType).declaration.instance,
+        HIRTypeKind::Structure => (_type as &HIRStructureType).declaration.instance,
+        HIRTypeKind::Variant => (_type as &HIRVariantType).declaration.instance,
+        _ => None
+    }
+}
+
+fn AddArguments(instance: Option<&GenericInstance>, result: &mut Vector<String>) {
+    let Some(instance) = instance else { return; };
+
+    for i in 0..instance.types.Length() {
+        if i >= instance.generic.types.Length() { break; }
+        let (name, text) = (&instance.generic.types[i], instance.types[i].Name());
+        if name != &text { result.PushBack(name + " = " + text); }
+    }
+}
+
+fn ArgumentsOf(function: &HIRFunctionDeclaration) -> String {
+    let mut result = Vector<String>();
+
+    if !function.parameters.Empty() && function.parameters[0].name == "this" {
+        let mut owner = function.parameters[0]._type;
+        while owner.IsReference() { owner = owner.Pointee(); }
+        AddArguments(InstanceOf(owner), &mut result);
+    }
+
+    AddArguments(function.instance, &mut result);
+    result.Join("\n")
+}
+
+pub fn DefinitionOf(_type: &HIRType) -> SourceSpan {
+    match _type.kind {
+        HIRTypeKind::Class => (_type as &HIRClassType).declaration.span,
+        HIRTypeKind::Structure => (_type as &HIRStructureType).declaration.span,
+        HIRTypeKind::Enumeration => (_type as &HIREnumerationType).declaration.span,
+        HIRTypeKind::Variant => (_type as &HIRVariantType).declaration.span,
+        _ => NoSpan()
+    }
+}
+
+pub fn Signature(function: &HIRFunctionDeclaration) -> String {
+    let mut result = if function.public { "pub fn ".ToString() } else { "fn ".ToString() };
+    result += function.name + "(";
+    let mut first = true;
+
+    for parameter in function.parameters {
+        if !first { result += ", "; }
+        first = false;
+
+        if parameter.name == "this" {
+            result += if !parameter._type.IsReference() { "this" } else if parameter._type.Name().StartsWith("&mut ") { "&mut this" } else { "&this" };
+            continue;
+        }
+
+        result += parameter.name + ": " + parameter._type.Name();
+    }
+
+    result += ")";
+    if !function._return.IsUnit() { result += " -> " + function._return.Name(); }
+    result
+}
+
+static mut semantic_index: *mut SemanticIndex = null;

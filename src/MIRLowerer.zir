@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use std::atom::AtomicLoad32;
 use std::map::Map;
 use std::ptr::SameObject;
 use std::set::Set;
@@ -33,12 +34,15 @@ pub class MIRLowerer {
     pub context = MIRContext(),
     builder: MIRBuilder,
     target_info: TargetInfo,
+    pub interrupt: Option<&u32> = None,
     bindings = Map<*HIRIdentifierPattern, &MIRValue>(),
     parameters = Map<*HIRDeclaration, &MIRValue>(),
     temporaries = Map<*HIRExpression, &MIRValue>(),
     evaluated = Map<*HIRExpression, &MIRValue>(),
+    held = Vector<(&HIRExpression, &MIRValue)>(),
+    released = Set<*HIRExpression>(),
     namespaces = Vector<String>(),
-    strings = Map<String, &MIRStaticDeclaration>(),
+    strings = Map<Vector<u8>, &MIRStaticDeclaration>(),
     function_statics = Map<*HIRDeclaration, &MIRStaticDeclaration>(),
     vtables = Map<*HIRDeclaration, (&HIRType, &mut MIRStaticDeclaration)>(),
     declarations = Map<*HIRDeclaration, &mut MIRTypedDeclaration>(),
@@ -49,6 +53,7 @@ pub class MIRLowerer {
     break_blocks = Vector<&mut MIRBlock>(),
     continue_blocks = Vector<&mut MIRBlock>(),
     break_destinations = Vector<Option<&MIRValue>>(),
+    break_holds = Vector<usize>(),
     indirect_return: Option<&MIRValue> = None,
     current_return: Option<&HIRType> = None,
     return_abi = ABIValue(),
@@ -131,6 +136,10 @@ pub class MIRLowerer {
         }
     }
 
+    fn Interrupted(&this) -> bool {
+        if let Some(interrupt) = this.interrupt { AtomicLoad32(interrupt) != 0 } else { false }
+    }
+
     fn LowerModule(&mut this, module: &HIRModule) {
         for declaration in module.declarations {
             this.LowerDeclarationFirstPass(declaration);
@@ -141,14 +150,17 @@ pub class MIRLowerer {
         }
 
         for declaration in module.declarations {
+            if this.Interrupted() { return; }
             this.LowerDeclarationThirdPass(declaration);
         }
 
         for declaration in module.declarations {
+            if this.Interrupted() { return; }
             this.LowerDeclarationFourthPass(declaration);
         }
 
         for declaration in module.declarations {
+            if this.Interrupted() { return; }
             this.LowerDeclarationFifthPass(declaration);
         }
     }
@@ -428,7 +440,7 @@ pub class MIRLowerer {
     }
 
     fn ABIReturnType(&mut this, abi: &ABIFunction, _type: &HIRType) -> &MIRType {
-        if abi._return.mode == ABIPassMode::Indirect || _type.IsUnit() { this.context.VoidType() } else { this.ABIType(&abi._return, _type) }
+        if abi._return.mode == ABIPassMode::Indirect || _type.IsUnit() || _type.IsNever() { this.context.VoidType() } else { this.ABIType(&abi._return, _type) }
     }
 
     fn ABIAttributes(&mut this, value: &ABIValue, _type: &HIRType) -> MIRAttributes {
@@ -610,6 +622,8 @@ pub class MIRLowerer {
 
         this.temporaries.Clear();
         this.evaluated.Clear();
+        this.held.Clear();
+        this.released.Clear();
         this.parameters.Clear();
         this.bindings.Clear();
         this.initialization_places.Clear();
@@ -1054,6 +1068,7 @@ pub class MIRLowerer {
             this.break_blocks.PushBack(end_block);
             this.continue_blocks.PushBack(end_block);
             this.break_destinations.PushBack(destination);
+            this.break_holds.PushBack(this.held.Length());
             labeled = Some(end_block);
         }
 
@@ -1072,6 +1087,7 @@ pub class MIRLowerer {
         }
 
         if let Some(end_block) = labeled {
+            this.break_holds.PopBack();
             this.break_destinations.PopBack();
             this.continue_blocks.PopBack();
             this.break_blocks.PopBack();
@@ -1193,7 +1209,9 @@ pub class MIRLowerer {
         this.break_blocks.PushBack(end_block);
         this.continue_blocks.PushBack(condition_block);
         this.break_destinations.PushBack(None);
+        this.break_holds.PushBack(this.held.Length());
         this.LowerBlockExpression(_while.while_body, None);
+        this.break_holds.PopBack();
         this.break_destinations.PopBack();
         this.continue_blocks.PopBack();
         this.break_blocks.PopBack();
@@ -1226,7 +1244,9 @@ pub class MIRLowerer {
         this.break_blocks.PushBack(end_block);
         this.continue_blocks.PushBack(body_block);
         this.break_destinations.PushBack(destination);
+        this.break_holds.PushBack(this.held.Length());
         this.LowerBlockExpression(_loop.body.Unwrap(), None);
+        this.break_holds.PopBack();
         this.break_destinations.PopBack();
         this.continue_blocks.PopBack();
         this.break_blocks.PopBack();
@@ -1256,7 +1276,9 @@ pub class MIRLowerer {
         this.break_blocks.PushBack(end_block);
         this.continue_blocks.PushBack(step_block);
         this.break_destinations.PushBack(None);
+        this.break_holds.PushBack(this.held.Length());
         this.LowerBlockExpression(_for.body, None);
+        this.break_holds.PopBack();
         this.break_destinations.PopBack();
         this.continue_blocks.PopBack();
         this.break_blocks.PopBack();
@@ -1462,15 +1484,17 @@ pub class MIRLowerer {
 
     fn LowerReturnExpression(&mut this, _return: &HIRReturnExpression) {
         if let Some(indirect_return) = this.indirect_return {
-            this.LowerExpressionTo(_return.value.Unwrap(), indirect_return);
-            for destructor in _return.destructors { this.LowerExpression(destructor); }
+            let slot = this.ExitSlot(indirect_return, 0);
+            this.LowerExpressionTo(_return.value.Unwrap(), slot);
+            this.LowerExit(&_return.temporaries, &_return.destructors, 0);
+            this.MoveExitValue(slot, indirect_return);
             this.builder.BuildReturn(None);
         } else if this.return_abi.mode == ABIPassMode::Cast {
             let slot = this.ABISlot("abi.aggregate".ToString(), this.current_return.Unwrap(), &this.return_abi);
             this.LowerExpressionTo(_return.value.Unwrap(), slot);
             let load = this.builder.BuildLoad("abi.value".ToString(), this.ABICastPointer(slot, &this.return_abi));
             load.alignment = this.ABIAlignment(this.current_return.Unwrap(), &this.return_abi);
-            for destructor in _return.destructors { this.LowerExpression(destructor); }
+            this.LowerExit(&_return.temporaries, &_return.destructors, 0);
             this.builder.BuildReturn(Some(load));
         } else {
             let mut value: Option<&MIRValue> = None;
@@ -1480,9 +1504,7 @@ pub class MIRLowerer {
                 if value.IsNone() { return; }
             }
 
-            for destructor in _return.destructors {
-                this.LowerExpression(destructor);
-            }
+            this.LowerExit(&_return.temporaries, &_return.destructors, 0);
 
             if this.current_return.Unwrap().IsUnit() {
                 value = None;
@@ -1492,17 +1514,31 @@ pub class MIRLowerer {
         }
     }
 
+    fn ExitSlot(&mut this, destination: &MIRValue, start: usize) -> &MIRValue {
+        if this.held.Length() == start { return destination; }
+        this.builder.BuildAlloca("exit.value".ToString(), (destination._type as &MIRPointerType).pointee)
+    }
+
+    fn MoveExitValue(&mut this, slot: &MIRValue, destination: &MIRValue) {
+        if SameObject(slot, destination) { return; }
+        this.builder.BuildStore(this.builder.BuildLoad("exit.load".ToString(), slot), destination);
+    }
+
     fn LowerBreakExpression(&mut this, _break: &HIRBreakExpression) {
         let valid = _break.depth < this.break_blocks.Length();
         let index = if valid { this.break_blocks.Length() - 1 - _break.depth } else { 0 };
 
-        if let Some(value) = _break.value {
-            let destination = if valid { this.break_destinations[index] } else { None };
-            this.LowerControlExpression(value, destination);
-        }
+        let start = if valid { this.break_holds[index] } else { 0 };
+        let destination = if valid { this.break_destinations[index] } else { None };
 
-        for destructor in _break.destructors {
-            this.LowerExpression(destructor);
+        if let (Some(value), Some(destination)) = (_break.value, destination) {
+            let slot = this.ExitSlot(destination, start);
+            this.LowerControlExpression(value, Some(slot));
+            this.LowerExit(&_break.temporaries, &_break.destructors, start);
+            this.MoveExitValue(slot, destination);
+        } else {
+            if let Some(value) = _break.value { this.LowerControlExpression(value, None); }
+            this.LowerExit(&_break.temporaries, &_break.destructors, start);
         }
 
         if valid {
@@ -1511,16 +1547,88 @@ pub class MIRLowerer {
     }
 
     fn LowerContinueExpression(&mut this, _continue: &HIRContinueExpression) {
-        for destructor in _continue.destructors {
-            this.LowerExpression(destructor);
-        }
+        let valid = _continue.depth < this.continue_blocks.Length();
+        let index = if valid { this.continue_blocks.Length() - 1 - _continue.depth } else { 0 };
+        this.LowerExit(&_continue.temporaries, &_continue.destructors, if valid { this.break_holds[index] } else { 0 });
 
-        if _continue.depth < this.continue_blocks.Length() {
-            this.builder.BuildBranch(this.continue_blocks[this.continue_blocks.Length() - 1 - _continue.depth]);
+        if valid {
+            this.builder.BuildBranch(this.continue_blocks[index]);
         }
     }
 
-    fn StringStatic(&mut this, value: &String) -> &MIRStaticDeclaration {
+    fn DestructorOf(&this, _type: &HIRType) -> Option<&HIRFunctionDeclaration> {
+        if _type.IsArray() {
+            Some((_type as &HIRArrayType).destructor?)
+        } else if _type.IsTuple() {
+            Some((_type as &HIRTupleType).destructor?)
+        } else if _type.IsClass() {
+            Some((_type as &HIRClassType).declaration.destructor?)
+        } else if _type.IsStructure() {
+            Some((_type as &HIRStructureType).declaration.destructor?)
+        } else if _type.IsVariant() {
+            Some((_type as &HIRVariantType).declaration.destructor?)
+        } else {
+            None
+        }
+    }
+
+    fn OwnedSource(&this, mut expression: &HIRExpression) -> &HIRExpression {
+        while expression.kind == HIRExpressionKind::Cast { expression = (expression as &HIRCastExpression).value; }
+        expression
+    }
+
+    fn NeedsDrop(&this, _type: &HIRType) -> bool {
+        _type.HasSpecialMembers() && !_type.IsTrivial()
+    }
+
+    fn LowerOperandTo(&mut this, expression: &HIRExpression, destination: &MIRValue) {
+        this.LowerExpressionTo(expression, destination);
+        if this.NeedsDrop(expression._type) { this.held.PushBack((expression, destination)); }
+    }
+
+    fn ReleaseOperands(&mut this, start: usize) {
+        while this.held.Length() > start {
+            let (expression, _) = this.held.PopBack().Unwrap();
+            this.released.Insert(this.OwnedSource(expression));
+        }
+    }
+
+    fn LiveTemporary(&this, temporary: &HIRExpression) -> Option<&HIRExpression> {
+        let instance: &HIRExpression = if temporary.kind == HIRExpressionKind::Inferred { (temporary as &HIRInferredExpression).resolved? } else { temporary };
+        if !this.temporaries.Contains(&instance) || this.released.Contains(&instance) || !this.NeedsDrop(instance._type) { return None; }
+        if this.held.Iter().Any(|operand| SameObject(this.OwnedSource(operand.0), instance)) { return None; }
+        Some(instance)
+    }
+
+    fn DropValue(&mut this, _type: &HIRType, place: &MIRValue) {
+        let Some(destructor) = this.DestructorOf(_type) else { return; };
+        let mut arguments = Vector<&MIRValue>();
+        arguments.PushBack(place);
+        this.builder.BuildCall("destructor".ToString(), this.builder.ReferenceDeclaration(this.declarations[destructor]), arguments);
+    }
+
+    fn LowerExit(&mut this, temporaries: &Vector<&HIRExpression>, destructors: &Vector<&HIRExpression>, start: usize) {
+        let mut i = this.held.Length();
+
+        while i > start {
+            i -= 1;
+            let (expression, place) = this.held[i];
+            this.DropValue(expression._type, place);
+        }
+
+        let mut dropped = Set<*HIRExpression>();
+
+        for temporary in temporaries {
+            let Some(instance) = this.LiveTemporary(temporary) else { continue; };
+            if dropped.Insert(instance) { this.DropValue(instance._type, this.temporaries[instance]); }
+        }
+
+        for destructor in destructors {
+            this.LowerExpression(destructor);
+        }
+    }
+
+    fn StringStatic(&mut this, value: &Vector<u8>) -> &MIRStaticDeclaration {
         if this.strings.Contains(&value) {
             return this.strings[&value];
         }
@@ -1929,25 +2037,36 @@ pub class MIRLowerer {
             return;
         }
 
+        let start = this.held.Length();
+
         for i in 0..literal.elements.Length() {
-            this.LowerExpressionTo(literal.elements[i], this.builder.BuildArrayGEP("array.element".ToString(), base, this.builder.ConstantInteger(i as HostUnsigned, size_type)));
+            this.LowerOperandTo(literal.elements[i], this.builder.BuildArrayGEP("array.element".ToString(), base, this.builder.ConstantInteger(i as HostUnsigned, size_type)));
         }
+
+        this.ReleaseOperands(start);
     }
 
     fn LowerTupleLiteral(&mut this, literal: &HIRTupleLiteral, destination: &MIRValue) {
         let _type = this.LowerType(literal._type) as &MIRStructureType;
+        let start = this.held.Length();
 
         for i in 0..literal.elements.Length() {
-            this.LowerExpressionTo(literal.elements[i], this.builder.BuildStructGEP("tuple.element".ToString(), destination, i as u32, this.context.PointerType(_type.fields[i])));
+            this.LowerOperandTo(literal.elements[i], this.builder.BuildStructGEP("tuple.element".ToString(), destination, i as u32, this.context.PointerType(_type.fields[i])));
         }
+
+        this.ReleaseOperands(start);
     }
 
     fn LowerStructureLiteral(&mut this, literal: &HIRStructureLiteral, destination: &MIRValue) {
         let _type = this.LowerType(literal._type) as &MIRStructureType;
+        let start = this.held.Length();
 
-        for i in 0..literal.fields.Length() {
-            this.LowerExpressionTo(literal.fields[i], this.builder.BuildStructGEP("struct.field".ToString(), destination, i as u32, this.context.PointerType(_type.fields[i])));
+        for step in 0..literal.fields.Length() {
+            let i = if literal.order.Empty() { step } else { literal.order[step] };
+            this.LowerOperandTo(literal.fields[i], this.builder.BuildStructGEP("struct.field".ToString(), destination, i as u32, this.context.PointerType(_type.fields[i])));
         }
+
+        this.ReleaseOperands(start);
     }
 
     fn IsNullableVariant(&this, _type: &HIRType) -> bool {
@@ -1987,9 +2106,14 @@ pub class MIRLowerer {
         let tag_pointer = this.builder.BuildStructGEP("variant.tag".ToString(), pointer, 0, this.context.PointerType(tag_type));
         this.builder.BuildStore(this.builder.ConstantInteger(member.index as HostUnsigned, tag_type), tag_pointer);
 
-        for i in 0..literal.fields.Length() {
-            this.LowerExpressionTo(literal.fields[i], this.builder.BuildStructGEP("variant.field".ToString(), pointer, (i + 1) as u32, this.context.PointerType(fields[i + 1])));
+        let start = this.held.Length();
+
+        for step in 0..literal.fields.Length() {
+            let i = if literal.order.Empty() { step } else { literal.order[step] };
+            this.LowerOperandTo(literal.fields[i], this.builder.BuildStructGEP("variant.field".ToString(), pointer, (i + 1) as u32, this.context.PointerType(fields[i + 1])));
         }
+
+        this.ReleaseOperands(start);
     }
 
     fn LowerIntrinsicExpression(&mut this, intrinsic: &HIRIntrinsicExpression) -> Option<&MIRValue> {
@@ -2079,15 +2203,24 @@ pub class MIRLowerer {
             return Some(this.UnitConstant());
         }
 
+        let start = this.held.Length();
         let mut value: Option<&MIRValue> = None;
 
         if assignment.operand.IsNone() {
-            value = this.LowerExpression(assignment.right);
+            if this.NeedsDrop(assignment.right._type) && !this.IsStablePlace(assignment.left) {
+                let alloca = this.builder.BuildAlloca("assigned".ToString(), this.LowerType(assignment.right._type));
+                this.LowerOperandTo(assignment.right, alloca);
+                value = Some(this.builder.BuildLoad("load".ToString(), alloca));
+            } else {
+                value = this.LowerExpression(assignment.right);
+            }
+
             if value.IsNone() { return None; }
         }
 
         let place = this.LowerPlaceExpression(assignment.left)?;
         this.Remember(assignment.left, place);
+        this.ReleaseOperands(start);
 
         if value.IsNone() {
             value = this.LowerExpression(assignment.right);
@@ -2111,6 +2244,7 @@ pub class MIRLowerer {
     }
 
     fn LowerCallArguments(&mut this, arguments: Vector<&HIRExpression>, types: Vector<&HIRType>, values: &Vector<ABIValue>, first: Option<usize>) -> Vector<&MIRValue> {
+        let start = this.held.Length();
         let mut lowered_arguments = Vector<&MIRValue>();
         let mut early: Option<&MIRValue> = None;
 
@@ -2125,6 +2259,7 @@ pub class MIRLowerer {
             lowered_arguments.PushBack(lowered);
         }
 
+        this.ReleaseOperands(start);
         lowered_arguments
     }
 
@@ -2133,12 +2268,12 @@ pub class MIRLowerer {
 
         if value.mode == ABIPassMode::Indirect {
             let alloca = this.builder.BuildAlloca("abi.aggregate".ToString(), this.LowerType(_type));
-            this.LowerExpressionTo(argument, alloca);
+            this.LowerOperandTo(argument, alloca);
             return Some(alloca);
         }
 
         let slot = this.ABISlot("abi.aggregate".ToString(), _type, value);
-        this.LowerExpressionTo(argument, slot);
+        this.LowerOperandTo(argument, slot);
         let load = this.builder.BuildLoad("abi.value".ToString(), this.ABICastPointer(slot, value));
         load.alignment = this.ABIAlignment(_type, value);
         Some(load)
@@ -2524,7 +2659,25 @@ pub class MIRLowerer {
         this.builder.SetCurrentBlock(success_block);
     }
 
+    fn LowerBoundaryCheck(&mut this, data: &MIRValue, index: &MIRValue, length: &MIRValue, location: &HIRExpression) {
+        let (boolean, byte) = (this.context.IntegerType(1), this.context.IntegerType(8));
+        let (inner_block, end_block) = (this.builder.BuildBlock("boundary.inner".ToString()), this.builder.BuildBlock("boundary.end".ToString()));
+        this.builder.BuildConditionalBranch(this.builder.BuildBinary("boundary.inside".ToString(), MIRBinaryKind::ICmpUlt, index, length, boolean), inner_block, end_block);
+        this.builder.SetCurrentBlock(inner_block);
+
+        let value = this.builder.BuildLoad("boundary.byte".ToString(), this.builder.BuildArrayGEP("boundary.byte".ToString(), data, index));
+        let kind = this.builder.BuildBinary("boundary.kind".ToString(), MIRBinaryKind::And, value, this.builder.ConstantInteger(0xC0, byte), byte);
+        let failed = this.builder.BuildBinary("boundary.check".ToString(), MIRBinaryKind::ICmpEq, kind, this.builder.ConstantInteger(0x80, byte), boolean);
+        let mut arguments = Vector<&MIRValue>();
+        arguments.PushBack(index);
+        this.LowerBoundsCheck(failed, "__zircon_boundary_panic".ToString(), arguments, Some(location));
+        this.builder.BuildBranch(end_block);
+        this.builder.SetCurrentBlock(end_block);
+    }
+
     fn LowerPanic(&mut this, name: String, mut arguments: Vector<&MIRValue>, location: Option<&HIRExpression>) {
+        this.temporaries.Remove(&location.Unwrap());
+
         if let Some(place) = this.LowerPlaceExpression(location.Unwrap()) {
             let location_type = this.LowerType(location.Unwrap()._type) as &MIRStructureType;
 
@@ -2701,6 +2854,13 @@ pub class MIRLowerer {
         arguments.PushBack(end);
         arguments.PushBack(length);
         this.LowerBoundsCheck(failed, "__zircon_range_panic".ToString(), arguments, Some(subslice.location));
+
+        if subslice.instance._type.IsText() {
+            let first = subslice.start.kind == HIRExpressionKind::Literal && (subslice.start as &HIRIntegerLiteral).value == 0;
+            let last = subslice.end.kind == HIRExpressionKind::SliceAccess && SameObject((subslice.end as &HIRSliceAccessExpression).instance, subslice.instance);
+            if !first { this.LowerBoundaryCheck(data, start, length, subslice.location); }
+            if !last { this.LowerBoundaryCheck(data, end, length, subslice.location); }
+        }
 
         let pointer = this.builder.BuildArrayGEP("subslice.data".ToString(), data, start);
         let size = this.builder.BuildBinary("subslice.length".ToString(), MIRBinaryKind::Sub, end, start, _type.fields[1]);
@@ -2912,9 +3072,8 @@ pub class MIRLowerer {
         }
     }
 
-    fn TestTextPattern(&mut this, text: &String, target: &MIRValue, _type: &MIRStructureType) -> &MIRValue {
+    fn TestTextPattern(&mut this, text: &Vector<u8>, target: &MIRValue, _type: &MIRStructureType) -> &MIRValue {
         let bool_type = this.context.IntegerType(1);
-        let byte_type = this.context.IntegerType(8);
         let length = this.builder.BuildLoad("text.length".ToString(), this.builder.BuildStructGEP("text.length".ToString(), target, 1, this.context.PointerType(_type.fields[1])));
         let same = this.builder.BuildBinary("text.same".ToString(), MIRBinaryKind::ICmpEq, length, this.builder.ConstantInteger(text.Length() as HostUnsigned, _type.fields[1]), bool_type);
         if text.Empty() { return same; }
@@ -2933,7 +3092,7 @@ pub class MIRLowerer {
         phi
     }
 
-    fn TestBytes(&mut this, text: &String, data: &MIRValue, size_type: &MIRType) -> &MIRValue {
+    fn TestBytes(&mut this, text: &Vector<u8>, data: &MIRValue, size_type: &MIRType) -> &MIRValue {
         let (bool_type, byte_type) = (this.context.IntegerType(1), this.context.IntegerType(8));
         if text.Length() > INLINE_TEXT_LENGTH { return this.TestLongBytes(text, data, size_type); }
         let mut equal: Option<&MIRValue> = None;
@@ -2948,7 +3107,7 @@ pub class MIRLowerer {
         equal.UnwrapOr(this.builder.ConstantInteger(1, bool_type))
     }
 
-    fn TestLongBytes(&mut this, text: &String, data: &MIRValue, size_type: &MIRType) -> &MIRValue {
+    fn TestLongBytes(&mut this, text: &Vector<u8>, data: &MIRValue, size_type: &MIRType) -> &MIRValue {
         let bool_type = this.context.IntegerType(1);
         let expected = this.builder.BuildCast("text.expected".ToString(), MIRCastKind::Bitcast, this.builder.ReferenceDeclaration(this.StringStatic(text)), data._type);
         let entry_block = this.builder.GetCurrentBlock();
@@ -3283,8 +3442,10 @@ pub class MIRLowerer {
     }
 
     pub fn LowerType(&mut this, _type: &HIRType) -> &MIRType {
-        if _type.IsNever() || _type.IsVoid() {
+        if _type.IsVoid() {
             this.context.VoidType()
+        } else if _type.IsNever() {
+            this.context.StructureType(Vector<&MIRType>())
         } else if _type.IsBoolean() || _type.IsCharacter() || _type.IsInteger() || _type.IsEnumeration() {
             this.context.IntegerType(_type.Width())
         } else if _type.IsFloat() {

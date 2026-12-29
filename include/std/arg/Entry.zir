@@ -14,4 +14,341 @@
  * limitations under the License.
  */
 
-pub type va_list = *mut void;
+use std::io::{Write, WriteErrorLine, WriteLine};
+use std::math::{Max, Min};
+use std::panic::Panic;
+use std::proc::Exit;
+
+const HELP_COLUMN: usize = 27;
+const USAGE_ERROR: i32 = 2;
+
+pub enum ArgumentError: Equatable {
+    HelpRequested, VersionRequested, UnknownOption(String), MissingValue(String), UnexpectedValue(String), MissingArgument(String), UnexpectedArgument(String);
+
+    pub fn ToString(&this) -> String {
+        match this {
+            ArgumentError::HelpRequested => "help was requested".ToString(),
+            ArgumentError::VersionRequested => "the version was requested".ToString(),
+            ArgumentError::UnknownOption(name) => "unknown option '" + name + "'",
+            ArgumentError::MissingValue(name) => "missing value for '" + name + "'",
+            ArgumentError::UnexpectedValue(name) => "option '" + name + "' does not take a value",
+            ArgumentError::MissingArgument(name) => "missing argument '" + name + "'",
+            ArgumentError::UnexpectedArgument(text) => "unexpected argument '" + text + "'"
+        }
+    }
+}
+
+enum ArgumentKind: u8 {
+    Flag, Setting, Positional
+}
+
+class Definition {
+    pub name: String,
+    pub kind: ArgumentKind,
+    pub value: String,
+    pub help: String,
+    pub short: Option<char> = None,
+    pub fallback: Option<String> = None,
+    pub required = false,
+    pub repeated = false;
+
+    Definition(&mut this, name: &str, kind: ArgumentKind, value: &str, help: &str) {
+        (this.name, this.kind, this.value, this.help) = (name.ToString(), kind, value.ToString(), help.ToString());
+    }
+
+    pub fn Label(&this) -> String {
+        if this.kind == ArgumentKind::Positional { return "<" + this.name + ">" + (if this.repeated { "..." } else { "" }); }
+        let short = if let Some(short) = this.short { "-" + short.ToString() + ", " } else { "    ".ToString() };
+        short + "--" + this.name + (if this.kind == ArgumentKind::Setting { " <" + this.value + ">" } else { String() })
+    }
+
+    pub fn Usage(&this) -> String {
+        let text = if this.kind == ArgumentKind::Positional { this.Label() } else { "--" + this.name + " <" + this.value + ">" };
+        if this.required { text } else { "[" + text + "]" }
+    }
+}
+
+struct ParsedArgument {
+    pub name: String,
+    pub count: usize,
+    pub values: Vector<String>
+}
+
+pub class Argument {
+    definitions: &Vector<Unique<Definition>>,
+    definition: &mut Definition;
+
+    Argument(&mut this, definitions: &Vector<Unique<Definition>>, definition: &mut Definition) {
+        (this.definitions, this.definition) = (definitions, definition);
+    }
+
+    @track_caller
+    pub fn Short(this, name: char) -> Argument {
+        if this.definitions.Iter().Any(|definition| definition.short == Some(name)) { Panic("Option '-" + name.ToString() + "' is already defined."); }
+        this.definition.short = Some(name);
+        this
+    }
+
+    pub fn Default(this, value: &str) -> Argument {
+        this.definition.fallback = Some(value.ToString());
+        this
+    }
+
+    pub fn Required(this) -> Argument {
+        this.definition.required = true;
+        this
+    }
+
+    pub fn Repeated(this) -> Argument {
+        this.definition.repeated = true;
+        this
+    }
+}
+
+pub class Arguments {
+    parsed: Vector<ParsedArgument>;
+
+    Arguments(&mut this, parsed: Vector<ParsedArgument>) {
+        this.parsed = parsed;
+    }
+
+    fn Lookup(&this, name: &str) -> &ParsedArgument {
+        for argument in this.parsed {
+            if argument.name == name { return argument; }
+        }
+
+        Panic("No argument is named '" + name + "'.")
+    }
+
+    pub fn Has(&this, name: &str) -> bool {
+        this.Lookup(name).count != 0
+    }
+
+    pub fn Count(&this, name: &str) -> usize {
+        this.Lookup(name).count
+    }
+
+    pub fn Value(&this, name: &str) -> Option<&str> {
+        Some(&**this.Lookup(name).values.Back()?)
+    }
+
+    pub fn Values(&this, name: &str) -> &Vector<String> {
+        &this.Lookup(name).values
+    }
+}
+
+pub class ArgumentParser {
+    name: String,
+    description: String,
+    version = String(),
+    arguments = Vector<Unique<Definition>>();
+
+    ArgumentParser(&mut this, name: &str, description: &str) {
+        (this.name, this.description) = (name.ToString(), description.ToString());
+    }
+
+    @track_caller
+    fn Add(&mut this, name: &str, kind: ArgumentKind, value: &str, help: &str) -> Argument {
+        if this.arguments.Iter().Any(|argument| argument.name == name) { Panic("Argument '" + name + "' is already defined."); }
+        this.arguments.PushBack(Unique<Definition>(name, kind, value, help));
+        Argument(&this.arguments, &mut *this.arguments[this.arguments.Length() - 1])
+    }
+
+    pub fn Version(&mut this, version: &str) {
+        this.version = version.ToString();
+    }
+
+    @track_caller
+    pub fn Flag(&mut this, name: &str, help: &str) -> Argument {
+        this.Add(name, ArgumentKind::Flag, "", help)
+    }
+
+    @track_caller
+    pub fn Option(&mut this, name: &str, value: &str, help: &str) -> Argument {
+        this.Add(name, ArgumentKind::Setting, value, help)
+    }
+
+    @track_caller
+    pub fn Positional(&mut this, name: &str, help: &str) -> Argument {
+        this.Add(name, ArgumentKind::Positional, "", help)
+    }
+
+    pub fn Usage(&this) -> String {
+        let mut usage = "USAGE: " + this.name + " [options]";
+
+        for argument in this.arguments {
+            if argument.kind == ArgumentKind::Positional || (argument.kind == ArgumentKind::Setting && argument.required) { usage += " " + argument.Usage(); }
+        }
+
+        usage
+    }
+
+    fn HelpLine(label: &str, help: &str) -> String {
+        let padding = if label.Length() < HELP_COLUMN - 2 { HELP_COLUMN - 2 - label.Length() } else { 1 };
+        "  " + label + " " * padding + help + "\n"
+    }
+
+    pub fn Help(&this) -> String {
+        let mut positionals = String();
+        let mut options = String();
+
+        for argument in this.arguments {
+            let help = if let Some(fallback) = &argument.fallback { argument.help + " [default: " + fallback + "]" } else { argument.help.Copy() };
+            let line = This::HelpLine(argument.Label(), &help);
+            if argument.kind == ArgumentKind::Positional { positionals += line; } else { options += line; }
+        }
+
+        if this.Find("help").IsNone() { options += This::HelpLine(if this.FindShort('h').IsNone() { "-h, --help" } else { "    --help" }, "Display this help message"); }
+        if !this.version.Empty() && this.Find("version").IsNone() { options += This::HelpLine("    --version", "Display the version"); }
+        this.description + "\n\n" + this.Usage() + "\n\n" + (if positionals.Empty() { String() } else { "ARGUMENTS:\n" + positionals + "\n" }) + "OPTIONS:\n" + options
+    }
+
+    fn Find(&this, name: &str) -> Option<usize> {
+        this.arguments.Iter().FindIndex(|argument| argument.kind != ArgumentKind::Positional && argument.name == name)
+    }
+
+    fn FindShort(&this, name: char) -> Option<usize> {
+        this.arguments.Iter().FindIndex(|argument| argument.kind != ArgumentKind::Positional && argument.short == Some(name))
+    }
+
+    fn Store(&this, result: &mut Vector<ParsedArgument>, index: usize, value: &str) {
+        if !this.arguments[index].repeated { result[index].values.Clear(); }
+        result[index].values.PushBack(value.ToString());
+        result[index].count += 1;
+    }
+
+    fn ParseLong(&this, text: &str, args: &Vector<String>, next: &mut usize, result: &mut Vector<ParsedArgument>) -> Result<(), ArgumentError> {
+        let equal = text.Find('=');
+        let name = if let Some(equal) = equal { text.SubString(0, equal) } else { text.ToString() };
+        let label = "--" + name;
+
+        let Some(index) = this.Find(&name) else {
+            let version = name == "version" && !this.version.Empty();
+            if name != "help" && !version { return Err(ArgumentError::UnknownOption(label)); }
+            if equal.IsSome() { return Err(ArgumentError::UnexpectedValue(label)); }
+            return Err(if version { ArgumentError::VersionRequested } else { ArgumentError::HelpRequested });
+        };
+
+        if this.arguments[index].kind == ArgumentKind::Flag {
+            if equal.IsSome() { return Err(ArgumentError::UnexpectedValue(label)); }
+            result[index].count += 1;
+            return Ok(());
+        }
+
+        if let Some(equal) = equal {
+            this.Store(result, index, text.SubString(equal + 1));
+            return Ok(());
+        }
+
+        this.StoreNext(result, index, label, args, next)
+    }
+
+    fn StoreNext(&this, result: &mut Vector<ParsedArgument>, index: usize, label: String, args: &Vector<String>, next: &mut usize) -> Result<(), ArgumentError> {
+        if *next >= args.Length() { return Err(ArgumentError::MissingValue(label)); }
+        this.Store(result, index, &args[*next]);
+        *next += 1;
+        Ok(())
+    }
+
+    fn ParseShort(&this, text: &str, args: &Vector<String>, next: &mut usize, result: &mut Vector<ParsedArgument>) -> Result<(), ArgumentError> {
+        for (position, name) in text.CharIndices() {
+            let label = "-" + name.ToString();
+
+            let Some(index) = this.FindShort(name) else {
+                return Err(if name == 'h' && this.Find("help").IsNone() { ArgumentError::HelpRequested } else { ArgumentError::UnknownOption(label) });
+            };
+
+            if this.arguments[index].kind == ArgumentKind::Flag {
+                result[index].count += 1;
+                continue;
+            }
+
+            let value = text.SubString(position + name.Length());
+            if value.Empty() { return this.StoreNext(result, index, label, args, next); }
+            this.Store(result, index, &value);
+            return Ok(());
+        }
+
+        Ok(())
+    }
+
+    fn StorePositionals(&this, values: &Vector<String>, result: &mut Vector<ParsedArgument>) -> Result<(), ArgumentError> {
+        let mut remaining = this.arguments.Iter().Count(|argument| argument.kind == ArgumentKind::Positional && argument.required);
+        let mut next: usize = 0;
+
+        for i in 0..this.arguments.Length() {
+            let &argument = this.arguments[i];
+            if argument.kind != ArgumentKind::Positional { continue; }
+            if argument.required { remaining -= 1; }
+            let left = values.Length() - next;
+            let spare = if left > remaining { left - remaining } else { 0 };
+            let available = if argument.required { Max(spare, Min(left, 1)) } else { spare };
+
+            for _ in 0..(if argument.repeated { available } else { Min(available, 1) }) {
+                this.Store(result, i, &values[next]);
+                next += 1;
+            }
+        }
+
+        if next < values.Length() { return Err(ArgumentError::UnexpectedArgument(values[next].Copy())); }
+        Ok(())
+    }
+
+    pub fn Parse(&this, args: &Vector<String>) -> Result<Arguments, ArgumentError> {
+        let mut result = Vector<ParsedArgument>();
+        let mut positionals = Vector<String>();
+        let mut next: usize = 1;
+
+        for argument in this.arguments {
+            result.PushBack(ParsedArgument { name: argument.name.Copy(), count: 0, values: Vector<String>() });
+        }
+
+        while next < args.Length() {
+            let text = &args[next];
+            next += 1;
+
+            if text == "--" {
+                while next < args.Length() {
+                    positionals.PushBack(args[next].Copy());
+                    next += 1;
+                }
+            } else if text.StartsWith("--") {
+                this.ParseLong(text.SubString(2), args, &mut next, &mut result)?;
+            } else if text.StartsWith('-') && text.Length() > 1 {
+                this.ParseShort(text.SubString(1), args, &mut next, &mut result)?;
+            } else {
+                positionals.PushBack(text.Copy());
+            }
+        }
+
+        this.StorePositionals(&positionals, &mut result)?;
+
+        for i in 0..this.arguments.Length() {
+            let &argument = this.arguments[i];
+            if result[i].count != 0 { continue; }
+            if argument.required { return Err(ArgumentError::MissingArgument(if argument.kind == ArgumentKind::Positional { argument.name.Copy() } else { "--" + argument.name })); }
+            if let Some(fallback) = &argument.fallback { result[i].values.PushBack(fallback.Copy()); }
+        }
+
+        Ok(Arguments(result))
+    }
+
+    pub fn ParseOrExit(&this, args: &Vector<String>) -> Arguments {
+        match this.Parse(args) {
+            Ok(result) => result,
+            Err(ArgumentError::HelpRequested) => {
+                Write(this.Help());
+                Exit(0)
+            },
+            Err(ArgumentError::VersionRequested) => {
+                WriteLine(this.name + " " + this.version);
+                Exit(0)
+            },
+            Err(error) => {
+                WriteErrorLine(this.name + ": " + error.ToString());
+                WriteErrorLine(this.Usage());
+                Exit(USAGE_ERROR)
+            }
+        }
+    }
+}

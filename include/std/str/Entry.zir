@@ -406,9 +406,9 @@ fn FormatSingle(value: f32) -> String {
 }
 #[endif]
 
-pub unsafe fn FromC(pointer: *i8) -> &str {
-    if pointer == null { return ""; }
-    unsafe { slice(pointer, strlen(pointer)) as &str }
+pub unsafe fn FromC(pointer: *i8) -> String {
+    if pointer == null { return String(); }
+    unsafe { slice(pointer as *u8, strlen(pointer)) }.ToValidUtf8()
 }
 
 pub class String: Comparable, Hashable, Display, Deref {
@@ -440,7 +440,6 @@ pub class String: Comparable, Hashable, Display, Deref {
     pub fn Data(&mut this) -> *mut i8 { unsafe { this.data as *mut i8 } }
 
     pub fn AsBytes(&this) -> &[u8] { unsafe { slice(this.data, this.length) } }
-    pub fn AsBytes(&mut this) -> &mut [u8] { unsafe { slice(this.data, this.length) } }
 
     pub fn Empty(&this) -> bool { this.length == 0 }
     pub fn Size(&this) -> usize { this.length + 1 }
@@ -588,10 +587,8 @@ pub class String: Comparable, Hashable, Display, Deref {
     }
 #[endif]
 
-    pub fn FromBytes(bytes: &[u8]) -> String {
-        let mut result = String();
-        if bytes.Length() != 0 { result.Append(bytes.Data(), bytes.Length()); }
-        result
+    pub fn FromBytes(bytes: &[u8]) -> Option<String> {
+        Some(String(bytes.AsText()?))
     }
 
     pub fn Copy(&this) -> String {
@@ -623,10 +620,6 @@ pub class String: Comparable, Hashable, Display, Deref {
         let mut buffer = [0u8; 4];
         this += character.Encode(&mut buffer);
         this
-    }
-
-    pub fn PushByte(&mut this, byte: u8) {
-        this.Append(&byte, 1);
     }
 
     pub fn operator+(&this, text: &str) -> String {
@@ -693,11 +686,78 @@ pub class String: Comparable, Hashable, Display, Deref {
         if index >= this.length { PanicIndex(index, this.length); }
         unsafe { &this.data[index] }
     }
+}
 
-    @track_caller
-    pub fn operator[](&mut this, index: usize) -> &mut u8 {
-        if index >= this.length { PanicIndex(index, this.length); }
-        unsafe { &mut this.data[index] }
+extend &[u8] {
+    pub fn ValidUtf8Length(this) -> usize {
+        let mut i: usize = 0;
+
+        while i < this.Length() {
+            if this[i].IsAscii() {
+                i += 1;
+                continue;
+            }
+
+            let Some((_, length)) = char::Decode(this[i..]) else { return i; };
+            i += length;
+        }
+
+        i
+    }
+
+    pub fn IsValidUtf8(this) -> bool {
+        this.ValidUtf8Length() == this.Length()
+    }
+
+    pub fn AsText(this) -> Option<&str> {
+        if this.IsValidUtf8() { Some(unsafe { this as &str }) } else { None }
+    }
+
+    pub fn ToValidUtf8(this) -> String {
+        let mut result = String();
+        let mut rest = this;
+
+        loop {
+            let valid = rest.ValidUtf8Length();
+            result += unsafe { rest[..valid] as &str };
+            if valid == rest.Length() { return result; }
+            result += '\u{FFFD}';
+            rest = rest[valid + 1..];
+        }
+    }
+
+    pub fn EscapeAscii(this) -> String {
+        let mut result = String();
+
+        for byte in this {
+            if byte.IsAscii() { EscapeByte(&mut result, *byte); } else { EscapeHex(&mut result, *byte); }
+        }
+
+        result
+    }
+}
+
+fn EscapeHex(result: &mut String, byte: u8) {
+    let digits = "0123456789abcdef";
+    result += "\\x";
+    result += digits[(byte >> 4) as usize] as char;
+    result += digits[(byte & 15) as usize] as char;
+}
+
+fn EscapeByte(result: &mut String, byte: u8) {
+    match byte {
+        b'\a' => { result += "\\a"; },
+        b'\b' => { result += "\\b"; },
+        b'\f' => { result += "\\f"; },
+        b'\n' => { result += "\\n"; },
+        b'\r' => { result += "\\r"; },
+        b'\t' => { result += "\\t"; },
+        b'\v' => { result += "\\v"; },
+        b'\\' => { result += "\\\\"; },
+        b'"' => { result += "\\\""; },
+        b'\'' => { result += "\\'"; },
+        _ if byte.IsAsciiControl() => { EscapeHex(result, byte); },
+        _ => { result += byte as char; }
     }
 }
 
@@ -861,95 +921,51 @@ extend &str: Comparable, Hashable, Display {
 
     pub fn ToLower(this) -> String {
         let mut result = String(this);
-        for byte in result.AsBytes() { *byte = byte.ToAsciiLower(); }
+        for i in 0..this.Length() { unsafe { result.Data()[i] = this[i].ToAsciiLower() as i8; } }
         result
     }
 
     pub fn ToUpper(this) -> String {
         let mut result = String(this);
-        for byte in result.AsBytes() { *byte = byte.ToAsciiUpper(); }
+        for i in 0..this.Length() { unsafe { result.Data()[i] = this[i].ToAsciiUpper() as i8; } }
         result
     }
 
     pub fn Reverse(this) -> String {
-        let bytes = this.AsBytes();
         let mut result = String();
-        let mut end = bytes.Length();
+        let mut end = this.Length();
 
         while end > 0 {
             let mut start = end - 1;
-            while start > 0 && end - start < 4 && (bytes[start] & 0xC0) == 0x80 { start -= 1; }
-
-            let whole = match char::Decode(bytes[start..end]) {
-                Some((_, length)) => length == end - start,
-                None => false
-            };
-
-            if !whole { start = end - 1; }
-            result += bytes[start..end] as &str;
+            while !this.IsBoundary(start) { start -= 1; }
+            result += this[start..end];
             end = start;
         }
 
         result
     }
 
-    pub fn ValidUtf8Length(this) -> usize {
-        let bytes = this.AsBytes();
-        let mut i: usize = 0;
-
-        while i < bytes.Length() {
-            if bytes[i].IsAscii() {
-                i += 1;
-                continue;
-            }
-
-            let Some((_, length)) = char::Decode(bytes[i..]) else { return i; };
-            i += length;
-        }
-
-        i
+    pub fn IsBoundary(this, index: usize) -> bool {
+        index == this.Length() || (index < this.Length() && (this[index] & 0xC0) != 0x80)
     }
 
-    pub fn ToValidUtf8(this) -> String {
-        let mut result = String();
-        let mut rest = this;
-
-        loop {
-            let valid = rest.ValidUtf8Length();
-            result += rest[..valid];
-            if valid == rest.Length() { return result; }
-            result += '\u{FFFD}';
-            rest = rest[valid + 1..];
-        }
+    pub fn FloorBoundary(this, index: usize) -> usize {
+        let mut result = Min(index, this.Length());
+        while !this.IsBoundary(result) { result -= 1; }
+        result
     }
 
-    pub fn IsValidUtf8(this) -> bool {
-        this.ValidUtf8Length() == this.Length()
+    pub fn CeilBoundary(this, index: usize) -> usize {
+        let mut result = Min(index, this.Length());
+        while !this.IsBoundary(result) { result += 1; }
+        result
     }
 
     pub fn Escape(this) -> String {
         let mut result = String();
 
-        for i in 0..this.Length() {
-            match this[i] {
-                b'\a' => { result += "\\a"; },
-                b'\b' => { result += "\\b"; },
-                b'\f' => { result += "\\f"; },
-                b'\n' => { result += "\\n"; },
-                b'\r' => { result += "\\r"; },
-                b'\t' => { result += "\\t"; },
-                b'\v' => { result += "\\v"; },
-                b'\\' => { result += "\\\\"; },
-                b'"' => { result += "\\\""; },
-                b'\'' => { result += "\\'"; },
-                _ if this[i].IsAsciiControl() => {
-                    let digits = "0123456789abcdef";
-                    result += "\\x";
-                    result += digits[(this[i] >> 4) as usize] as char;
-                    result += digits[(this[i] & 15) as usize] as char;
-                },
-                _ => { result.PushByte(this[i]); }
-            }
+        for character in this.Chars() {
+            if character.IsAscii() { EscapeByte(&mut result, character as u8); } else { result += character; }
         }
 
         result
@@ -968,25 +984,29 @@ extend &str: Comparable, Hashable, Display {
     pub fn Replace(this, from: &str, to: &str) -> String {
         if from.Empty() { return this.ToString(); }
         let mut result = String();
-        let mut i: usize = 0;
+        let (mut start, mut i) = (0usize, 0usize);
 
         while i < this.Length() {
             if this.Matches(i, from) {
+                result += this[start..i];
                 result += to;
                 i += from.Length();
+                start = i;
             } else {
-                result.PushByte(this[i]);
                 i += 1;
             }
         }
 
+        result += this[start..];
         result
     }
 
+    @track_caller
     pub fn SubString(this, start: usize) -> String {
         if start >= this.Length() { String() } else { String(this[start..]) }
     }
 
+    @track_caller
     pub fn SubString(this, start: usize, length: usize) -> String {
         if start >= this.Length() { return String(); }
         String(this[start..start + Min(length, this.Length() - start)])

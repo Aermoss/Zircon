@@ -16,8 +16,8 @@
 
 
 #[if WINDOWS]
-use std::math::Min;
-use std::sys::ToWide;
+use std::math::{Max, Min};
+use std::sys::{FromWide, ToWide};
 #[elif !TRIGLAV]
 use std::file::LastErrorCode;
 use std::math::Min;
@@ -52,6 +52,12 @@ extern "C" {
     fn ReadFile(hFile: *mut void, lpBuffer: *mut u8, nNumberOfBytesToRead: u32, lpNumberOfBytesRead: *mut u32, lpOverlapped: *mut void) -> i32;
     fn WriteFile(hFile: *mut void, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut void) -> i32;
 
+    fn ReadConsoleW(hConsoleInput: *mut void, lpBuffer: *mut u16, nNumberOfCharsToRead: u32, lpNumberOfCharsRead: *mut u32, pInputControl: *CONSOLE_READCONSOLE_CONTROL) -> i32;
+    fn AcquireSRWLockExclusive(SRWLock: *mut *mut void);
+    fn ReleaseSRWLockExclusive(SRWLock: *mut *mut void);
+
+    safe fn GetLastError() -> u32;
+    safe fn SetLastError(dwErrCode: u32);
     fn GetConsoleMode(hConsoleHandle: *mut void, lpMode: *mut u32) -> i32;
     fn WriteConsoleW(hConsoleOutput: *mut void, lpBuffer: *u16, nNumberOfCharsToWrite: u32, lpNumberOfCharsWritten: *mut u32, lpReserved: *mut void) -> i32;
 
@@ -68,6 +74,22 @@ const STANDARD_OUTPUT: u32 = 0xFFFFFFF5;
 const STANDARD_ERROR: u32 = 0xFFFFFFF4;
 const MAX_TRANSFER: usize = 0x40000000;
 const MAX_CONSOLE_UNITS: usize = 0x2000;
+const ERROR_OPERATION_ABORTED: u32 = 995;
+const END_OF_INPUT: u16 = 0x1A;
+
+struct CONSOLE_READCONSOLE_CONTROL {
+    pub nLength: u32,
+    pub nInitialChars: u32,
+    pub dwCtrlWakeupMask: u32,
+    pub dwControlKeyState: u32
+}
+
+static mut console_lock: *mut void = null;
+static mut console_rest: [u8; 8] = [0; 8];
+static mut console_rest_length: usize = 0;
+static mut output_lock: *mut void = null;
+static mut output_rest: [u8; 4] = [0; 4];
+static mut output_rest_length: usize = 0;
 #[else]
 const STANDARD_INPUT: i32 = 0;
 const STANDARD_OUTPUT: i32 = 1;
@@ -78,75 +100,184 @@ const EINTR: i32 = 4;
 #[endif]
 #[endif]
 
-pub fn ReadLine() -> Option<String> {
-    let mut line = String();
-    let mut byte: u8 = 0;
+#[if WINDOWS]
+fn IsConsole(handle: *mut void) -> bool {
+    let mut mode: u32 = 0;
+    unsafe { GetConsoleMode(handle, &mut mode) != 0 }
+}
+
+fn ReadUnits(units: &mut [u16]) -> usize {
+    let control = CONSOLE_READCONSOLE_CONTROL {
+        nLength: size_of<CONSOLE_READCONSOLE_CONTROL>() as u32,
+        nInitialChars: 0,
+        dwCtrlWakeupMask: 1u32 << END_OF_INPUT as u32,
+        dwControlKeyState: 0
+    };
 
     loop {
-#[if TRIGLAV]
-        let count = unsafe { TriglavConsoleRead(&mut byte, 1) };
-#[elif WINDOWS]
         let mut count: u32 = 0;
-        unsafe { ReadFile(GetStdHandle(STANDARD_INPUT), &mut byte, 1, &mut count, null); }
+        SetLastError(0);
+        if unsafe { ReadConsoleW(GetStdHandle(STANDARD_INPUT), units.Data(), units.Length() as u32, &mut count, &control) } == 0 { return 0; }
+        if count == 0 && GetLastError() == ERROR_OPERATION_ABORTED { continue; }
+        let length = count as usize;
+        return if length > 0 && units[length - 1] == END_OF_INPUT { length - 1 } else { length };
+    }
+}
+
+fn ReadConsoleText(capacity: usize) -> String {
+    let mut units = Vector<u16>();
+    units.Resize(Max((Min(capacity, MAX_CONSOLE_UNITS) - 1) / 3, 1) + 1);
+    let mut length = ReadUnits(units.AsSlice()[..units.Length() - 1]);
+    if length > 0 && units[length - 1] >= 0xD800 && units[length - 1] < 0xDC00 { length += ReadUnits(units.AsSlice()[length..length + 1]); }
+    FromWide(units.AsSlice()[..length])
+}
+
+fn ReadConsole(buffer: &mut [u8]) -> usize {
+    unsafe {
+        AcquireSRWLockExclusive(&mut console_lock);
+
+        if console_rest_length == 0 {
+            let text = ReadConsoleText(buffer.Length());
+            let count = Min(text.Length(), buffer.Length());
+            for i in 0..count { buffer[i] = text[i]; }
+            console_rest_length = text.Length() - count;
+            for i in 0..console_rest_length { console_rest[i] = text[count + i]; }
+            ReleaseSRWLockExclusive(&mut console_lock);
+            return count;
+        }
+
+        let count = Min(console_rest_length, buffer.Length());
+        for i in 0..count { buffer[i] = console_rest[i]; }
+        console_rest_length -= count;
+        for i in 0..console_rest_length { console_rest[i] = console_rest[count + i]; }
+        ReleaseSRWLockExclusive(&mut console_lock);
+        count
+    }
+}
+
+fn ReadStream(handle: *mut void, buffer: &mut [u8]) -> usize {
+    let mut count: u32 = 0;
+    if unsafe { ReadFile(handle, buffer.Data(), Min(buffer.Length(), MAX_TRANSFER) as u32, &mut count, null) } == 0 { return 0; }
+    count as usize
+}
+#[endif]
+
+pub fn Read(buffer: &mut [u8]) -> usize {
+    if buffer.Length() == 0 { return 0; }
+#[if TRIGLAV]
+    let count = unsafe { TriglavConsoleRead(buffer.Data(), buffer.Length()) };
+    if count > 0 { count as usize } else { 0 }
+#[elif WINDOWS]
+    let handle = GetStdHandle(STANDARD_INPUT);
+    if IsConsole(handle) { ReadConsole(buffer) } else { ReadStream(handle, buffer) }
 #[else]
-        let count = unsafe { read(STANDARD_INPUT, &mut byte, 1) };
+    loop {
+        let count = unsafe { read(STANDARD_INPUT, buffer.Data(), Min(buffer.Length(), MAX_TRANSFER)) };
+        if count >= 0 { return count as usize; }
+        if LastErrorCode() != EINTR { return 0; }
+    }
+#[endif]
+}
+
+pub fn ReadLine() -> Option<String> {
+    let mut line = Vector<u8>();
+    let mut byte: [u8; 1] = [0];
+#[if WINDOWS]
+    let handle = GetStdHandle(STANDARD_INPUT);
+    let console = IsConsole(handle);
+#[endif]
+
+    loop {
+#[if WINDOWS]
+        let count = if console { ReadConsole(&mut byte) } else { ReadStream(handle, &mut byte) };
+#[else]
+        let count = Read(&mut byte);
 #[endif]
         if count != 1 && line.Empty() { return None; }
-        if count != 1 || byte == b'\n' { break; }
+        if count != 1 || byte[0] == b'\n' { break; }
 #[if TRIGLAV]
-        if byte == b'\r' { break; }
+        if byte[0] == b'\r' { break; }
 #[endif]
-        line.PushByte(byte);
+        line.PushBack(byte[0]);
     }
 
-    Some(if line.EndsWith('\r') { line.SubString(0, line.Length() - 1) } else { line })
+    if !line.Empty() && line[line.Length() - 1] == b'\r' { line.PopBack(); }
+    Some(line.AsSlice().ToValidUtf8())
 }
 
 #[if TRIGLAV]
-fn WriteOutput(_stream: i32, mut text: &str) {
-    while text.Length() > 0 {
-        let count = unsafe { TriglavConsoleWrite(text.AsBytes().Data(), text.Length()) };
+fn WriteOutput(_stream: i32, mut bytes: &[u8]) {
+    while bytes.Length() > 0 {
+        let count = unsafe { TriglavConsoleWrite(bytes.Data(), bytes.Length()) };
         if count <= 0 { return; }
-        text = text[count as usize..];
+        bytes = bytes[count as usize..];
     }
 }
 #[elif WINDOWS]
-fn WriteConsole(handle: *mut void, text: &str) -> bool {
-    let mut mode: u32 = 0;
-    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 { return false; }
-    let Some(wide) = ToWide(text) else { return false; };
+fn UnfinishedLength(bytes: &[u8]) -> usize {
+    for length in 1..=Min(bytes.Length(), 3) {
+        let byte = bytes[bytes.Length() - length];
+        if (byte & 0xC0) == 0x80 { continue; }
+        let wanted: usize = if byte < 0xC0 || byte >= 0xF8 { 1 } else if byte < 0xE0 { 2 } else if byte < 0xF0 { 3 } else { 4 };
+        return if wanted > length { length } else { 0 };
+    }
+
+    0
+}
+
+fn TakeFinished(bytes: &[u8]) -> Vector<u8> {
+    unsafe {
+        AcquireSRWLockExclusive(&mut output_lock);
+        let mut result = Vector<u8>(output_rest[..output_rest_length]);
+        result += Vector<u8>(bytes);
+        output_rest_length = UnfinishedLength(result.AsSlice());
+        let length = result.Length() - output_rest_length;
+        for i in 0..output_rest_length { output_rest[i] = result[length + i]; }
+        ReleaseSRWLockExclusive(&mut output_lock);
+        result.Truncate(length);
+        result
+    }
+}
+
+fn WriteConsole(stream: u32, handle: *mut void, bytes: &[u8]) -> bool {
+    if !IsConsole(handle) { return false; }
+    let text = if stream == STANDARD_OUTPUT { TakeFinished(bytes).AsSlice().ToValidUtf8() } else { bytes.ToValidUtf8() };
+    let Some(wide) = ToWide(text.Replace("\0", " ")) else { return false; };
     let mut units = wide.AsSlice()[..wide.Length() - 1];
 
     while units.Length() > 0 {
+        let mut length = Min(units.Length(), MAX_CONSOLE_UNITS);
+        if length < units.Length() && units[length - 1] >= 0xD800 && units[length - 1] < 0xDC00 { length -= 1; }
         let mut count: u32 = 0;
-        if unsafe { WriteConsoleW(handle, units.Data(), Min(units.Length(), MAX_CONSOLE_UNITS) as u32, &mut count, null) } == 0 || count == 0 { return true; }
+        if unsafe { WriteConsoleW(handle, units.Data(), length as u32, &mut count, null) } == 0 || count == 0 { return true; }
         units = units[count as usize..];
     }
 
     true
 }
 
-fn IsPlain(text: &str) -> bool {
-    !text.AsBytes().Iter().Any(|byte| !byte.IsAscii())
+fn IsPlain(bytes: &[u8]) -> bool {
+    !bytes.Iter().Any(|byte| !byte.IsAscii())
 }
 
-fn WriteOutput(stream: u32, mut text: &str) {
+fn WriteOutput(stream: u32, mut bytes: &[u8]) {
     let handle = GetStdHandle(stream);
-    if !IsPlain(text) && WriteConsole(handle, text) { return; }
+    let waiting = stream == STANDARD_OUTPUT && unsafe { output_rest_length } != 0;
+    if (waiting || !IsPlain(bytes)) && WriteConsole(stream, handle, bytes) { return; }
 
-    while text.Length() > 0 {
+    while bytes.Length() > 0 {
         let mut count: u32 = 0;
-        if unsafe { WriteFile(handle, text.AsBytes().Data(), Min(text.Length(), MAX_TRANSFER) as u32, &mut count, null) } == 0 || count == 0 { return; }
-        text = text[count as usize..];
+        if unsafe { WriteFile(handle, bytes.Data(), Min(bytes.Length(), MAX_TRANSFER) as u32, &mut count, null) } == 0 || count == 0 { return; }
+        bytes = bytes[count as usize..];
     }
 }
 #[else]
-fn WriteOutput(stream: i32, mut text: &str) {
-    while text.Length() > 0 {
-        let count = unsafe { write(stream, text.AsBytes().Data(), Min(text.Length(), MAX_TRANSFER)) };
+fn WriteOutput(stream: i32, mut bytes: &[u8]) {
+    while bytes.Length() > 0 {
+        let count = unsafe { write(stream, bytes.Data(), Min(bytes.Length(), MAX_TRANSFER)) };
 
         if count > 0 {
-            text = text[count as usize..];
+            bytes = bytes[count as usize..];
         } else if count == 0 || LastErrorCode() != EINTR {
             return;
         }
@@ -154,8 +285,12 @@ fn WriteOutput(stream: i32, mut text: &str) {
 }
 #[endif]
 
+pub fn WriteBytes(bytes: &[u8]) {
+    WriteOutput(STANDARD_OUTPUT, bytes);
+}
+
 pub fn Write(text: &str) {
-    WriteOutput(STANDARD_OUTPUT, text);
+    WriteOutput(STANDARD_OUTPUT, text.AsBytes());
 }
 
 pub fn WriteLine(text: &str) {
@@ -164,7 +299,7 @@ pub fn WriteLine(text: &str) {
 }
 
 pub fn WriteError(text: &str) {
-    WriteOutput(STANDARD_ERROR, text);
+    WriteOutput(STANDARD_ERROR, text.AsBytes());
 }
 
 pub fn WriteErrorLine(text: &str) {

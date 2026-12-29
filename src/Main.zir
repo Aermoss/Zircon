@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use std::env::ExecutablePath;
 use std::file::*;
 use std::io::WriteLine;
 use std::path::Path;
@@ -33,7 +34,7 @@ use src::Module::LibraryUse;
 use src::Parser::Parser;
 use src::Preprocessor::Preprocessor;
 use src::SvarogEmitter::SvarogEmitter;
-use src::Target::{Target, TargetBackend};
+use src::Target::{Target, TargetBackend, TargetInfo};
 
 #[if !SVAROG && !TRIGLAV]
 use std::ptr::Shared;
@@ -527,30 +528,7 @@ fn Compile(args: &Vector<String>) -> i32 {
         return 1;
     }
 
-    if triple.Contains("triglav") {
-        defines.Insert("TRIGLAV".ToString());
-    } else if triple.Contains("windows") {
-        defines.Insert("WINDOWS".ToString());
-    } else if triple.Contains("darwin") || triple.Contains("apple") {
-        defines.Insert("DARWIN".ToString());
-    } else if triple.Contains("linux") {
-        defines.Insert("LINUX".ToString());
-    }
-
-    if triple.StartsWith("svarog") {
-        defines.Insert("SVAROG".ToString());
-    } else if triple.Contains("x86_64") || triple.Contains("amd64") {
-        defines.Insert("AMD64".ToString());
-    } else if triple.Contains("aarch64") || triple.Contains("arm64") {
-        defines.Insert("ARM64".ToString());
-    }
-
-    if triple.Contains("darwin") || triple.Contains("apple") || ((triple.Contains("linux") || triple.Contains("windows")) && !freestanding) {
-        defines.Insert("LIBC".ToString());
-    }
-
-    if freestanding { defines.Insert("FREESTANDING".ToString()); }
-    if debug { defines.Insert("DEBUG".ToString()); }
+    TargetInfo::AddDefines(&triple, freestanding, debug, &mut defines);
 
 #[if !SVAROG]
     if !package_name.Empty() { return if Package::Build(&package_name, &triple, &arch, &include_paths, &defines) { 0 } else { 1 }; }
@@ -755,7 +733,7 @@ fn Compile(args: &Vector<String>) -> i32 {
                 let mut message: *mut i8 = null;
 
                 if unsafe { LLVMCreateMemoryBufferWithContentsOfFile(input_file.Data(), &mut buffer, &mut message) != 0 } {
-                    let final_message = if message != null { unsafe { FromC(message) } } else { "Unknown reason." };
+                    let final_message = if message != null { unsafe { FromC(message) } } else { "Unknown reason.".ToString() };
                     Logger::Log(input_file, "Failed to read file: " + final_message, LogSeverity::Error);
                 }
 
@@ -768,12 +746,12 @@ fn Compile(args: &Vector<String>) -> i32 {
                     if buffer != null {
                         if extension == "ll" {
                             if LLVMParseIRInContext2(llvm_lowerer.context, buffer, &mut module, &mut message) != 0 {
-                                let final_message = if message != null { FromC(message) } else { "Unknown reason." };
+                                let final_message = if message != null { FromC(message) } else { "Unknown reason.".ToString() };
                                 Logger::Log(input_file, "Failed to parse LLVM IR: " + final_message, LogSeverity::Error);
                             }
                         } else {
                             if LLVMParseBitcodeInContext(LLVMGetGlobalContext(), buffer, &mut module, &mut message) != 0 {
-                                let final_message = if message != null { FromC(message) } else { "Unknown reason." };
+                                let final_message = if message != null { FromC(message) } else { "Unknown reason.".ToString() };
                                 Logger::Log(input_file, "Failed to parse bitcode: " + final_message, LogSeverity::Error);
                             }
                         }
@@ -792,7 +770,7 @@ fn Compile(args: &Vector<String>) -> i32 {
                         LLVMSetTarget(module, target.triple.Data());
 
                         if LLVMVerifyModule(module, LLVMVerifierFailureAction::LLVMReturnStatusAction, &mut message) != 0 {
-                            let final_message = if message != null { FromC(message) } else { "Unknown reason." };
+                            let final_message = if message != null { FromC(message) } else { "Unknown reason.".ToString() };
                             Logger::Log(input_file, "Module verification failed: " + final_message, LogSeverity::Error);
                             LLVMDisposeModule(module);
                             module = null;
@@ -912,7 +890,7 @@ fn Compile(args: &Vector<String>) -> i32 {
             let mut message: *mut i8 = null;
 
             if unsafe { LLVMPrintModuleToFile(module, (name + ".ll").Data(), &mut message) != 0 } {
-                let final_message = if message != null { unsafe { FromC(message) } } else { "Unknown reason." };
+                let final_message = if message != null { unsafe { FromC(message) } } else { "Unknown reason.".ToString() };
                 Logger::Log(input_file, "Failed to emit LLVM IR: " + final_message, LogSeverity::Error);
             }
 
@@ -1005,7 +983,7 @@ fn Compile(args: &Vector<String>) -> i32 {
             command.Argument("/LIBPATH:" + sdk_path + "\\um\\" + machine);
             command.Argument("/LIBPATH:" + sdk_path + "\\ucrt\\" + machine);
             for lib_path in lib_paths { command.Argument("/LIBPATH:" + lib_path); }
-            for lib in ["user32", "shell32", "kernel32", "msvcrt", "vcruntime", "ucrt"] { command.Argument(lib + ".lib"); }
+            for lib in ["user32", "shell32", "kernel32", "msvcrt", "vcruntime", "ucrt", "ws2_32"] { command.Argument(lib + ".lib"); }
             for lib in libs { command.Argument(lib + ".lib"); }
         }
 #[else]

@@ -24,6 +24,7 @@ use src::Generic::{GenericDeclaration, GenericInstance};
 use src::Logger::{LogSeverity, Logger};
 use src::Module::Module;
 use src::Scope::Scope;
+use src::Source::SourceSpan;
 
 pub enum HIRTypeKind: u8 {
     Inferred, Never, Void, Boolean, Character, Integer, Float, Pointer, Reference,
@@ -362,6 +363,8 @@ pub class HIRType: Equatable {
     }
 
     pub fn ScoreParameter(&this, other: &HIRType) -> usize {
+        if this.IsNever() && Logger::HasError() { return 100; }
+
         if other.IsInferred() {
             if this.IsReference() { return this.Pointee().ScoreParameter(other) - (if this.Pointee().IsVariant() { 3 } else { 0 }); }
             let instance = HIRLowerer::Get().InstanceOf(this);
@@ -1399,12 +1402,14 @@ pub class HIRRangePattern: HIRPattern {
 }
 
 pub class HIRIdentifierPattern: HIRPattern {
+    pub span = SourceSpan { file: 0, start: 0, end: 0 },
     pub name: String,
     pub _type: &HIRType,
     pub value: Option<&HIRExpression>,
     pub mutable: bool,
     pub deferred = false,
     pub moved = false,
+    pub poisoned = false,
     pub canonical: Option<&HIRIdentifierPattern> = None;
 
     HIRIdentifierPattern(&mut this, name: String, _type: &HIRType, value: Option<&HIRExpression>, mutable: bool): HIRPattern(HIRPatternKind::Identifier) {
@@ -1443,7 +1448,7 @@ pub const INLINE_TEXT_LENGTH: usize = 16;
 pub class HIRArrayPattern: HIRPattern {
     pub patterns: Vector<&HIRPattern>,
     pub _type: &HIRType,
-    pub text = Option<String>::None;
+    pub text = Option<Vector<u8>>::None;
 
     HIRArrayPattern(&mut this, patterns: Vector<&HIRPattern>, _type: &HIRType): HIRPattern(HIRPatternKind::Array) {
         (this.patterns, this._type) = (patterns, _type);
@@ -1704,14 +1709,18 @@ pub class HIRFloatLiteral: HIRLiteral {
 #[endif]
 
 pub class HIRStringLiteral: HIRLiteral {
-    pub value: String;
+    pub value: Vector<u8>;
 
-    HIRStringLiteral(&mut this, value: String, _type: &HIRType): HIRLiteral(HIRLiteralKind::String, _type) {
+    HIRStringLiteral(&mut this, value: Vector<u8>, _type: &HIRType): HIRLiteral(HIRLiteralKind::String, _type) {
         this.value = value;
     }
 
     pub override fn ToString(&this) -> String {
-        (if this._type.IsText() || (this._type.IsPointer() && !this._type.IsReference()) { "\"" } else { "b\"" }) + this.value.Escape() + '"'
+        if this._type.IsText() || (this._type.IsPointer() && !this._type.IsReference()) {
+            '"' + this.value.AsSlice().ToValidUtf8().Escape() + '"'
+        } else {
+            "b\"" + this.value.AsSlice().EscapeAscii() + '"'
+        }
     }
 }
 
@@ -1759,7 +1768,8 @@ pub class HIRTupleLiteral: HIRLiteral {
 }
 
 pub class HIRStructureLiteral: HIRLiteral {
-    pub fields: Vector<&HIRExpression>;
+    pub fields: Vector<&HIRExpression>,
+    pub order = Vector<usize>();
 
     HIRStructureLiteral(&mut this, fields: Vector<&HIRExpression>, _type: &HIRType): HIRLiteral(HIRLiteralKind::Structure, _type) {
         this.fields = fields;
@@ -1779,7 +1789,8 @@ pub class HIRStructureLiteral: HIRLiteral {
 
 pub class HIRVariantLiteral: HIRLiteral {
     pub member: &HIRVariantMember,
-    pub fields: Vector<&HIRExpression>;
+    pub fields: Vector<&HIRExpression>,
+    pub order = Vector<usize>();
 
     HIRVariantLiteral(&mut this, member: &HIRVariantMember, fields: Vector<&HIRExpression>): HIRLiteral(HIRLiteralKind::Variant, member._type) {
         (this.member, this.fields) = (member, fields);
@@ -2320,7 +2331,8 @@ pub class HIRIntrinsicExpression: HIRExpression {
 pub class HIRInferredExpression: HIRExpression {
     pub name: String,
     pub values: Vector<&HIRExpression>,
-    pub node: &ASTNode;
+    pub node: &ASTNode,
+    pub resolved: Option<&HIRExpression> = None;
 
     HIRInferredExpression(&mut this, name: String, values: Vector<&HIRExpression>, node: &ASTNode, _type: &HIRType): HIRExpression(HIRExpressionKind::Inferred, _type) {
         (this.name, this.values, this.node) = (name, values, node);
@@ -2401,7 +2413,8 @@ pub class HIRBlockExpression: HIRExpression {
     pub statements = Vector<&HIRStatement>(),
     pub breaks = Vector<&mut HIRBreakExpression>(),
     pub destructors = Vector<&HIRExpression>(),
-    pub tail: Option<&HIRExpression> = None;
+    pub tail: Option<&HIRExpression> = None,
+    pub erroneous = false;
 
     HIRBlockExpression(&mut this, _type: &HIRType): HIRExpression(HIRExpressionKind::Block, _type) {}
 
@@ -2553,7 +2566,7 @@ pub class HIRPatternChecker {
         _type
     }
 
-    fn Text(&this, pattern: &HIRPattern) -> Option<&String> {
+    fn Text(&this, pattern: &HIRPattern) -> Option<&Vector<u8>> {
         let head = this.Normalize(pattern)?;
         if head.kind == HIRPatternKind::Array { (head as &HIRArrayPattern).text.AsRef() } else { None }
     }
@@ -2562,7 +2575,7 @@ pub class HIRPatternChecker {
         rows.Iter().All(|row| this.Normalize(row[0]).IsNone() || this.Text(row[0]).IsSome())
     }
 
-    fn SpecializeText(&this, rows: &Vector<Vector<&HIRPattern>>, text: &String) -> Vector<Vector<&HIRPattern>> {
+    fn SpecializeText(&this, rows: &Vector<Vector<&HIRPattern>>, text: &Vector<u8>) -> Vector<Vector<&HIRPattern>> {
         let mut specialized = Vector<Vector<&HIRPattern>>();
 
         for row in rows {
@@ -3285,14 +3298,15 @@ pub class HIRMatchExpression: HIRExpression {
 
 pub class HIRReturnExpression: HIRExpression {
     pub value: Option<&HIRExpression>,
+    pub temporaries: Vector<&HIRExpression>,
     pub destructors: Vector<&HIRExpression>;
 
-    HIRReturnExpression(&mut this, value: Option<&HIRExpression>, destructors: Vector<&HIRExpression>, _type: &HIRType): HIRExpression(HIRExpressionKind::Return, _type) {
-        (this.value, this.destructors) = (value, destructors);
+    HIRReturnExpression(&mut this, value: Option<&HIRExpression>, temporaries: Vector<&HIRExpression>, destructors: Vector<&HIRExpression>, _type: &HIRType): HIRExpression(HIRExpressionKind::Return, _type) {
+        (this.value, this.temporaries, this.destructors) = (value, temporaries, destructors);
     }
 
     pub override fn ToString(&this, indent: usize) -> String {
-        let result = DestructorsToString(&this.destructors, indent) + "return";
+        let result = TemporariesToString(&this.temporaries, indent) + DestructorsToString(&this.destructors, indent) + "return";
 
         if let Some(value) = this.value {
             return result + ' ' + value.ToString(indent);
@@ -3305,15 +3319,17 @@ pub class HIRReturnExpression: HIRExpression {
 pub class HIRBreakExpression: HIRExpression {
     pub label: String,
     pub value: Option<&HIRExpression>,
+    pub temporaries: Vector<&HIRExpression>,
     pub destructors: Vector<&HIRExpression>,
     pub depth: usize;
 
-    HIRBreakExpression(&mut this, label: String, depth: usize, value: Option<&HIRExpression>, destructors: Vector<&HIRExpression>, _type: &HIRType): HIRExpression(HIRExpressionKind::Break, _type) {
-        (this.label, this.depth, this.value, this.destructors) = (label, depth, value, destructors);
+    HIRBreakExpression(&mut this, label: String, depth: usize, value: Option<&HIRExpression>, temporaries: Vector<&HIRExpression>, destructors: Vector<&HIRExpression>, _type: &HIRType): HIRExpression(HIRExpressionKind::Break, _type) {
+        (this.label, this.depth, this.value) = (label, depth, value);
+        (this.temporaries, this.destructors) = (temporaries, destructors);
     }
 
     pub override fn ToString(&this, indent: usize) -> String {
-        let mut result = DestructorsToString(&this.destructors, indent) + "break";
+        let mut result = TemporariesToString(&this.temporaries, indent) + DestructorsToString(&this.destructors, indent) + "break";
 
         if !this.label.Empty() {
             result += " '" + this.label;
@@ -3329,15 +3345,16 @@ pub class HIRBreakExpression: HIRExpression {
 
 pub class HIRContinueExpression: HIRExpression {
     pub label: String,
+    pub temporaries: Vector<&HIRExpression>,
     pub destructors: Vector<&HIRExpression>,
     pub depth: usize;
 
-    HIRContinueExpression(&mut this, label: String, depth: usize, destructors: Vector<&HIRExpression>, _type: &HIRType): HIRExpression(HIRExpressionKind::Continue, _type) {
-        (this.label, this.depth, this.destructors) = (label, depth, destructors);
+    HIRContinueExpression(&mut this, label: String, depth: usize, temporaries: Vector<&HIRExpression>, destructors: Vector<&HIRExpression>, _type: &HIRType): HIRExpression(HIRExpressionKind::Continue, _type) {
+        (this.label, this.depth, this.temporaries, this.destructors) = (label, depth, temporaries, destructors);
     }
 
     pub override fn ToString(&this, indent: usize) -> String {
-        DestructorsToString(&this.destructors, indent) + "continue" + (if this.label.Empty() { String() } else { " '" + this.label })
+        TemporariesToString(&this.temporaries, indent) + DestructorsToString(&this.destructors, indent) + "continue" + (if this.label.Empty() { String() } else { " '" + this.label })
     }
 }
 
@@ -3365,6 +3382,16 @@ pub class HIRStatement {
             HIRStatementKind::Assembly => (' ' * indent * 4) + (this as &HIRAssemblyStatement).ToString()
         }
     }
+}
+
+fn TemporariesToString(temporaries: &Vector<&HIRExpression>, indent: usize) -> String {
+    let mut result = String();
+
+    for temporary in temporaries {
+        result += "drop " + temporary.ToString() + '\n' + (' ' * indent * 4);
+    }
+
+    result
 }
 
 fn DestructorsToString(destructors: &Vector<&HIRExpression>, indent: usize) -> String {
@@ -3484,6 +3511,7 @@ pub enum HIRDeclarationKind: u8 {
 }
 
 pub class HIRDeclaration {
+    pub span = SourceSpan { file: 0, start: 0, end: 0 },
     pub kind: HIRDeclarationKind;
 
     HIRDeclaration(&mut this, kind: HIRDeclarationKind) {
@@ -3498,7 +3526,8 @@ pub class HIRDeclaration {
 pub class HIRTypedDeclaration: HIRDeclaration {
     pub name: String,
     pub module: Option<&Module>,
-    pub _type: &HIRType;
+    pub _type: &HIRType,
+    pub poisoned = false;
 
     HIRTypedDeclaration(&mut this, kind: HIRDeclarationKind, name: String, _type: &HIRType): HIRDeclaration(kind) {
         (this.name, this._type) = (name, _type);
@@ -3786,6 +3815,7 @@ class HIREnumerationDeclaration: HIRTypedDeclaration {
 }
 
 pub class HIRVariantField {
+    pub span = SourceSpan { file: 0, start: 0, end: 0 },
     pub name: String,
     pub _type: &HIRType,
     pub index: usize;
@@ -3921,6 +3951,18 @@ pub class HIRExtensionRegistry {
         }
 
         found
+    }
+
+    pub fn Names(&this, _type: &HIRType) -> Vector<String> {
+        let mut result = Vector<String>();
+        for entry in this.methods.AsSlice() { if entry.1.Iter().Any(|method| method.0 == _type) { result.PushBack(entry.0.Copy()); } }
+        result
+    }
+
+    pub fn ScopeNames(&this, _type: &HIRType) -> Vector<String> {
+        let mut result = Vector<String>();
+        for entry in this.scopes.AsSlice() { if entry.1.Iter().Any(|scope| scope.0 == _type) { result.PushBack(entry.0.Copy()); } }
+        result
     }
 
     pub fn Has(&this, function: &HIRFunctionDeclaration) -> bool {
@@ -4305,13 +4347,17 @@ pub class HIRBuilder {
     }
 #[endif]
 
-    pub fn StringLiteral(&mut this, value: String, _type: &HIRType) -> &mut HIRStringLiteral {
+    pub fn StringLiteral(&mut this, value: &str, _type: &HIRType) -> &mut HIRStringLiteral {
+        this.BytesLiteral(Vector<u8>(value.AsBytes()), _type)
+    }
+
+    pub fn BytesLiteral(&mut this, value: Vector<u8>, _type: &HIRType) -> &mut HIRStringLiteral {
         this.context.New<HIRStringLiteral>(value, _type)
     }
 
-    pub fn ByteStringLiteral(&mut this, value: String) -> &mut HIRStringLiteral {
+    pub fn ByteStringLiteral(&mut this, value: Vector<u8>) -> &mut HIRStringLiteral {
         let _type = this.context.ArrayType(this.context.IntegerType(8, false), value.Length());
-        this.StringLiteral(value, this.context.ReferenceType(_type, false))
+        this.BytesLiteral(value, this.context.ReferenceType(_type, false))
     }
 
     pub fn ArrayLiteral(&mut this, elements: Vector<&HIRExpression>, _type: &HIRType) -> &mut HIRArrayLiteral {
@@ -4853,16 +4899,16 @@ pub class HIRBuilder {
         this.context.New<HIRMatchExpression>(target, destructors, arms, location, _type)
     }
 
-    pub fn Return(&mut this, value: Option<&HIRExpression>, destructors: Vector<&HIRExpression>) -> &mut HIRReturnExpression {
-        this.context.New<HIRReturnExpression>(value, destructors, this.context.NeverType())
+    pub fn Return(&mut this, value: Option<&HIRExpression>, temporaries: Vector<&HIRExpression>, destructors: Vector<&HIRExpression>) -> &mut HIRReturnExpression {
+        this.context.New<HIRReturnExpression>(value, temporaries, destructors, this.context.NeverType())
     }
 
-    pub fn Break(&mut this, label: String, depth: usize, value: Option<&HIRExpression>, destructors: Vector<&HIRExpression>) -> &mut HIRBreakExpression {
-        this.context.New<HIRBreakExpression>(label, depth, value, destructors, this.context.NeverType())
+    pub fn Break(&mut this, label: String, depth: usize, value: Option<&HIRExpression>, temporaries: Vector<&HIRExpression>, destructors: Vector<&HIRExpression>) -> &mut HIRBreakExpression {
+        this.context.New<HIRBreakExpression>(label, depth, value, temporaries, destructors, this.context.NeverType())
     }
 
-    pub fn Continue(&mut this, label: String, depth: usize, destructors: Vector<&HIRExpression>) -> &mut HIRContinueExpression {
-        this.context.New<HIRContinueExpression>(label, depth, destructors, this.context.NeverType())
+    pub fn Continue(&mut this, label: String, depth: usize, temporaries: Vector<&HIRExpression>, destructors: Vector<&HIRExpression>) -> &mut HIRContinueExpression {
+        this.context.New<HIRContinueExpression>(label, depth, temporaries, destructors, this.context.NeverType())
     }
 
     pub fn BuildLetStatement(&mut this, pattern: &HIRPattern, _type: Option<&HIRType>, initializer: Option<&HIRExpression>) -> &mut HIRLetStatement {

@@ -15,6 +15,7 @@
  */
 
 use std::map::Map;
+use std::path::Path;
 
 pub struct SourceSpan {
     pub file: u32,
@@ -25,11 +26,12 @@ pub struct SourceSpan {
 pub class SourceFile {
     pub path: String,
     pub text: String,
-    embedded = Map<u32, String>(),
+    pub serial: usize,
+    embedded = Map<u32, Vector<u8>>(),
     lines = Vector<u32>();
 
-    SourceFile(&mut this, path: &String, text: &String) {
-        (this.path, this.text) = (path.Copy(), text.Copy());
+    SourceFile(&mut this, path: &String, text: &String, serial: usize) {
+        (this.path, this.text, this.serial) = (path.Copy(), text.Copy(), serial);
         this.lines.PushBack(0);
 
         for i in 0..text.Length() {
@@ -67,6 +69,35 @@ pub class SourceFile {
         column
     }
 
+    pub fn Units(&this, offset: u32) -> u32 {
+        let start = this.lines[this.Line(offset)] as usize;
+        let mut units: u32 = 0;
+
+        for i in start..(offset as usize) {
+            if i >= this.text.Length() { break; }
+            if (this.text[i] & 0xC0) != 0x80 { units += if this.text[i] >= 0xF0 { 2 } else { 1 }; }
+        }
+
+        units
+    }
+
+    pub fn Offset(&this, line: usize, units: u32) -> u32 {
+        if line >= this.lines.Length() { return this.text.Length() as u32; }
+        let mut offset = this.lines[line] as usize;
+        let mut passed: u32 = 0;
+
+        while offset < this.text.Length() && this.text[offset] != b'\n' {
+            if (this.text[offset] & 0xC0) != 0x80 {
+                if passed >= units { break; }
+                passed += if this.text[offset] >= 0xF0 { 2 } else { 1 };
+            }
+
+            offset += 1;
+        }
+
+        offset as u32
+    }
+
     pub fn LineText(&this, line: usize) -> String {
         let start = this.lines[line] as usize;
         let mut end = if line + 1 < this.lines.Length() { this.lines[line + 1] as usize } else { this.text.Length() };
@@ -78,39 +109,62 @@ pub class SourceFile {
         this.text.SubString(start, end - start)
     }
 
+    pub fn Cut(&this, start: usize, length: usize) -> String {
+        let first = this.text.FloorBoundary(start);
+        this.text.SubString(first, this.text.CeilBoundary(start + length) - first)
+    }
+
     pub fn LineStart(&this, line: usize) -> u32 {
         this.lines[line]
     }
 
-    pub fn Embed(&mut this, span: SourceSpan, bytes: String) {
+    pub fn Embed(&mut this, span: SourceSpan, bytes: Vector<u8>) {
         this.embedded[span.start] = bytes;
     }
 
-    pub fn Embedded(&this, span: SourceSpan) -> &String {
+    pub fn Embedded(&this, span: SourceSpan) -> &Vector<u8> {
         &this.embedded[span.start]
     }
 }
 
 class SourceManager {
-    files = Vector<Unique<SourceFile>>();
+    files = Vector<Option<Unique<SourceFile>>>(),
+    serial: usize = 0;
 
     pub fn Add(&mut this, path: &String, text: &String) -> u32 {
-        this.files.PushBack(Unique<SourceFile>(path, text));
+        this.serial += 1;
+        this.files.PushBack(Some(Unique<SourceFile>(path, text, this.serial)));
         (this.files.Length() - 1) as u32
     }
 
-    pub fn Embed(&mut this, span: SourceSpan, bytes: String) {
-        this.files[span.file as usize].Embed(span, bytes);
+    pub fn Count(&this) -> u32 {
+        this.files.Length() as u32
     }
 
-    pub fn Embedded(&this, span: SourceSpan) -> &String {
-        this.files[span.file as usize].Embedded(span)
+    pub fn Release(&mut this, start: u32, end: u32) {
+        for i in start..end { this.files[i as usize] = None; }
+
+        while !this.files.Empty() && this.files[this.files.Length() - 1].IsNone() {
+            this.files.PopBack();
+        }
+    }
+
+    pub fn Embed(&mut this, span: SourceSpan, bytes: Vector<u8>) {
+        this.files[span.file as usize].AsRef().Unwrap().Embed(span, bytes);
+    }
+
+    pub fn Embedded(&this, span: SourceSpan) -> &Vector<u8> {
+        this.File(span.file).Unwrap().Embedded(span)
     }
 
     pub fn File(&this, file: u32) -> Option<&SourceFile> {
         if file as usize >= this.files.Length() { return None; }
-        Some(&*this.files[file as usize])
+        Some(&**this.files[file as usize].AsRef()?)
     }
+}
+
+pub fn PathKey(path: &Path) -> String {
+    path.Text().Copy() #[if WINDOWS || DARWIN] .ToLower() #[endif]
 }
 
 static mut source_manager: Option<SourceManager> = None;

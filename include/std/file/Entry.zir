@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use std::env::TemporaryPath;
 use std::math::Min;
 use std::mem::{AllocateArray, free, memcpy};
 use std::path::Path;
@@ -21,11 +22,12 @@ use std::str::FromC;
 use std::sys::{HostSigned, HostUnsigned};
 
 #[if WINDOWS]
-use std::sys::{FromWide, FromWideText, ToWide};
+use std::sys::{FromWide, FromWideText, ReadWide, ToWide};
 #[endif]
 
 pub enum IOError {
-    NotFound, PermissionDenied, AlreadyExists, InvalidInput, UnexpectedEnd, NotEmpty, NoSpace, IsFolder, NotFolder, Other(i32);
+    NotFound, PermissionDenied, AlreadyExists, InvalidInput, UnexpectedEnd, NotEmpty, NoSpace, IsFolder, NotFolder,
+    InvalidText, ConnectionRefused, ConnectionReset, ConnectionAborted, NotConnected, AddressInUse, AddressUnavailable, Unreachable, TimedOut, BrokenPipe, Unsupported, Other(i32);
 
     pub fn ToString(&this) -> String {
         match this {
@@ -38,6 +40,17 @@ pub enum IOError {
             IOError::NoSpace => "no space left".ToString(),
             IOError::IsFolder => "entity is a folder".ToString(),
             IOError::NotFolder => "entity is not a folder".ToString(),
+            IOError::InvalidText => "text is not valid UTF-8".ToString(),
+            IOError::ConnectionRefused => "connection refused".ToString(),
+            IOError::ConnectionReset => "connection reset".ToString(),
+            IOError::ConnectionAborted => "connection aborted".ToString(),
+            IOError::NotConnected => "not connected".ToString(),
+            IOError::AddressInUse => "address in use".ToString(),
+            IOError::AddressUnavailable => "address not available".ToString(),
+            IOError::Unreachable => "network unreachable".ToString(),
+            IOError::TimedOut => "timed out".ToString(),
+            IOError::BrokenPipe => "broken pipe".ToString(),
+            IOError::Unsupported => "operation not supported".ToString(),
             IOError::Other(code) => "os error " + String::FromInteger(code as HostSigned)
         }
     }
@@ -280,33 +293,52 @@ fn NativeRenamePath(source: &Path, destination: &Path) -> Result<(), IOError> {
     TriglavResult(unsafe { TriglavRename(source.Text().Data(), destination.Text().Data()) })
 }
 
-fn NativeListFolder(path: &Path) -> Result<Vector<FolderEntry>, IOError> {
-    let mut entries = Vector<FolderEntry>();
+unsafe fn FolderRecords(path: *i8) -> Result<Vector<TriglavFolderRecord>, IOError> {
+    let mut records = Vector<TriglavFolderRecord>();
     let mut count: u32 = 0;
-    let mut result = unsafe { TriglavListFolder(path.Text().Data(), null, 0, &mut count) };
+    let mut result = unsafe { TriglavListFolder(path, null, 0, &mut count) };
     if result != 0 { return Err(TriglavError(result)); }
 
     while count != 0 {
         let capacity = count;
-        let mut records = Vector<TriglavFolderRecord>();
         records.Resize(capacity as usize);
-        result = unsafe { TriglavListFolder(path.Text().Data(), records.Data(), capacity, &mut count) };
+        result = unsafe { TriglavListFolder(path, records.Data(), capacity, &mut count) };
 
         if result == TRIGLAV_NO_SPACE { continue; }
         if result != 0 { return Err(TriglavError(result)); }
-
-        for i in 0..count {
-            let mut entry = FolderEntry();
-            entry.name = unsafe { FromC(&records[i as usize].name[0]) }.ToString();
-            entry.kind = if records[i as usize].kind == TRIGLAV_FOLDER { EntryKind::Folder } else { EntryKind::File };
-            entry.size = records[i as usize].size as usize;
-            entries.PushBack(entry);
-        }
-
         break;
     }
 
+    records.Truncate(count as usize);
+    Ok(records)
+}
+
+fn NativeListFolder(path: &Path) -> Result<Vector<FolderEntry>, IOError> {
+    let mut entries = Vector<FolderEntry>();
+
+    for record in unsafe { FolderRecords(path.Text().Data()) }? {
+        let mut entry = FolderEntry();
+        entry.name = unsafe { FromC(&record.name[0]) };
+        entry.kind = if record.kind == TRIGLAV_FOLDER { EntryKind::Folder } else { EntryKind::File };
+        entry.size = record.size as usize;
+        entries.PushBack(entry);
+    }
+
     Ok(entries)
+}
+
+unsafe fn RemoveEntry(path: *i8) -> Result<(), IOError> {
+    match TriglavResult(unsafe { TriglavRemoveFolder(path) }) {
+        Err(IOError::NotEmpty) => {
+            for record in unsafe { FolderRecords(path) }? {
+                unsafe { RemoveEntry(ChildName(path, &record.name[0]).Data())?; }
+            }
+
+            TriglavResult(unsafe { TriglavRemoveFolder(path) })
+        },
+        Err(IOError::NotFolder) => TriglavResult(unsafe { TriglavRemoveFile(path) }),
+        result => result
+    }
 }
 
 fn NativeAbsolutePath(path: &Path) -> Result<Path, IOError> {
@@ -315,14 +347,6 @@ fn NativeAbsolutePath(path: &Path) -> Result<Path, IOError> {
     let result = unsafe { TriglavCanonicalPath(path.Text().Data(), buffer.Data(), TRIGLAV_PATH_MAX) };
     if result != 0 { return Err(TriglavError(result)); }
     Ok(Path(unsafe { FromC(buffer.Data() as *i8) }))
-}
-
-pub fn ExecutablePath() -> Result<Path, IOError> {
-    Err(IOError::InvalidInput)
-}
-
-pub fn TemporaryPath() -> Result<Path, IOError> {
-    Ok(Path("/tmp"))
 }
 
 fn NativeTemporaryFolder(prefix: &str) -> Result<Path, IOError> {
@@ -366,9 +390,7 @@ extern "C" {
     fn FindNextFileW(hFindFile: *mut void, lpFindFileData: LPWIN32_FIND_DATAW) -> i32;
     fn FindClose(hFindFile: *mut void) -> i32;
 
-    fn GetTempPathW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
     fn GetFullPathNameW(lpFileName: *u16, nBufferLength: u32, lpBuffer: *mut u16, lpFilePart: *mut *mut u16) -> u32;
-    fn GetModuleFileNameW(hModule: *mut void, lpFilename: *mut u16, nSize: u32) -> u32;
 
     fn CreateFileW(lpFileName: *u16, dwDesiredAccess: u32, dwShareMode: u32, lpSecurityAttributes: *mut void, dwCreationDisposition: u32, dwFlagsAndAttributes: u32, hTemplateFile: *mut void) -> *mut void;
     fn ReadFile(hFile: *mut void, lpBuffer: *mut u8, nNumberOfBytesToRead: u32, lpNumberOfBytesRead: *mut u32, lpOverlapped: *mut void) -> i32;
@@ -416,13 +438,23 @@ const MAX_TRANSFER: usize = 0x40000000;
 pub fn LastError() -> IOError {
     match GetLastError() {
         2 | 3 => IOError::NotFound,
-        5 | 32 => IOError::PermissionDenied,
+        5 | 32 | 10013 => IOError::PermissionDenied,
         38 => IOError::UnexpectedEnd,
         39 | 112 => IOError::NoSpace,
         80 | 183 => IOError::AlreadyExists,
-        87 | 123 | 131 => IOError::InvalidInput,
+        50 | 10045 => IOError::Unsupported,
+        87 | 123 | 131 | 10022 => IOError::InvalidInput,
+        109 | 232 | 10058 => IOError::BrokenPipe,
         145 => IOError::NotEmpty,
         267 => IOError::NotFolder,
+        10048 => IOError::AddressInUse,
+        10049 => IOError::AddressUnavailable,
+        10050 | 10051 | 10065 => IOError::Unreachable,
+        10053 => IOError::ConnectionAborted,
+        10054 => IOError::ConnectionReset,
+        10057 => IOError::NotConnected,
+        10060 => IOError::TimedOut,
+        10061 => IOError::ConnectionRefused,
         code => IOError::Other(code as i32)
     }
 }
@@ -435,31 +467,20 @@ fn WindowsResult(success: i32) -> Result<(), IOError> {
     Ok(())
 }
 
-fn ReadWide<F: fn(*mut u16, u32) -> u32>(read: F) -> Result<Vector<u16>, IOError> {
-    let mut buffer = Vector<u16>();
-    buffer.Resize(MAX_PATH);
-
-    loop {
-        let length = read(buffer.Data(), buffer.Length() as u32) as usize;
-        if length == 0 { return Err(LastError()); }
-
-        if length < buffer.Length() {
-            buffer.Truncate(length);
-            return Ok(buffer);
-        }
-
-        buffer.Resize(buffer.Length() * 2);
-    }
-}
-
 fn FullPath(path: &Vector<u16>) -> Result<Vector<u16>, IOError> {
-    ReadWide(|buffer, capacity| unsafe { GetFullPathNameW(path.Data(), capacity, buffer, null) })
+    let Some(full) = ReadWide(|buffer, capacity| unsafe { GetFullPathNameW(path.Data(), capacity, buffer, null) }) else { return Err(LastError()); };
+    Ok(full)
 }
 
 fn WidePath(path: &Path) -> Result<Vector<u16>, IOError> {
     let Some(wide) = ToWide(path) else { return Err(IOError::InvalidInput); };
     if wide.Length() < SHORT_PATH_LIMIT || path.StartsWith("\\\\?\\") || path.StartsWith("\\\\.\\") { return Ok(wide); }
-    let full = FromWide(FullPath(&wide)?.AsSlice());
+    VerbatimPath(&wide)
+}
+
+fn VerbatimPath(wide: &Vector<u16>) -> Result<Vector<u16>, IOError> {
+    let full = FromWide(FullPath(wide)?.AsSlice());
+    if full.StartsWith("\\\\?\\") || full.StartsWith("\\\\.\\") { return Ok(ToWide(&full).Unwrap()); }
     let verbatim = if full.StartsWith("\\\\") { "\\\\?\\UNC\\" + full.SubString(2) } else { "\\\\?\\" + full };
     Ok(ToWide(&verbatim).Unwrap())
 }
@@ -517,23 +538,15 @@ fn KindOf(data: &WIN32_FIND_DATAW) -> EntryKind {
     }
 }
 
-fn NativeListFolder(path: &Path) -> Result<Vector<FolderEntry>, IOError> {
-    let pattern = WidePath(&path.Join("*"))?;
+fn FindEntries(pattern: &Vector<u16>) -> Result<Vector<WIN32_FIND_DATAW>, IOError> {
     let mut find_data: WIN32_FIND_DATAW = undefined;
     let handle = unsafe { FindFirstFileW(pattern.Data(), &mut find_data) };
     if handle == INVALID_HANDLE_VALUE { return Err(LastError()); }
-    let mut entries = Vector<FolderEntry>();
+    let mut entries = Vector<WIN32_FIND_DATAW>();
 
     loop {
         let name = unsafe { FromWideText(&find_data.cFileName[0]) };
-
-        if name != "." && name != ".." {
-            let mut entry = FolderEntry();
-            entry.name = name;
-            entry.kind = KindOf(&find_data);
-            entry.size = (((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64)) as usize;
-            entries.PushBack(entry);
-        }
+        if name != "." && name != ".." { entries.PushBack(find_data); }
 
         if unsafe { FindNextFileW(handle, &mut find_data) == 0 } {
             break;
@@ -546,17 +559,48 @@ fn NativeListFolder(path: &Path) -> Result<Vector<FolderEntry>, IOError> {
     Ok(entries)
 }
 
+fn NativeListFolder(path: &Path) -> Result<Vector<FolderEntry>, IOError> {
+    let mut entries = Vector<FolderEntry>();
+
+    for data in FindEntries(&WidePath(&path.Join("*"))?)? {
+        let mut entry = FolderEntry();
+        entry.name = unsafe { FromWideText(&data.cFileName[0]) };
+        entry.kind = KindOf(data);
+        entry.size = (((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)) as usize;
+        entries.PushBack(entry);
+    }
+
+    Ok(entries)
+}
+
+fn WideChild(folder: &Vector<u16>, name: &[u16]) -> Vector<u16> {
+    let mut child = folder.Copy();
+    child.PopBack();
+    if child[child.Length() - 1] != b'\\' as u16 { child.PushBack(b'\\' as u16); }
+
+    for unit in name {
+        child.PushBack(*unit);
+        if *unit == 0 { return child; }
+    }
+
+    child.PushBack(0);
+    child
+}
+
+fn RemoveWide(path: &Vector<u16>) -> Result<(), IOError> {
+    match WindowsResult(unsafe { RemoveDirectoryW(path.Data()) }) {
+        Err(IOError::NotEmpty) => {
+            for data in FindEntries(&WideChild(path, [b'*' as u16]))? { RemoveWide(&WideChild(path, &data.cFileName))?; }
+            WindowsResult(unsafe { RemoveDirectoryW(path.Data()) })
+        },
+        Err(IOError::NotFolder) => WindowsResult(unsafe { DeleteFileW(path.Data()) }),
+        result => result
+    }
+}
+
 fn NativeAbsolutePath(path: &Path) -> Result<Path, IOError> {
     let Some(wide) = ToWide(path) else { return Err(IOError::InvalidInput); };
     Ok(Path(FromWide(FullPath(&wide)?.AsSlice())))
-}
-
-pub fn ExecutablePath() -> Result<Path, IOError> {
-    Ok(Path(FromWide(ReadWide(|buffer, capacity| unsafe { GetModuleFileNameW(null, buffer, capacity) })?.AsSlice())))
-}
-
-pub fn TemporaryPath() -> Result<Path, IOError> {
-    Ok(Path(FromWide(ReadWide(|buffer, capacity| unsafe { GetTempPathW(capacity, buffer) })?.AsSlice())))
 }
 
 fn NativeTemporaryFolder(prefix: &str) -> Result<Path, IOError> {
@@ -709,7 +753,6 @@ extern "C" {
     fn fdopendir(fd: i32) -> *mut void;
     fn mkdir(pathname: *i8, mode: u32) -> i32;
     fn mkdtemp(pattern: *mut i8) -> *mut i8;
-    fn getenv(name: *i8) -> *i8;
     fn rmdir(pathname: *i8) -> i32;
     fn rename(oldpath: *i8, newpath: *i8) -> i32;
     fn realpath(path: *i8, resolved_path: *mut i8) -> *mut i8;
@@ -718,10 +761,8 @@ extern "C" {
     fn closedir(directory: *mut void) -> i32;
 #[if DARWIN]
     safe fn __error() -> *mut i32;
-    fn _NSGetExecutablePath(buffer: *mut i8, size: *mut u32) -> i32;
 #[else]
     safe fn __errno_location() -> *mut i32;
-    fn readlink(pathname: *i8, buffer: *mut i8, size: usize) -> isize;
 #[endif]
 }
 
@@ -746,10 +787,29 @@ pub fn ErrorFromCode(code: i32) -> IOError {
         21 => IOError::IsFolder,
         22 => IOError::InvalidInput,
         28 => IOError::NoSpace,
+        32 => IOError::BrokenPipe,
 #[if DARWIN]
         66 => IOError::NotEmpty,
+        45 | 102 => IOError::Unsupported,
+        48 => IOError::AddressInUse,
+        49 => IOError::AddressUnavailable,
+        50 | 51 | 65 => IOError::Unreachable,
+        53 => IOError::ConnectionAborted,
+        54 => IOError::ConnectionReset,
+        57 => IOError::NotConnected,
+        60 => IOError::TimedOut,
+        61 => IOError::ConnectionRefused,
 #[else]
         39 => IOError::NotEmpty,
+        95 => IOError::Unsupported,
+        98 => IOError::AddressInUse,
+        99 => IOError::AddressUnavailable,
+        100 | 101 | 113 => IOError::Unreachable,
+        103 => IOError::ConnectionAborted,
+        104 => IOError::ConnectionReset,
+        107 => IOError::NotConnected,
+        110 => IOError::TimedOut,
+        111 => IOError::ConnectionRefused,
 #[endif]
         _ => IOError::Other(code)
     }
@@ -800,17 +860,15 @@ fn NativeRenamePath(source: &Path, destination: &Path) -> Result<(), IOError> {
 fn NativeListFolder(path: &Path) -> Result<Vector<FolderEntry>, IOError> {
     let directory = unsafe { opendir(path.Text().Data()) };
     if directory == null { return Err(LastError()); }
+    let folder = path.Join(".");
     let mut entries = Vector<FolderEntry>();
 
-    loop {
-        let record = unsafe { readdir(directory) };
-        if record == null { break; }
+    for name in FolderNames(directory) {
         let mut entry = FolderEntry();
-        entry.name = unsafe { FromC((record + DIRENT_NAME_OFFSET) as *i8) }.ToString();
-        if entry.name == "." || entry.name == ".." { continue; }
+        entry.name = unsafe { FromC(name.Data()) };
         let mut st: _stat = undefined;
 
-        if unsafe { lstat(path.Join("./" + entry.name).Text().Data(), &mut st) == 0 } {
+        if unsafe { lstat(ChildName(folder.Text().Data(), name.Data()).Data(), &mut st) == 0 } {
             entry.kind = match (st.st_mode as u32) & S_IFMT {
                 0x4000 => EntryKind::Folder,
                 0xA000 => EntryKind::Link,
@@ -827,22 +885,31 @@ fn NativeListFolder(path: &Path) -> Result<Vector<FolderEntry>, IOError> {
     Ok(entries)
 }
 
-fn FolderNames(folder: *mut void) -> Vector<String> {
-    let mut names = Vector<String>();
+fn FolderNames(folder: *mut void) -> Vector<Vector<i8>> {
+    let mut names = Vector<Vector<i8>>();
 
     loop {
         let record = unsafe { readdir(folder) };
         if record == null { return names; }
-        let name = unsafe { FromC((record + DIRENT_NAME_OFFSET) as *i8) };
-        if name != "." && name != ".." { names.PushBack(name.ToString()); }
+        let start = unsafe { (record + DIRENT_NAME_OFFSET) as *i8 };
+        let mut name = Vector<i8>();
+
+        loop {
+            let character = unsafe { start[name.Length()] };
+            name.PushBack(character);
+            if character == 0 { break; }
+        }
+
+        let dots = name.Iter().TakeWhile(|character| *character == b'.' as i8).Count();
+        if dots == 0 || dots > 2 || dots + 1 != name.Length() { names.PushBack(name); }
     }
 }
 
-fn RemoveEntry(parent: i32, name: &String) -> Result<(), IOError> {
-    if unsafe { unlinkat(parent, name.Data(), 0) } == 0 { return Ok(()); }
+unsafe fn RemoveEntry(parent: i32, name: *i8) -> Result<(), IOError> {
+    if unsafe { unlinkat(parent, name, 0) } == 0 { return Ok(()); }
     let code = LastErrorCode();
     if code != EISDIR && code != EPERM { return Err(ErrorFromCode(code)); }
-    let descriptor = unsafe { openat(parent, name.Data(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) };
+    let descriptor = unsafe { openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) };
     if descriptor < 0 { return Err(ErrorFromCode(code)); }
     let folder = unsafe { fdopendir(descriptor) };
 
@@ -855,13 +922,13 @@ fn RemoveEntry(parent: i32, name: &String) -> Result<(), IOError> {
     let mut result: Result<(), IOError> = Ok(());
 
     for entry in FolderNames(folder) {
-        result = RemoveEntry(descriptor, entry);
+        result = unsafe { RemoveEntry(descriptor, entry.Data()) };
         if result.IsErr() { break; }
     }
 
     unsafe { closedir(folder); }
     result?;
-    PosixResult(unsafe { unlinkat(parent, name.Data(), AT_REMOVEDIR) })
+    PosixResult(unsafe { unlinkat(parent, name, AT_REMOVEDIR) })
 }
 
 fn NativeAbsolutePath(path: &Path) -> Result<Path, IOError> {
@@ -870,30 +937,30 @@ fn NativeAbsolutePath(path: &Path) -> Result<Path, IOError> {
     Ok(Path(unsafe { FromC(&buffer[0]) }))
 }
 
-pub fn ExecutablePath() -> Result<Path, IOError> {
-    let mut buffer: [i8; PATH_MAX] = undefined;
-#[if DARWIN]
-    let mut size = PATH_MAX as u32;
-    if unsafe { _NSGetExecutablePath(&mut buffer[0], &mut size) != 0 } { return Err(IOError::InvalidInput); }
-    NativeAbsolutePath(&Path(unsafe { FromC(&buffer[0]) }))
-#[else]
-    let length = unsafe { readlink("/proc/self/exe", &mut buffer[0], PATH_MAX) };
-    if length < 0 { return Err(LastError()); }
-    if length as usize >= PATH_MAX { return Err(IOError::InvalidInput); }
-    Ok(Path(buffer[0..length as usize] as &str))
-#[endif]
-}
-
-pub fn TemporaryPath() -> Result<Path, IOError> {
-    let folder = unsafe { getenv("TMPDIR") };
-    if folder == null { return Ok(Path("/tmp")); }
-    Ok(Path(unsafe { FromC(folder) }))
-}
-
 fn NativeTemporaryFolder(prefix: &str) -> Result<Path, IOError> {
     let mut pattern = TemporaryPath()?.Join(prefix + "-XXXXXX").ToString();
     if unsafe { mkdtemp(pattern.Data()) } == null { return Err(LastError()); }
     Ok(Path(&pattern))
+}
+#[endif]
+
+#[if !WINDOWS]
+unsafe fn ChildName(folder: *i8, name: *i8) -> Vector<i8> {
+    let mut result = Vector<i8>();
+
+    for part in [folder, name] {
+        let mut i: usize = 0;
+
+        while unsafe { part[i] } != 0 {
+            result.PushBack(unsafe { part[i] });
+            i += 1;
+        }
+
+        if part == folder && i != 0 && result[i - 1] != b'/' as i8 { result.PushBack(b'/' as i8); }
+    }
+
+    result.PushBack(0);
+    result
 }
 #[endif]
 
@@ -941,21 +1008,15 @@ pub fn RemoveFolder(path: &str) -> Result<(), IOError> {
 }
 
 pub fn RemoveTree(path: &str) -> Result<(), IOError> {
-#[if !WINDOWS && !TRIGLAV]
+#[if WINDOWS]
+    let Some(wide) = ToWide(path) else { return Err(IOError::InvalidInput); };
+    RemoveWide(&VerbatimPath(&wide)?)
+#[elif TRIGLAV]
     if path.Contains('\0') { return Err(IOError::InvalidInput); }
-    RemoveEntry(AT_FDCWD, &path.ToString())
+    unsafe { RemoveEntry(path.ToString().Data()) }
 #[else]
-    match RemoveFolder(path) {
-        Err(IOError::NotEmpty) => {
-            for entry in ListFolder(path)? {
-                RemoveTree(Path(path).Join(&entry.name))?;
-            }
-
-            RemoveFolder(path)
-        },
-        Err(IOError::NotFolder) => RemoveFile(path),
-        result => result
-    }
+    if path.Contains('\0') { return Err(IOError::InvalidInput); }
+    unsafe { RemoveEntry(AT_FDCWD, path.ToString().Data()) }
 #[endif]
 }
 
@@ -1397,7 +1458,7 @@ pub class File {
 
     pub fn ReadText(path: &str) -> Result<String, IOError> {
         let bytes = File::ReadBytes(path)?;
-        Ok(String::FromBytes(bytes.AsSlice()))
+        String::FromBytes(bytes.AsSlice()).OkOr(IOError::InvalidText)
     }
 
     pub fn WriteBytes(path: &str, bytes: &[u8]) -> Result<(), IOError> {

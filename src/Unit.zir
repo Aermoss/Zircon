@@ -1,0 +1,248 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::file::{AbsolutePath, File, IOError};
+use std::map::Map;
+use std::path::Path;
+use std::set::Set;
+use src::AST::{ASTDeclaration, ASTUseDeclaration};
+use src::Logger::{Log, Logger};
+use src::Parser::Parser;
+use src::Preprocessor::Preprocessor;
+use src::Source::{PathKey, SourceSpan, Sources};
+use src::Token::Token;
+
+pub class Unit {
+    pub files = Vector<u32>(),
+    pub declarations = Vector<&ASTDeclaration>(),
+    pub deprecated = Vector<SourceSpan>(),
+    pub uses = Vector<&mut ASTUseDeclaration>(),
+    pub includes = Vector<(String, SourceSpan)>(),
+    pub dependencies = Vector<String>(),
+    pub tokens = Vector<Token>();
+
+    pub fn Scan(&mut this, source: &String, file: &String, include_paths: &Vector<String>, defines: &Set<String>, texts: Option<&Map<String, String>>) {
+        let mut preprocessor = Preprocessor();
+        preprocessor.texts = texts;
+        preprocessor.include_paths = include_paths.Copy();
+        preprocessor.defines = defines.Copy();
+        this.files.PushBack(Sources().Count());
+        this.tokens = preprocessor.Process(source, file);
+        (this.includes, this.dependencies) = (preprocessor.includes.Copy(), preprocessor.dependencies.Copy());
+
+        for token in this.tokens {
+            if this.files.Back().Unwrap() != token.span.file && !this.files.Contains(&token.span.file) { this.files.PushBack(token.span.file); }
+        }
+    }
+
+    pub fn Build(&mut this, parser: &mut Parser) {
+        let ast = parser.Parse(&this.tokens).Unwrap();
+        (this.declarations, this.deprecated, this.uses) = (ast.declarations.Copy(), ast.deprecated.Copy(), parser.uses.Copy());
+    }
+
+    pub fn Parse(&mut this, parser: &mut Parser, source: &String, file: &String, include_paths: &Vector<String>, defines: &Set<String>, texts: Option<&Map<String, String>>) {
+        this.Scan(source, file, include_paths, defines, texts);
+        this.Build(parser);
+    }
+}
+
+class StoredUnit {
+    pub unit = Unit(),
+    pub logs = Vector<Log>(),
+    pub text: String,
+    parser = Parser(),
+    start: u32,
+    end: u32;
+
+    StoredUnit(&mut this, source: &String, file: &String, include_paths: &Vector<String>, defines: &Set<String>, texts: &Map<String, String>) {
+        let logger = Logger::Get();
+        logger.logs.Swap(&mut this.logs);
+        this.parser.editing = true;
+        (this.text, this.start) = (source.Copy(), Sources().Count());
+        this.unit.Parse(&mut this.parser, source, file, include_paths, defines, Some(texts));
+        logger.logs.Swap(&mut this.logs);
+        this.unit.tokens = Vector<Token>();
+        this.end = Sources().Count();
+    }
+
+    ~StoredUnit(&mut this) {
+        Sources().Release(this.start, this.end);
+    }
+}
+
+pub class FocusedUnit {
+    pub unit = Unit(),
+    pub path: String,
+    pub key: String,
+    pub text: String,
+    pub file: u32,
+    pub parser = Parser(),
+    start: u32,
+    end: u32;
+
+    FocusedUnit(&mut this, store: &UnitStore, path: &String, text: &String, include_paths: &Vector<String>, defines: &Set<String>) {
+        let key = KeyOf(path);
+        (this.path, this.text, this.start, this.file, this.parser.editing) = (store.OwnerOf(path, &key), text.Copy(), Sources().Count(), Sources().Count(), true);
+        this.key = KeyOf(&this.path);
+
+        if this.key == key {
+            this.unit.Scan(text, path, include_paths, defines, Some(store.texts));
+        } else {
+            let mut texts = store.texts.Copy();
+            texts[key.Copy()] = text.Copy();
+            this.unit.Scan(&texts.Lookup(&this.key).UnwrapOr(File::ReadText(&this.path).UnwrapOr(String())), &this.path, include_paths, defines, Some(&texts));
+        }
+
+        this.end = Sources().Count();
+
+        for i in this.start..this.end {
+            if KeyOf(&Sources().File(i).Unwrap().path) == key { this.file = i; }
+        }
+    }
+
+    ~FocusedUnit(&mut this) {
+        Sources().Release(this.start, this.end);
+    }
+
+    pub fn Build(&mut this, cursor: SourceSpan) {
+        this.parser.cursor = cursor;
+        this.unit.Build(&mut this.parser);
+    }
+}
+
+pub fn KeyOf(path: &String) -> String {
+    PathKey(AbsolutePath(path).UnwrapOr(Path(path)))
+}
+
+pub class UnitStore {
+    units = Map<String, Unique<StoredUnit>>(),
+    pub texts: &Map<String, String>,
+    base: Option<&mut UnitStore> = None,
+    changed = Set<String>(),
+    pub focused: Option<&mut FocusedUnit> = None,
+    pub parser = Parser(),
+    pub found = Map<String, String>();
+
+    UnitStore(&mut this, texts: &Map<String, String>) {
+        this.texts = texts;
+    }
+
+    UnitStore(&mut this, base: &mut UnitStore, texts: &Map<String, String>, changed: Set<String>) {
+        (this.texts, this.base, this.changed, this.found) = (texts, Some(base), changed, base.found.Copy());
+    }
+
+    fn Shared(&this, key: &String) -> Option<&mut StoredUnit> {
+        if this.changed.Contains(key) { return None; }
+        let stored = &mut **this.base?.units.Get(key)?;
+        for dependency in stored.unit.dependencies { if this.changed.Contains(dependency) { return None; } }
+        Some(stored)
+    }
+
+    pub fn Open(&mut this, file: &String, include_paths: &Vector<String>, defines: &Set<String>) -> Result<&mut Unit, IOError> {
+        let key = PathKey(AbsolutePath(file)?);
+        if let Some(focused) = this.focused { if focused.key == key { return Ok(&mut focused.unit); } }
+
+        if let Some(stored) = this.Shared(&key) {
+            for log in stored.logs { Logger::Add(log.Copy()); }
+            return Ok(&mut stored.unit);
+        }
+
+        if !this.units.Contains(&key) {
+            let source = if let Some(text) = this.texts.Get(&key) { text.Copy() } else { File::ReadText(file)? };
+            this.units[key.Copy()] = Unique<StoredUnit>(&source, file, include_paths, defines, this.texts);
+        }
+
+        let stored = &mut *this.units[&key];
+        for log in stored.logs { Logger::Add(log.Copy()); }
+        Ok(&mut stored.unit)
+    }
+
+    pub fn Paths(&this) -> Vector<String> {
+        let mut paths = Vector<String>();
+
+        for (_, stored) in this.units {
+            if stored.unit.files.Empty() { continue; }
+            paths.PushBack(Sources().File(stored.unit.files[0]).Unwrap().path.Copy());
+        }
+
+        paths
+    }
+
+    pub fn Imported(&this) -> Set<String> {
+        let mut result = Set<String>();
+
+        for (_, stored) in this.units {
+            for _use in stored.unit.uses {
+                for item in _use.items { if item.path.Length() > 1 { result.Insert(item.path[0].Copy()); } }
+            }
+        }
+
+        result
+    }
+
+    pub fn OwnerOf(&this, path: &String, key: &String) -> String {
+        for (name, stored) in this.units {
+            if name != key && !stored.unit.files.Empty() && stored.unit.dependencies.Contains(key) { return Sources().File(stored.unit.files[0]).Unwrap().path.Copy(); }
+        }
+
+        path.Copy()
+    }
+
+    pub fn Get(&this, key: &String) -> Option<&Unit> {
+        Some(&this.units.Get(key)?.unit)
+    }
+
+    pub fn Holding(&this, file: u32) -> Option<&Unit> {
+        for (_, stored) in this.units { if stored.unit.files.Contains(&file) { return Some(&stored.unit); } }
+        None
+    }
+
+    pub fn Holds(&this, key: &String, text: &String) -> bool {
+        let Some(stored) = this.units.Get(key) else { return false; };
+        stored.text == text
+    }
+
+    pub fn Keys(&this) -> Set<String> {
+        let mut keys = Set<String>();
+        for (key, _) in this.units { keys.Insert(key.Copy()); }
+        keys
+    }
+
+    pub fn Drop(&mut this, key: &String) {
+        this.units.Remove(key);
+    }
+
+    pub fn Remove(&mut this, key: &String) {
+        let mut stale = Vector<String>();
+
+        for (name, stored) in this.units {
+            if name == key || stored.unit.dependencies.Contains(key) { stale.PushBack(name.Copy()); }
+        }
+
+        for name in stale { this.units.Remove(name); }
+    }
+
+    pub fn ForgetPaths(&mut this) {
+        let mut stale = Vector<String>();
+
+        for (name, stored) in this.units {
+            if !stored.unit.dependencies.Empty() { stale.PushBack(name.Copy()); }
+        }
+
+        for name in stale { this.units.Remove(name); }
+        this.found.Clear();
+    }
+}

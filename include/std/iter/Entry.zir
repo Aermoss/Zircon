@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+use std::panic::Panic;
+
 pub protocol Iterator {
     type Item;
 
@@ -94,9 +96,101 @@ pub protocol Iterator {
             best = Some(if current < item { item } else { current });
         }
     }
+
+    fn Count(&mut this) -> usize {
+        let mut count: usize = 0;
+        while this.Next().IsSome() { count += 1; }
+        count
+    }
+
+    fn Last(&mut this) -> Option<This::Item> {
+        let mut last = this.Next()?;
+
+        loop {
+            let Some(item) = this.Next() else { return Some(last); };
+            last = item;
+        }
+    }
+
+    fn Nth(&mut this, index: usize) -> Option<This::Item> {
+        for _ in 0..index { this.Next()?; }
+        this.Next()
+    }
+
+    fn ForEach<F: fn(This::Item)>(&mut this, action: F) {
+        loop {
+            let Some(item) = this.Next() else { return; };
+            action(item);
+        }
+    }
+
+    fn Collect(&mut this) -> Vector<This::Item> {
+        let mut items = Vector<This::Item>();
+
+        loop {
+            let Some(item) = this.Next() else { return items; };
+            items.PushBack(item);
+        }
+    }
+
+    fn Sum(&mut this) -> This::Item::Summed where This::Item: Summable {
+        let mut total = This::Item::SumStart();
+
+        loop {
+            let Some(item) = this.Next() else { return total; };
+            total = item.SumWith(total);
+        }
+    }
+
+    fn Join(&mut this, separator: &str) -> String where This::Item: Display {
+        let mut result = String();
+        let Some(first) = this.Next() else { return result; };
+        result += first.ToString();
+
+        loop {
+            let Some(item) = this.Next() else { return result; };
+            result += separator;
+            result += item.ToString();
+        }
+    }
+
+    fn Enumerate(this) -> EnumeratedIterator<This> {
+        EnumeratedIterator<This>(this)
+    }
+
+    fn Zip<I: Iterator>(this, other: I) -> ZippedIterator<This, I> {
+        ZippedIterator<This, I>(this, other)
+    }
+
+    fn Chain(this, other: This) -> ChainedIterator<This> {
+        ChainedIterator<This>(this, other)
+    }
+
+    fn Take(this, count: usize) -> LimitedIterator<This> {
+        LimitedIterator<This>(this, count)
+    }
+
+    fn Skip(this, count: usize) -> SkippedIterator<This> {
+        SkippedIterator<This>(this, count)
+    }
+
+    @track_caller
+    fn StepBy(this, step: usize) -> SteppedIterator<This> {
+        if step == 0 { Panic("The step of 'StepBy' cannot be zero."); }
+        SteppedIterator<This>(this, step)
+    }
+
+    fn TakeWhile<F: fn(&This::Item) -> bool>(this, predicate: F) -> LeadingIterator<This, F> {
+        LeadingIterator<This, F>(this, predicate)
+    }
+
+    fn SkipWhile<F: fn(&This::Item) -> bool>(this, predicate: F) -> TrailingIterator<This, F> {
+        TrailingIterator<This, F>(this, predicate)
+    }
 }
 
-pub class MappedIterator<I: Iterator, U, F: fn(I::Item) -> U>: Iterator {
+pub class MappedIterator<
+I: Iterator, U, F: fn(I::Item) -> U>: Iterator {
     source: I,
     transform: F;
 
@@ -128,3 +222,333 @@ pub class FilteredIterator<I: Iterator, F: fn(&I::Item) -> bool>: Iterator {
         }
     }
 }
+
+pub class EnumeratedIterator<I: Iterator>: Iterator {
+    source: I,
+    index: usize = 0;
+
+    type Item = (usize, I::Item);
+
+    EnumeratedIterator(&mut this, source: I) {
+        this.source = source;
+    }
+
+    pub fn Next(&mut this) -> Option<(usize, I::Item)> {
+        let item = this.source.Next()?;
+        this.index += 1;
+        Some((this.index - 1, item))
+    }
+}
+
+pub class ZippedIterator<A: Iterator, B: Iterator>: Iterator {
+    first: A,
+    second: B;
+
+    type Item = (A::Item, B::Item);
+
+    ZippedIterator(&mut this, first: A, second: B) {
+        (this.first, this.second) = (first, second);
+    }
+
+    pub fn Next(&mut this) -> Option<(A::Item, B::Item)> {
+        let first = this.first.Next()?;
+        let second = this.second.Next()?;
+        Some((first, second))
+    }
+}
+
+pub class ChainedIterator<I: Iterator>: Iterator {
+    first: I,
+    second: I,
+    finished = false;
+
+    type Item = I::Item;
+
+    ChainedIterator(&mut this, first: I, second: I) {
+        (this.first, this.second) = (first, second);
+    }
+
+    pub fn Next(&mut this) -> Option<I::Item> {
+        if !this.finished {
+            if let Some(item) = this.first.Next() { return Some(item); }
+            this.finished = true;
+        }
+
+        this.second.Next()
+    }
+}
+
+pub class LimitedIterator<I: Iterator>: Iterator {
+    source: I,
+    remaining: usize;
+
+    type Item = I::Item;
+
+    LimitedIterator(&mut this, source: I, count: usize) {
+        (this.source, this.remaining) = (source, count);
+    }
+
+    pub fn Next(&mut this) -> Option<I::Item> {
+        if this.remaining == 0 { return None; }
+        this.remaining -= 1;
+        this.source.Next()
+    }
+}
+
+pub class SkippedIterator<I: Iterator>: Iterator {
+    source: I,
+    pending: usize;
+
+    type Item = I::Item;
+
+    SkippedIterator(&mut this, source: I, count: usize) {
+        (this.source, this.pending) = (source, count);
+    }
+
+    pub fn Next(&mut this) -> Option<I::Item> {
+        while this.pending != 0 {
+            this.pending -= 1;
+            this.source.Next()?;
+        }
+
+        this.source.Next()
+    }
+}
+
+pub class SteppedIterator<I: Iterator>: Iterator {
+    source: I,
+    step: usize,
+    started = false;
+
+    type Item = I::Item;
+
+    SteppedIterator(&mut this, source: I, step: usize) {
+        (this.source, this.step) = (source, step);
+    }
+
+    pub fn Next(&mut this) -> Option<I::Item> {
+        if this.started { return this.source.Nth(this.step - 1); }
+        this.started = true;
+        this.source.Next()
+    }
+}
+
+pub class LeadingIterator<I: Iterator, F: fn(&I::Item) -> bool>: Iterator {
+    source: I,
+    predicate: F,
+    finished = false;
+
+    type Item = I::Item;
+
+    LeadingIterator(&mut this, source: I, predicate: F) {
+        (this.source, this.predicate) = (source, predicate);
+    }
+
+    pub fn Next(&mut this) -> Option<I::Item> {
+        if this.finished { return None; }
+        let item = this.source.Next()?;
+        if this.predicate(&item) { return Some(item); }
+        this.finished = true;
+        None
+    }
+}
+
+pub class TrailingIterator<I: Iterator, F: fn(&I::Item) -> bool>: Iterator {
+    source: I,
+    predicate: F,
+    started = false;
+
+    type Item = I::Item;
+
+    TrailingIterator(&mut this, source: I, predicate: F) {
+        (this.source, this.predicate) = (source, predicate);
+    }
+
+    pub fn Next(&mut this) -> Option<I::Item> {
+        loop {
+            let item = this.source.Next()?;
+
+            if this.started || !this.predicate(&item) {
+                this.started = true;
+                return Some(item);
+            }
+        }
+    }
+}
+
+pub protocol Summable {
+    type Summed;
+
+    fn SumStart() -> This::Summed;
+    fn SumWith(this, total: This::Summed) -> This::Summed;
+}
+
+extend u8: Summable {
+    type Summed = u8;
+
+    pub fn SumStart() -> u8 { 0 }
+    pub fn SumWith(this, total: u8) -> u8 { total + this }
+}
+
+extend &u8: Summable {
+    type Summed = u8;
+
+    pub fn SumStart() -> u8 { 0 }
+    pub fn SumWith(this, total: u8) -> u8 { total + *this }
+}
+
+extend u16: Summable {
+    type Summed = u16;
+
+    pub fn SumStart() -> u16 { 0 }
+    pub fn SumWith(this, total: u16) -> u16 { total + this }
+}
+
+extend &u16: Summable {
+    type Summed = u16;
+
+    pub fn SumStart() -> u16 { 0 }
+    pub fn SumWith(this, total: u16) -> u16 { total + *this }
+}
+
+extend u32: Summable {
+    type Summed = u32;
+
+    pub fn SumStart() -> u32 { 0 }
+    pub fn SumWith(this, total: u32) -> u32 { total + this }
+}
+
+extend &u32: Summable {
+    type Summed = u32;
+
+    pub fn SumStart() -> u32 { 0 }
+    pub fn SumWith(this, total: u32) -> u32 { total + *this }
+}
+
+extend usize: Summable {
+    type Summed = usize;
+
+    pub fn SumStart() -> usize { 0 }
+    pub fn SumWith(this, total: usize) -> usize { total + this }
+}
+
+extend &usize: Summable {
+    type Summed = usize;
+
+    pub fn SumStart() -> usize { 0 }
+    pub fn SumWith(this, total: usize) -> usize { total + *this }
+}
+
+extend i8: Summable {
+    type Summed = i8;
+
+    pub fn SumStart() -> i8 { 0 }
+    pub fn SumWith(this, total: i8) -> i8 { total + this }
+}
+
+extend &i8: Summable {
+    type Summed = i8;
+
+    pub fn SumStart() -> i8 { 0 }
+    pub fn SumWith(this, total: i8) -> i8 { total + *this }
+}
+
+extend i16: Summable {
+    type Summed = i16;
+
+    pub fn SumStart() -> i16 { 0 }
+    pub fn SumWith(this, total: i16) -> i16 { total + this }
+}
+
+extend &i16: Summable {
+    type Summed = i16;
+
+    pub fn SumStart() -> i16 { 0 }
+    pub fn SumWith(this, total: i16) -> i16 { total + *this }
+}
+
+extend i32: Summable {
+    type Summed = i32;
+
+    pub fn SumStart() -> i32 { 0 }
+    pub fn SumWith(this, total: i32) -> i32 { total + this }
+}
+
+extend &i32: Summable {
+    type Summed = i32;
+
+    pub fn SumStart() -> i32 { 0 }
+    pub fn SumWith(this, total: i32) -> i32 { total + *this }
+}
+
+extend isize: Summable {
+    type Summed = isize;
+
+    pub fn SumStart() -> isize { 0 }
+    pub fn SumWith(this, total: isize) -> isize { total + this }
+}
+
+extend &isize: Summable {
+    type Summed = isize;
+
+    pub fn SumStart() -> isize { 0 }
+    pub fn SumWith(this, total: isize) -> isize { total + *this }
+}
+
+#[if !SVAROG]
+extend u64: Summable {
+    type Summed = u64;
+
+    pub fn SumStart() -> u64 { 0 }
+    pub fn SumWith(this, total: u64) -> u64 { total + this }
+}
+
+extend &u64: Summable {
+    type Summed = u64;
+
+    pub fn SumStart() -> u64 { 0 }
+    pub fn SumWith(this, total: u64) -> u64 { total + *this }
+}
+
+extend i64: Summable {
+    type Summed = i64;
+
+    pub fn SumStart() -> i64 { 0 }
+    pub fn SumWith(this, total: i64) -> i64 { total + this }
+}
+
+extend &i64: Summable {
+    type Summed = i64;
+
+    pub fn SumStart() -> i64 { 0 }
+    pub fn SumWith(this, total: i64) -> i64 { total + *this }
+}
+
+extend f32: Summable {
+    type Summed = f32;
+
+    pub fn SumStart() -> f32 { 0.0 }
+    pub fn SumWith(this, total: f32) -> f32 { total + this }
+}
+
+extend &f32: Summable {
+    type Summed = f32;
+
+    pub fn SumStart() -> f32 { 0.0 }
+    pub fn SumWith(this, total: f32) -> f32 { total + *this }
+}
+
+extend f64: Summable {
+    type Summed = f64;
+
+    pub fn SumStart() -> f64 { 0.0 }
+    pub fn SumWith(this, total: f64) -> f64 { total + this }
+}
+
+extend &f64: Summable {
+    type Summed = f64;
+
+    pub fn SumStart() -> f64 { 0.0 }
+    pub fn SumWith(this, total: f64) -> f64 { total + *this }
+}
+#[endif]

@@ -22,7 +22,11 @@ pub type HostUnsigned = u64;
 pub type HostSigned = i64;
 #[endif]
 
+pub type va_list = *mut void;
+
 #[if WINDOWS]
+const WIDE_CAPACITY: usize = 260;
+
 fn DecodeSequence(bytes: &[u8]) -> Option<(u32, usize)> {
     let first = bytes[0] as u32;
     if first < 0x80 { return Some((first, 1)); }
@@ -74,16 +78,27 @@ pub fn FromWide(units: &[u16]) -> String {
             i += 1;
         }
 
-        if let Some(character) = char::FromCodePoint(value) {
-            result += character;
-        } else {
-            result.PushByte((0xE0 | (value >> 12)) as u8);
-            result.PushByte((0x80 | ((value >> 6) & 0x3F)) as u8);
-            result.PushByte((0x80 | (value & 0x3F)) as u8);
-        }
+        result += char::FromCodePoint(value).UnwrapOr('\u{FFFD}');
     }
 
     result
+}
+
+pub fn ReadWide<F: fn(*mut u16, u32) -> u32>(read: F) -> Option<Vector<u16>> {
+    let mut buffer = Vector<u16>();
+    buffer.Resize(WIDE_CAPACITY);
+
+    loop {
+        let length = read(buffer.Data(), buffer.Length() as u32) as usize;
+        if length == 0 { return None; }
+
+        if length < buffer.Length() {
+            buffer.Truncate(length);
+            return Some(buffer);
+        }
+
+        buffer.Resize(buffer.Length() * 2);
+    }
 }
 
 pub unsafe fn FromWideText(text: *u16) -> String {

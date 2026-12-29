@@ -36,7 +36,8 @@ pub enum ASTNodeKind: i32 {
 
 pub class ASTNode {
     pub kind: ASTNodeKind,
-    pub span: SourceSpan;
+    pub span: SourceSpan,
+    pub broken = false;
 
     ASTNode(&mut this, kind: ASTNodeKind, span: SourceSpan) {
         (this.kind, this.span) = (kind, span);
@@ -46,17 +47,26 @@ pub class ASTNode {
 }
 
 pub class ASTPathSegment {
+    pub span = SourceSpan { file: 0, start: 0, end: 0 },
     pub name: String,
     pub types = Vector<&ASTType>();
 
     ASTPathSegment(&mut this, name: String) {
         this.name = name;
     }
+
+    ASTPathSegment(&mut this, name: String, span: SourceSpan) {
+        (this.name, this.span) = (name, span);
+    }
 }
 
 pub class ASTPath: ASTNode {
     pub segments = Vector<ASTPathSegment>(),
     pub absolute: bool;
+
+    pub fn IsUnfinished(&this) -> bool {
+        this.segments.Empty() || this.segments.Back().Unwrap().name.Empty()
+    }
 
     ASTPath(&mut this, absolute: bool, span: SourceSpan): ASTNode(ASTNodeKind::Path, span) {
         this.absolute = absolute;
@@ -502,14 +512,14 @@ pub class ASTStringLiteral: ASTLiteral {
 }
 
 pub class ASTByteStringLiteral: ASTLiteral {
-    pub value: String;
+    pub value: Vector<u8>;
 
-    ASTByteStringLiteral(&mut this, value: String, span: SourceSpan): ASTLiteral(ASTLiteralKind::ByteString, span) {
+    ASTByteStringLiteral(&mut this, value: Vector<u8>, span: SourceSpan): ASTLiteral(ASTLiteralKind::ByteString, span) {
         this.value = value;
     }
 
     pub override fn ToString(&this) -> String {
-        "b\"" + this.value.Escape() + '"'
+        "b\"" + this.value.AsSlice().EscapeAscii() + '"'
     }
 }
 
@@ -553,6 +563,7 @@ pub class ASTTupleLiteral: ASTLiteral {
 }
 
 pub class ASTStructureLiteral: ASTLiteral {
+    pub spans = Vector<SourceSpan>(),
     pub target: &ASTExpression,
     pub fields = Map<String, &ASTExpression>(),
     pub order = Vector<String>(),
@@ -1116,10 +1127,13 @@ pub enum ASTDeclarationKind: u8 {
 pub class ASTDeclaration: ASTNode {
     pub kind: ASTDeclarationKind,
     pub exported = false,
+    pub name_span: SourceSpan,
+    pub extent: SourceSpan,
+    pub type_spans = Vector<(String, SourceSpan)>(),
     pub deprecated: Option<String> = None;
 
     ASTDeclaration(&mut this, kind: ASTDeclarationKind, span: SourceSpan): ASTNode(ASTNodeKind::Declaration, span) {
-        this.kind = kind;
+        (this.kind, this.name_span, this.extent) = (kind, span, span);
     }
 }
 
@@ -1157,6 +1171,7 @@ pub class ASTFunctionDeclaration: ASTDeclaration {
     pub instance_kind = ::ASTInstanceKind::None,
     pub parameters = Vector<&ASTParameterDeclaration>(),
     pub pack_name = String(),
+    pub pack_span = SourceSpan { file: 0, start: 0, end: 0 },
     pub var_arg = false,
     pub _async = false,
     pub _virtual: bool,
@@ -1168,6 +1183,7 @@ pub class ASTFunctionDeclaration: ASTDeclaration {
     pub types = Vector<String>(),
     pub bounds = Vector<Vector<&ASTType>>(),
     pub where_clauses = Vector<(&ASTType, Vector<&ASTType>)>(),
+    pub subjects = Vector<&ASTType>(),
     pub generic = false,
     pub constructor = false;
 
@@ -1248,6 +1264,7 @@ pub class ASTEnumerationDeclaration: ASTDeclaration {
 }
 
 pub class ASTVariantField {
+    pub span = SourceSpan { file: 0, start: 0, end: 0 },
     pub name = String(),
     pub _type: &ASTType;
 
@@ -1352,8 +1369,11 @@ pub class ASTUseItem {
     pub module: Option<&mut Module> = None,
     pub owner: Option<&mut Module> = None,
     pub rest = Vector<String>(),
+    pub spans = Vector<SourceSpan>(),
+    pub alias_span = SourceSpan { file: 0, start: 0, end: 0 },
     pub span: SourceSpan,
-    pub parent: SourceSpan;
+    pub parent: SourceSpan,
+    pub broken = false;
 
     ASTUseItem(&mut this, path: Vector<String>, alias: String, glob: bool, span: SourceSpan, parent: SourceSpan) {
         (this.path, this.alias, this.glob, this.span, this.parent) = (path, alias, glob, span, parent);

@@ -1,0 +1,91 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::ptr::SameObject;
+use src::AST::*;
+use src::Source::SourceSpan;
+
+pub class Focus {
+    start: SourceSpan,
+    end: u32 = u32::MAX,
+    pub declaration: Option<&ASTDeclaration> = None,
+    pub function: Option<&ASTFunctionDeclaration> = None;
+
+    Focus(&mut this, declarations: &Vector<&ASTDeclaration>, cursor: SourceSpan) {
+        let mut chosen: Option<&ASTDeclaration> = None;
+        this.start = cursor;
+
+        for declaration in declarations {
+            if declaration.span.file != cursor.file || declaration.span.start > cursor.start { continue; }
+            if chosen.IsNone() || declaration.span.start > chosen.Unwrap().span.start { chosen = Some(declaration); }
+        }
+
+        let Some(chosen) = chosen else { return; };
+        (this.start, this.declaration) = (chosen.span, Some(chosen));
+
+        for declaration in declarations {
+            if declaration.span.file == cursor.file && declaration.span.start > cursor.start && declaration.span.start < this.end { this.end = declaration.span.start; }
+        }
+
+        this.function = Focus::FunctionAt(chosen, cursor);
+    }
+
+    fn Holding(functions: &Vector<&ASTFunctionDeclaration>, cursor: SourceSpan) -> Option<&ASTFunctionDeclaration> {
+        for function in functions {
+            if let Some(found) = Focus::FunctionAt(function, cursor) { return Some(found); }
+        }
+
+        None
+    }
+
+    fn FunctionAt(declaration: &ASTDeclaration, cursor: SourceSpan) -> Option<&ASTFunctionDeclaration> {
+        match declaration.kind {
+            ASTDeclarationKind::Function => {
+                let function = declaration as &ASTFunctionDeclaration;
+                let body = function.body?;
+                if function.name_span.start <= cursor.start && cursor.start <= body.span.end { Some(function) } else { None }
+            },
+            ASTDeclarationKind::Class => {
+                let _class = declaration as &ASTClassDeclaration;
+                let found = Focus::Holding(&_class.methods, cursor);
+                if found.IsSome() { return found; }
+                if let Some(destructor) = _class.destructor { if let Some(found) = Focus::FunctionAt(destructor, cursor) { return Some(found); } }
+                Focus::Holding(&_class.constructors, cursor)
+            },
+            ASTDeclarationKind::Structure => Focus::Holding(&(declaration as &ASTStructureDeclaration).methods, cursor),
+            ASTDeclarationKind::Variant => Focus::Holding(&(declaration as &ASTVariantDeclaration).methods, cursor),
+            ASTDeclarationKind::Enumeration => Focus::Holding(&(declaration as &ASTEnumerationDeclaration).methods, cursor),
+            ASTDeclarationKind::Extend => Focus::Holding(&(declaration as &ASTExtendDeclaration).methods, cursor),
+            ASTDeclarationKind::Protocol => Focus::Holding(&(declaration as &ASTProtocolDeclaration).methods, cursor),
+            ASTDeclarationKind::Extern => {
+                for nested in (declaration as &ASTExternDeclaration).declarations {
+                    if let Some(found) = Focus::FunctionAt(nested, cursor) { return Some(found); }
+                }
+
+                None
+            },
+            _ => None
+        }
+    }
+
+    pub fn Holds(&this, node: &ASTNode) -> bool {
+        node.span.file == this.start.file && node.span.start >= this.start.start && node.span.start < this.end
+    }
+
+    pub fn Skips(&this, function: &ASTFunctionDeclaration) -> bool {
+        if let Some(own) = this.function { !SameObject(own, function) } else { !this.Holds(function) }
+    }
+}

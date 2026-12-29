@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use std::io::WriteLine;
+use std::io::{WriteErrorLine, WriteLine};
 use std::proc::Exit;
 use std::sys::HostUnsigned;
 use src::AST::ASTNode;
@@ -112,7 +112,7 @@ fn StackDump() {
             }
         }
 
-        WriteLine(&line);
+        Logger::Get().Print(&line);
     }
 #[endif]
 }
@@ -121,16 +121,36 @@ pub enum LogSeverity: i32 {
     Info, Warning, Error, Fatal
 }
 
-class Log {
-    pub file = String(),
-    pub start: (u32, u32) = (0, 0),
-    pub end: (u32, u32) = (0, 0),
-    pub message = String(),
-    pub severity = LogSeverity::Info
+pub class Log {
+    pub place: String,
+    pub span: Option<SourceSpan>,
+    pub message: String,
+    pub severity: LogSeverity;
+
+    Log(&mut this, place: String, span: Option<SourceSpan>, message: &str, severity: LogSeverity) {
+        (this.place, this.span, this.message, this.severity) = (place, span, message.ToString(), severity);
+    }
+
+    pub fn IsSame(&this, other: &Log) -> bool {
+        this.severity == other.severity && this.place == other.place && this.message == other.message
+    }
+
+    pub fn ToString(&this) -> String {
+        let label = match this.severity {
+            LogSeverity::Info => "\x1b[36mInfo:",
+            LogSeverity::Warning => "\x1b[35mWarning:",
+            LogSeverity::Error => "\x1b[31mError:",
+            LogSeverity::Fatal => "\x1b[31mFatal Error:"
+        };
+
+        this.place + ": " + label + "\x1b[0m " + this.message
+    }
 }
 
 pub class Logger {
     pub logs = Vector<Log>(),
+    pub quiet = false,
+    pub silent = false,
     has_error = false,
     pub errors: u32 = 0,
     executable: String;
@@ -144,63 +164,41 @@ pub class Logger {
         unsafe { logger = null; }
     }
 
-    pub fn Log(file: &str, start_row: u32, start_column: u32, end_row: u32, end_column: u32, message: &str, severity: LogSeverity) {
-        let mut log = Log();
-        log.start = (start_row, start_column);
-        log.end = (end_row, end_column);
-        (log.file, log.severity) = (file.ToString(), severity);
-        log.message += file;
-        log.message += ":";
+    pub fn Add(log: Log) -> bool {
+        let current = Logger::Get();
+        if !current.silent && (log.severity == LogSeverity::Error || log.severity == LogSeverity::Fatal) { current.has_error = true; }
+        if current.logs.Iter().Any(|existing| existing.IsSame(&log)) { return false; }
+        if log.severity == LogSeverity::Error { current.errors += 1; }
+        current.logs.PushBack(log);
+        true
+    }
 
-        if start_row != -1i32 as u32 {
-            log.message += String::FromInteger(start_row as HostUnsigned);
-            log.message += ":";
-        }
-
-        if start_column != -1i32 as u32 {
-            log.message += String::FromInteger(start_column as HostUnsigned);
-            log.message += ":";
-        }
-
-        match severity {
-            LogSeverity::Info => {
-                log.message += " \x1b[36mInfo:\x1b[0m ";
-            },
-            LogSeverity::Warning => {
-                log.message += " \x1b[35mWarning:\x1b[0m ";
-            },
-            LogSeverity::Error => {
-                log.message += " \x1b[31mError:\x1b[0m ";
-                Logger::Get().has_error = true;
-            },
-            LogSeverity::Fatal => {
-                log.message += " \x1b[31mFatal Error:\x1b[0m ";
-                Logger::Get().has_error = true;
-            }
-        }
-
-        log.message += message;
-
-        for existing in Logger::Get().logs {
-            if existing.message == log.message { return; }
-        }
-
-        if severity == LogSeverity::Error { Logger::Get().errors += 1; }
-        Logger::Get().logs.PushBack(log.Copy());
-        WriteLine(&log.message);
+    fn Report(log: Log) -> bool {
+        let severity = log.severity;
+        let text = log.ToString();
+        if !Logger::Add(log) { return false; }
 
         if severity == LogSeverity::Fatal {
+            Logger::Get().Print(&text);
             StackDump();
             Exit(1);
         }
+
+        if Logger::Get().quiet { return false; }
+        WriteLine(&text);
+        true
+    }
+
+    pub fn Print(&this, text: &str) {
+        if this.quiet { WriteErrorLine(text); } else { WriteLine(text); }
     }
 
     pub fn Log(message: &str, severity: LogSeverity) {
-        Logger::Log(&Logger::Get().executable, -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message, severity);
+        Logger::Log(&Logger::Get().executable, message, severity);
     }
 
     pub fn Log(file: &str, message: &str, severity: LogSeverity) {
-        Logger::Log(file, -1i32 as u32, -1i32 as u32, -1i32 as u32, -1i32 as u32, message, severity);
+        Logger::Report(Log(file.ToString(), None, message, severity));
     }
 
     pub fn Log(message: &str, span: SourceSpan, severity: LogSeverity) {
@@ -210,9 +208,8 @@ pub class Logger {
         };
 
         let line = file.Line(span.start);
-        let count = Logger::Get().logs.Length();
-        Logger::Log(&file.path, (line + 1) as u32, file.Column(span.start), -1i32 as u32, -1i32 as u32, message, severity);
-        if Logger::Get().logs.Length() > count { Logger::Snippet(file, line, span, severity); }
+        let place = file.path + ":" + (line + 1).ToString() + ":" + file.Column(span.start).ToString();
+        if Logger::Report(Log(place, Some(span), message, severity)) { Logger::Snippet(file, line, span, severity); }
     }
 
     pub fn Log(message: &str, token: &Token, severity: LogSeverity) {

@@ -1,0 +1,265 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::file::{AbsolutePath, IOError};
+use std::path::Path;
+
+#[if TRIGLAV]
+use std::file::TriglavError;
+
+unsafe fn TriglavChangeFolder(path: *i8) -> u32 {
+    let mut result: u32 = 0;
+
+    unsafe {
+        volatile asm : a7(21), a0(path) -> {
+            ecall
+        } -> a0(result) : memory;
+    }
+
+    result
+}
+#[elif WINDOWS]
+use std::file::LastError;
+use std::sys::{FromWide, FromWideText, ReadWide, ToWide};
+
+const ERROR_VARIABLE_NOT_FOUND: u32 = 203;
+
+extern "C" {
+    fn GetEnvironmentVariableW(lpName: *u16, lpBuffer: *mut u16, nSize: u32) -> u32;
+    fn SetEnvironmentVariableW(lpName: *u16, lpValue: *u16) -> i32;
+    safe fn GetEnvironmentStringsW() -> *mut u16;
+    fn FreeEnvironmentStringsW(penv: *mut u16) -> i32;
+    fn GetCurrentDirectoryW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
+    fn SetCurrentDirectoryW(lpPathName: *u16) -> i32;
+    fn GetModuleFileNameW(hModule: *mut void, lpFilename: *mut u16, nSize: u32) -> u32;
+    fn GetTempPathW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
+    safe fn GetLastError() -> u32;
+    safe fn SetLastError(dwErrCode: u32);
+}
+#[else]
+use std::file::LastError;
+use std::str::FromC;
+
+const PATH_MAX: usize = 4096;
+
+extern "C" {
+    fn getenv(name: *i8) -> *i8;
+    fn setenv(name: *i8, value: *i8, overwrite: i32) -> i32;
+    fn unsetenv(name: *i8) -> i32;
+    fn chdir(path: *i8) -> i32;
+#[if DARWIN]
+    safe fn _NSGetEnviron() -> ***i8;
+    fn _NSGetExecutablePath(buffer: *mut i8, size: *mut u32) -> i32;
+#[else]
+    static environ: **i8;
+    fn readlink(pathname: *i8, buffer: *mut i8, size: usize) -> isize;
+#[endif]
+}
+#[endif]
+
+fn IsValidName(name: &str) -> bool {
+    !name.Empty() && !name.Contains('=') && !name.Contains('\0')
+}
+
+fn SplitVariable(entry: &str) -> Option<(String, String)> {
+    let equal = entry.Find('=')?;
+    if equal == 0 { return None; }
+    Some((entry.SubString(0, equal), entry.SubString(equal + 1)))
+}
+
+#[if TRIGLAV]
+pub fn Variable(_name: &str) -> Option<String> {
+    None
+}
+
+pub fn Variables() -> Vector<(String, String)> {
+    Vector<(String, String)>()
+}
+
+fn ChangeVariable(_name: &str, _value: Option<&str>) -> Result<(), IOError> {
+    Err(IOError::Unsupported)
+}
+
+pub fn SetCurrentFolder(path: &str) -> Result<(), IOError> {
+    if path.Contains('\0') { return Err(IOError::InvalidInput); }
+    let result = unsafe { TriglavChangeFolder(path.ToString().Data()) };
+    if result != 0 { return Err(TriglavError(result)); }
+    Ok(())
+}
+
+pub fn HomeFolder() -> Option<Path> {
+    None
+}
+
+pub fn ExecutablePath() -> Result<Path, IOError> {
+    Err(IOError::Unsupported)
+}
+
+pub fn TemporaryPath() -> Result<Path, IOError> {
+    Ok(Path("/tmp"))
+}
+#[elif WINDOWS]
+pub fn Variable(name: &str) -> Option<String> {
+    if !IsValidName(name) { return None; }
+    let wide = ToWide(name)?;
+    SetLastError(0);
+
+    match ReadWide(|buffer, capacity| unsafe { GetEnvironmentVariableW(wide.Data(), buffer, capacity) }) {
+        Some(value) => Some(FromWide(value.AsSlice())),
+        None => if GetLastError() == ERROR_VARIABLE_NOT_FOUND { None } else { Some(String()) }
+    }
+}
+
+pub fn Variables() -> Vector<(String, String)> {
+    let mut variables = Vector<(String, String)>();
+    let block = GetEnvironmentStringsW();
+    if block == null { return variables; }
+    let mut current = block as *u16;
+
+    while unsafe { *current } != 0 {
+        if let Some(variable) = SplitVariable(&unsafe { FromWideText(current) }) { variables.PushBack(variable); }
+        while unsafe { *current } != 0 { current += 1; }
+        current += 1;
+    }
+
+    unsafe { FreeEnvironmentStringsW(block); }
+    variables
+}
+
+fn ChangeVariable(name: &str, value: Option<&str>) -> Result<(), IOError> {
+    let wide = ToWide(name).OkOr(IOError::InvalidInput)?;
+
+    let changed = match value {
+        Some(value) => {
+            let text = ToWide(value).OkOr(IOError::InvalidInput)?;
+            unsafe { SetEnvironmentVariableW(wide.Data(), text.Data()) }
+        },
+        None => if Variable(name).IsNone() { 1 } else { unsafe { SetEnvironmentVariableW(wide.Data(), null) } }
+    };
+
+    if changed == 0 { return Err(LastError()); }
+    Ok(())
+}
+
+pub fn SetCurrentFolder(path: &str) -> Result<(), IOError> {
+    let wide = ToWide(path).OkOr(IOError::InvalidInput)?;
+    if unsafe { SetCurrentDirectoryW(wide.Data()) } == 0 { return Err(LastError()); }
+    Ok(())
+}
+
+pub fn HomeFolder() -> Option<Path> {
+    let folder = Variable("USERPROFILE")?;
+    if folder.Empty() { None } else { Some(Path(&folder)) }
+}
+
+fn WideFolder<F: fn(*mut u16, u32) -> u32>(read: F) -> Result<Path, IOError> {
+    let Some(path) = ReadWide(read) else { return Err(LastError()); };
+    Ok(Path(FromWide(path.AsSlice())))
+}
+
+pub fn ExecutablePath() -> Result<Path, IOError> {
+    WideFolder(|buffer, capacity| unsafe { GetModuleFileNameW(null, buffer, capacity) })
+}
+
+pub fn TemporaryPath() -> Result<Path, IOError> {
+    WideFolder(|buffer, capacity| unsafe { GetTempPathW(capacity, buffer) })
+}
+#[else]
+pub fn Variable(name: &str) -> Option<String> {
+    if !IsValidName(name) { return None; }
+    let value = unsafe { getenv(name.ToString().Data()) };
+    if value == null { return None; }
+    Some(unsafe { FromC(value) })
+}
+
+pub fn Variables() -> Vector<(String, String)> {
+    let mut variables = Vector<(String, String)>();
+#[if DARWIN]
+    let mut current = unsafe { *_NSGetEnviron() };
+#[else]
+    let mut current = unsafe { environ };
+#[endif]
+    if current == null { return variables; }
+
+    while unsafe { *current } != null {
+        if let Some(variable) = SplitVariable(&unsafe { FromC(*current) }) { variables.PushBack(variable); }
+        current += 1;
+    }
+
+    variables
+}
+
+fn ChangeVariable(name: &str, value: Option<&str>) -> Result<(), IOError> {
+    let key = name.ToString();
+
+    let result = match value {
+        Some(value) if value.Contains('\0') => { return Err(IOError::InvalidInput); },
+        Some(value) => unsafe { setenv(key.Data(), value.ToString().Data(), 1) },
+        None => unsafe { unsetenv(key.Data()) }
+    };
+
+    if result != 0 { return Err(LastError()); }
+    Ok(())
+}
+
+pub fn SetCurrentFolder(path: &str) -> Result<(), IOError> {
+    if path.Contains('\0') { return Err(IOError::InvalidInput); }
+    if unsafe { chdir(path.ToString().Data()) } != 0 { return Err(LastError()); }
+    Ok(())
+}
+
+pub fn HomeFolder() -> Option<Path> {
+    let folder = Variable("HOME")?;
+    if folder.Empty() { None } else { Some(Path(&folder)) }
+}
+
+pub fn ExecutablePath() -> Result<Path, IOError> {
+    let mut buffer: [i8; PATH_MAX] = undefined;
+#[if DARWIN]
+    let mut size = PATH_MAX as u32;
+    if unsafe { _NSGetExecutablePath(&mut buffer[0], &mut size) != 0 } { return Err(IOError::InvalidInput); }
+    AbsolutePath(unsafe { FromC(&buffer[0]) })
+#[else]
+    let length = unsafe { readlink("/proc/self/exe", &mut buffer[0], PATH_MAX) };
+    if length < 0 { return Err(LastError()); }
+    if length as usize >= PATH_MAX { return Err(IOError::InvalidInput); }
+    Ok(Path((buffer[0..length as usize] as &[u8]).ToValidUtf8()))
+#[endif]
+}
+
+pub fn TemporaryPath() -> Result<Path, IOError> {
+    let folder = Variable("TMPDIR").UnwrapOr(String());
+    Ok(if folder.Empty() { Path("/tmp") } else { Path(&folder) })
+}
+#[endif]
+
+pub unsafe fn SetVariable(name: &str, value: &str) -> Result<(), IOError> {
+    if !IsValidName(name) { return Err(IOError::InvalidInput); }
+    ChangeVariable(name, Some(value))
+}
+
+pub unsafe fn RemoveVariable(name: &str) -> Result<(), IOError> {
+    if !IsValidName(name) { return Err(IOError::InvalidInput); }
+    ChangeVariable(name, None)
+}
+
+pub fn CurrentFolder() -> Result<Path, IOError> {
+#[if WINDOWS]
+    WideFolder(|buffer, capacity| unsafe { GetCurrentDirectoryW(capacity, buffer) })
+#[else]
+    AbsolutePath(".")
+#[endif]
+}
