@@ -24,6 +24,7 @@ use src::Source::{SourceSpan, Sources};
 use src::Token::{Token, TokenType};
 
 const MAX_NESTING: usize = 4096;
+const AND_PRECEDENCE: i32 = 2;
 
 pub enum Place: u8 {
     Declaration, Member, Attribute, Statement, Expression, Condition, Type, Pattern, Arm, Else, In, Field, Bound
@@ -77,7 +78,8 @@ pub class Parser {
 
     fn AtDeclaration(&this) -> bool {
         match this.Current()._type {
-            TokenType::Function | TokenType::Public | TokenType::Virtual | TokenType::Override | TokenType::Const | TokenType::Static | TokenType::Type | TokenType::At => this.StartsLine(),
+            TokenType::Function | TokenType::Public | TokenType::Virtual | TokenType::Override | TokenType::Static | TokenType::Type | TokenType::At => this.StartsLine(),
+            TokenType::Const => this.Peek(1)._type != TokenType::LeftBrace && this.StartsLine(),
             TokenType::Unsafe => this.Peek(1)._type == TokenType::Function && this.StartsLine(),
             _ => this.AtItem()
         }
@@ -364,9 +366,13 @@ pub class Parser {
     }
 
     fn ParseRestrictedExpression(&mut this) -> Option<&ASTExpression> {
+        this.ParseRestrictedExpression(0)
+    }
+
+    fn ParseRestrictedExpression(&mut this, min_precedence: i32) -> Option<&ASTExpression> {
         let (restricted, restricted_depth) = (this.restricted, this.restricted_depth);
         (this.restricted, this.restricted_depth) = (true, this.depth);
-        let expression = this.ParseExpression();
+        let expression = this.ParseBinaryExpression(min_precedence);
         (this.restricted, this.restricted_depth) = (restricted, restricted_depth);
         expression
     }
@@ -476,7 +482,17 @@ pub class Parser {
                     if parentheses == 0 { return false; }
                     parentheses -= 1;
                 },
-                TokenType::Semicolon if brackets > 0 => {},
+                TokenType::Semicolon if brackets > 0 => {
+                    index = this.SkipLength(index);
+                    if index == 0 { return false; }
+                },
+                TokenType::Minus if this.Peek(index)._type != TokenType::Integer => { return false; },
+                TokenType::Colon if depth == 1 && brackets == 0 && parentheses == 0 => { return false; },
+                TokenType::Minus | TokenType::Character | TokenType::Byte | TokenType::True | TokenType::False if this.Peek(index - 2)._type == TokenType::Less || this.Peek(index - 2)._type == TokenType::Comma => {},
+                TokenType::LeftBrace if this.Peek(index - 2)._type == TokenType::Less || this.Peek(index - 2)._type == TokenType::Comma => {
+                    index = this.SkipBraces(index);
+                    if index == 0 { return false; }
+                },
                 TokenType::Greater => {
                     if depth >= 1 {
                         depth -= 1;
@@ -500,8 +516,59 @@ pub class Parser {
                 let next = this.Peek(index);
 
                 return next._type != TokenType::Identifier && next._type != TokenType::Integer && next._type != TokenType::Float && next._type != TokenType::String && next._type != TokenType::ByteString
-                    && next._type != TokenType::Embedded && next._type != TokenType::Character && next._type != TokenType::Byte && next._type != TokenType::True && next._type != TokenType::False && next._type != TokenType::Null;
+                    && next._type != TokenType::Embedded && next._type != TokenType::Character && next._type != TokenType::Byte && next._type != TokenType::True && next._type != TokenType::False && next._type != TokenType::Null
+                    && next._type != TokenType::Minus && next._type != TokenType::Not && next._type != TokenType::Tilde;
             }
+        }
+    }
+
+    fn SkipLength(&this, mut index: usize) -> usize {
+        let mut depth: usize = 0;
+
+        loop {
+            match this.Peek(index)._type {
+                TokenType::EndOfFile => { return 0; },
+                TokenType::LeftBrace | TokenType::LeftParen | TokenType::LeftBracket => { depth += 1; },
+                TokenType::RightBracket if depth == 0 => { return index; },
+                TokenType::RightBrace | TokenType::RightParen | TokenType::RightBracket => {
+                    if depth == 0 { return 0; }
+                    depth -= 1;
+                },
+                TokenType::Semicolon if depth == 0 => { return 0; },
+                _ => {}
+            }
+
+            index += 1;
+        }
+    }
+
+    fn SkipBraces(&this, mut index: usize) -> usize {
+        let mut depth: usize = 1;
+
+        while depth != 0 {
+            let _type = this.Peek(index)._type;
+            if _type == TokenType::EndOfFile { return 0; }
+            if _type == TokenType::LeftBrace { depth += 1; }
+            if _type == TokenType::RightBrace { depth -= 1; }
+            index += 1;
+        }
+
+        index
+    }
+
+    fn ParseTypeArgument(&mut this) -> Option<&ASTType> {
+        let token = this.Current();
+
+        match token._type {
+            TokenType::Integer | TokenType::Minus | TokenType::Character | TokenType::Byte | TokenType::True | TokenType::False | TokenType::LeftBrace => {
+                let arguments = this.type_arguments;
+                if token._type == TokenType::LeftBrace { this.type_arguments = 0; }
+                let mut expression: Option<&ASTExpression> = None;
+                if token._type != TokenType::LeftBrace { expression = this.ParseUnaryExpression(); } else if let Some(block) = this.ParseBlockExpression() { expression = Some(block); }
+                this.type_arguments = arguments;
+                Some(this.New<ASTValueType>(expression?, token.span))
+            },
+            _ => this.ParseType()
         }
     }
 
@@ -512,7 +579,7 @@ pub class Parser {
         let mut success = true;
 
         while this.Current()._type != TokenType::Greater {
-            let Some(_type) = this.ParseType() else { success = false; break; };
+            let Some(_type) = this.ParseTypeArgument() else { success = false; break; };
             types.PushBack(_type);
             if !this.Match(TokenType::Comma) { break; }
         }
@@ -750,6 +817,7 @@ pub class Parser {
                 tuple
             },
             TokenType::Unsafe | TokenType::LeftBrace | TokenType::If | TokenType::While | TokenType::Loop | TokenType::For | TokenType::Match | TokenType::Label => this.ParseBlockLikeExpression()?,
+            TokenType::Const => this.ParseConstExpression()?,
             TokenType::BitwiseOr | TokenType::Or | TokenType::Move => this.ParseLambdaExpression()?,
             TokenType::Return => {
                 this.Advance();
@@ -1067,7 +1135,7 @@ pub class Parser {
     fn GetBinaryPrecedence(&this, _type: TokenType) -> i32 {
         match _type {
             TokenType::Or => 1,
-            TokenType::And => 2,
+            TokenType::And => AND_PRECEDENCE,
             TokenType::Equal | TokenType::NotEqual => 3,
             TokenType::Less | TokenType::LessEqual | TokenType::Greater | TokenType::GreaterEqual => 4,
             TokenType::BitwiseOr => 5,
@@ -1104,6 +1172,10 @@ pub class Parser {
         }
     }
 
+    fn IsBeforeLet(&this) -> bool {
+        this.Current()._type == TokenType::And && this.Peek(1)._type == TokenType::Let
+    }
+
     fn ParseBinaryExpression(&mut this, min_precedence: i32) -> Option<&ASTExpression> {
         let deepest = this.deepest;
         this.deepest = this.nesting;
@@ -1119,6 +1191,9 @@ pub class Parser {
 
             let precedence = this.GetBinaryPrecedence(token._type);
             if precedence < min_precedence { break; }
+
+            if this.IsBeforeLet() { break; }
+
             this.Advance();
             if shift { this.Advance(); }
 
@@ -1128,6 +1203,12 @@ pub class Parser {
                 left = this.New<ASTCastExpression>(left, _type, optional, left.span);
             } else {
                 let right = this.ParseBinaryExpression(precedence + 1)?;
+
+                if token._type == TokenType::Or && this.IsBeforeLet() {
+                    this.ReportMixedCondition(&this.Current());
+                    return None;
+                }
+
                 left = this.New<ASTBinaryExpression>(this.ParseBinaryKind(token._type), left, right, left.span);
             }
 
@@ -1198,18 +1279,18 @@ pub class Parser {
             let mutable = this.Match(TokenType::Mut);
             let identifier = this.Expect(TokenType::Identifier);
             if identifier._type == TokenType::Unknown { return None; }
-            return Some(this.New<ASTIdentifierPattern>(identifier.Text(), mutable, true, token.span));
+            return this.ParseBindingPattern(this.New<ASTIdentifierPattern>(identifier.Text(), mutable, true, token.span));
         }
 
         if this.Match(TokenType::Mut) {
             let identifier = this.Expect(TokenType::Identifier);
             if identifier._type == TokenType::Unknown { return None; }
-            return Some(this.New<ASTIdentifierPattern>(identifier.Text(), true, false, token.span));
+            return this.ParseBindingPattern(this.New<ASTIdentifierPattern>(identifier.Text(), true, false, token.span));
         }
 
         if token._type == TokenType::Identifier && this.Peek(1)._type != TokenType::DoubleColon && this.Peek(1)._type != TokenType::LeftParen && this.Peek(1)._type != TokenType::LeftBrace && this.Peek(1)._type != TokenType::Less && this.Peek(1)._type != TokenType::TwoDot {
             this.Advance();
-            return Some(this.New<ASTIdentifierPattern>(token.Text(), false, false, token.span));
+            return this.ParseBindingPattern(this.New<ASTIdentifierPattern>(token.Text(), false, false, token.span));
         }
 
         if token._type == TokenType::Identifier || token._type == TokenType::DoubleColon {
@@ -1260,6 +1341,12 @@ pub class Parser {
         if start.kind == ASTExpressionKind::Path && (start as &ASTPathExpression).path.IsUnfinished() { return None; }
         if this.Current()._type == TokenType::TwoDot { return this.ParseRangePattern(start, token); }
         Some(this.New<ASTLiteralPattern>(start, token.span))
+    }
+
+    fn ParseBindingPattern(&mut this, identifier: &ASTIdentifierPattern) -> Option<&ASTPattern> {
+        if !this.Match(TokenType::At) { return Some(identifier); }
+        let pattern = this.ParsePrimaryPattern()?;
+        Some(this.New<ASTBindingPattern>(identifier, pattern, identifier.span))
     }
 
     fn ParseRangePattern(&mut this, start: &ASTExpression, token: Token) -> Option<&ASTPattern> {
@@ -1444,7 +1531,7 @@ pub class Parser {
             TokenType::Let => this.ParseLetStatement()?,
             TokenType::Assembly | TokenType::Volatile => this.ParseAssemblyStatement()?,
             TokenType::Use => this.New<ASTUseStatement>(this.ParseUseDeclaration()?),
-            TokenType::Unsafe | TokenType::LeftBrace | TokenType::If | TokenType::While | TokenType::Loop | TokenType::For | TokenType::Match | TokenType::Label => {
+            TokenType::Const | TokenType::Unsafe | TokenType::LeftBrace | TokenType::If | TokenType::While | TokenType::Loop | TokenType::For | TokenType::Match | TokenType::Label => {
                 let expression = this.ParseBlockLikeExpression()?;
 
                 if this.Current()._type == TokenType::Dot {
@@ -1511,16 +1598,42 @@ pub class Parser {
         Some(this.New<ASTLetStatement>(pattern, _type, initializer, else_body, ASTLetKind::Statement, token.span))
     }
 
+    fn ReportMixedCondition(&this, token: &Token) {
+        Logger::Log("'||' cannot be combined with a 'let' condition, put the '||' part in parentheses.", token, LogSeverity::Error);
+    }
+
     fn ParseCondition(&mut this) -> Option<&ASTCondition> {
-        Some(if this.Match(TokenType::Let) {
-            let Some(pattern) = this.ParsePattern() else { return Some(this.Create<ASTCondition>(this.MissingExpression())); };
-            let expression = if this.ExpectSuccess(TokenType::Assign) { this.ParseRestrictedExpression()? } else { this.MissingExpression() };
-            this.Create<ASTCondition>(pattern, expression)
-        } else {
-            this.Mark(Place::Condition);
-            let expression = this.ParseRestrictedExpression()?;
-            this.Create<ASTCondition>(expression)
-        })
+        this.ParseConditions(0)
+    }
+
+    fn ParseConditions(&mut this, min_precedence: i32) -> Option<&ASTCondition> {
+        this.Nest(Option<&ASTCondition>::None, |parser: &mut Parser| parser.ParseConditionNode(min_precedence))
+    }
+
+    fn ParseConditionNode(&mut this, min_precedence: i32) -> Option<&ASTCondition> {
+        let bound = this.Current()._type == TokenType::Let;
+        let condition = if bound { this.ParseLetCondition()? } else { this.ParsePlainCondition(min_precedence)? };
+        if this.Match(TokenType::And) { condition.next = Some(this.ParseConditions(AND_PRECEDENCE)?); }
+
+        if this.Current()._type == TokenType::Or {
+            this.ReportMixedCondition(&this.Current());
+            return None;
+        }
+
+        Some(condition)
+    }
+
+    fn ParseLetCondition(&mut this) -> Option<&mut ASTCondition> {
+        this.Advance();
+        let Some(pattern) = this.ParsePattern() else { return Some(this.Create<ASTCondition>(this.MissingExpression())); };
+        let expression = if this.ExpectSuccess(TokenType::Assign) { this.ParseRestrictedExpression(AND_PRECEDENCE + 1)? } else { this.MissingExpression() };
+        Some(this.Create<ASTCondition>(pattern, expression))
+    }
+
+    fn ParsePlainCondition(&mut this, min_precedence: i32) -> Option<&mut ASTCondition> {
+        this.Mark(Place::Condition);
+        let expression = this.ParseRestrictedExpression(min_precedence)?;
+        Some(this.Create<ASTCondition>(expression))
     }
 
     fn StartsExpression(&this) -> bool {
@@ -1569,6 +1682,7 @@ pub class Parser {
             TokenType::Loop => this.ParseLoopExpression()?,
             TokenType::For => this.ParseForExpression()?,
             TokenType::Match => this.ParseMatchExpression()?,
+            TokenType::Const => this.ParseConstExpression()?,
             _ => this.ParseBlockExpression()?
         })
     }
@@ -1712,6 +1826,12 @@ pub class Parser {
         false
     }
 
+    fn ParseConstExpression(&mut this) -> Option<&ASTExpression> {
+        let token = this.Advance();
+        let body = this.ParseBlock()?;
+        Some(this.New<ASTConstExpression>(body, token.span))
+    }
+
     fn ParseBlockExpression(&mut this) -> Option<&mut ASTBlockExpression> {
         let start = this.Current();
         let _unsafe = this.Match(TokenType::Unsafe);
@@ -1836,7 +1956,7 @@ pub class Parser {
         while this.Current()._type != TokenType::EndOfFile {
             let _type = this.Current()._type;
 
-            if this.AtDeclaration() || _type == TokenType::Function || (_type == TokenType::Unsafe && this.Peek(1)._type == TokenType::Function) || _type == TokenType::Class || _type == TokenType::Enumeration || _type == TokenType::Structure || _type == TokenType::Extend || _type == TokenType::Protocol || _type == TokenType::Extern || _type == TokenType::Include || _type == TokenType::Const || _type == TokenType::Static || _type == TokenType::Type || _type == TokenType::Use || _type == TokenType::Public || _type == TokenType::Assembly || _type == TokenType::Volatile || _type == TokenType::At {
+            if this.AtDeclaration() || _type == TokenType::Function || (_type == TokenType::Unsafe && this.Peek(1)._type == TokenType::Function) || _type == TokenType::Class || _type == TokenType::Enumeration || _type == TokenType::Structure || _type == TokenType::Extend || _type == TokenType::Protocol || _type == TokenType::Extern || _type == TokenType::Include || (_type == TokenType::Const && this.Peek(1)._type != TokenType::LeftBrace) || _type == TokenType::Static || _type == TokenType::Type || _type == TokenType::Use || _type == TokenType::Public || _type == TokenType::Assembly || _type == TokenType::Volatile || _type == TokenType::At {
                 break;
             }
 
@@ -1920,13 +2040,18 @@ pub class Parser {
 
     fn ParseGenericParameterList(&mut this, types: &mut Vector<String>, bounds: &mut Vector<Vector<&ASTType>>) -> bool {
         while this.Current()._type != TokenType::Greater && this.Current()._type != TokenType::EndOfFile {
+            let constant = this.Match(TokenType::Const);
             let type_identifier = this.Expect(TokenType::Identifier);
             if type_identifier._type == TokenType::Unknown { return false; }
             types.PushBack(type_identifier.Text());
             this.type_spans.PushBack((type_identifier.Text(), type_identifier.span));
             let mut bound = Vector<&ASTType>();
 
-            if this.Match(TokenType::Colon) && !this.ParseBounds(&mut bound) {
+            if constant {
+                if !this.ExpectSuccess(TokenType::Colon) { return false; }
+                let Some(_type) = this.ParseType() else { return false; };
+                bound.PushBack(this.New<ASTConstantType>(_type, _type.span));
+            } else if this.Match(TokenType::Colon) && !this.ParseBounds(&mut bound) {
                 return false;
             }
 
@@ -2061,7 +2186,13 @@ pub class Parser {
 
     fn IsPublicFunctionAhead(&this) -> bool {
         let _type = this.Peek(1)._type;
-        _type == TokenType::Function || _type == TokenType::Unsafe || _type == TokenType::Virtual || _type == TokenType::Override
+        _type == TokenType::Function || _type == TokenType::Unsafe || _type == TokenType::Virtual || _type == TokenType::Override || this.IsConstantFunction(1)
+    }
+
+    fn IsConstantFunction(&this, offset: usize) -> bool {
+        if this.Peek(offset)._type != TokenType::Const { return false; }
+        let next = this.Peek(offset + 1)._type;
+        next == TokenType::Function || (next == TokenType::Unsafe && this.Peek(offset + 2)._type == TokenType::Function)
     }
 
     fn MatchSafe(&mut this) -> bool {
@@ -2212,6 +2343,7 @@ pub class Parser {
         this.Mark(Place::Declaration);
         let mut token = this.Current();
         if token._type == TokenType::Public { token = this.Peek(1); }
+        if this.IsConstantFunction(if this.Current()._type == TokenType::Public { 1 } else { 0 }) { return Some(this.ParseFunctionDeclaration(attributes, false)?); }
 
         let declaration: &mut ASTDeclaration = match token._type {
             TokenType::Function | TokenType::Unsafe => { return Some(this.ParseFunctionDeclaration(attributes, false)?); },
@@ -2303,6 +2435,7 @@ pub class Parser {
         let mut public = this.Match(TokenType::Public);
         let _virtual = this.Match(TokenType::Virtual);
         let _override = !_virtual && this.Match(TokenType::Override);
+        let constant = this.Match(TokenType::Const);
         let _unsafe = this.Match(TokenType::Unsafe);
         let mut name = String();
 
@@ -2311,12 +2444,17 @@ pub class Parser {
             return None;
         }
 
+        if (_virtual || _override) && constant {
+            Logger::Log("Virtual methods are chosen while the program runs, they cannot be 'const fn'.", &token, LogSeverity::Error);
+            return None;
+        }
+
         if _virtual && !public && this.Current()._type == TokenType::Identifier {
             Logger::Log("Constructors cannot be virtual.", &token, LogSeverity::Error);
             return None;
         }
 
-        if !_class || public || _override || _unsafe || (_virtual && this.Current()._type != TokenType::Tilde) {
+        if !_class || public || _override || constant || _unsafe || (_virtual && this.Current()._type != TokenType::Tilde) {
             if !this.ExpectSuccess(TokenType::Function) { return None; }
         } else {
             if this.Match(TokenType::Tilde) {
@@ -2347,7 +2485,7 @@ pub class Parser {
         }
 
         let function = this.New<ASTFunctionDeclaration>(name, public, no_mangle, track_caller, must_use, inline, _virtual, _override, _unsafe, token.span);
-        function.name_span = this.previous;
+        (function.name_span, function._const) = (this.previous, constant);
 
         if this.Match(TokenType::Less) {
             function.generic = true;
@@ -2413,7 +2551,7 @@ pub class Parser {
         if this.Match(TokenType::Arrow) {
             function._return = Some(this.ParseTypeOrMissing());
         } else {
-            if token._type != TokenType::Public && token._type != TokenType::Virtual && token._type != TokenType::Override && token._type != TokenType::Function && token._type != TokenType::Unsafe {
+            if token._type != TokenType::Public && token._type != TokenType::Virtual && token._type != TokenType::Override && token._type != TokenType::Function && token._type != TokenType::Unsafe && token._type != TokenType::Const {
                 while (this.Match(TokenType::Colon) && function.constructors.Empty()) || (this.Match(TokenType::Comma) && !function.constructors.Empty()) {
                     let expression = this.ParseExpression()?;
 
@@ -2440,6 +2578,9 @@ pub class Parser {
             empty.broken = true;
             function.body = Some(empty);
         }
+
+        if function._const && function.body.IsNone() { Logger::Log("A 'const fn' needs a body.", function, LogSeverity::Error); }
+        if function._const && function._async { Logger::Log("A 'const fn' cannot be 'async'.", function, LogSeverity::Error); }
 
         if function.body.IsNone() {
             for parameter in function.parameters {
@@ -2638,7 +2779,7 @@ pub class Parser {
 
                     if !this.CheckSpecialMember(function, &_class.name, "destructor") { continue; }
                     _class.destructor = Some(function);
-                } else if token._type == TokenType::Public || token._type == TokenType::Virtual || token._type == TokenType::Override || token._type == TokenType::Function || token._type == TokenType::Unsafe {
+                } else if token._type == TokenType::Public || token._type == TokenType::Virtual || token._type == TokenType::Override || token._type == TokenType::Function || token._type == TokenType::Unsafe || token._type == TokenType::Const {
                     _class.methods.PushBack(function);
                 } else {
                     if !this.CheckSpecialMember(function, &_class.name, "constructor") { continue; }
@@ -3073,7 +3214,8 @@ pub class Parser {
     }
 
     fn IsConstantAhead(&this) -> bool {
-        this.Current()._type == TokenType::Const || (this.Current()._type == TokenType::Public && this.Peek(1)._type == TokenType::Const)
+        let offset: usize = if this.Current()._type == TokenType::Public { 1 } else { 0 };
+        this.Peek(offset)._type == TokenType::Const && !this.IsConstantFunction(offset)
     }
 
     fn ParseMemberConstant(&mut this, attributes: &ASTAttributes) -> Option<&ASTConstantDeclaration> {
@@ -3170,14 +3312,25 @@ pub class Parser {
         let identifier = this.Expect(TokenType::Identifier);
         if identifier._type == TokenType::Unknown { return None; }
         let mut types = Vector<String>();
+        let mut bounds = Vector<Vector<&ASTType>>();
         this.type_spans.Clear();
 
         if this.Match(TokenType::Less) {
             while this.Current()._type != TokenType::Greater && this.Current()._type != TokenType::EndOfFile {
+                let constant = this.Match(TokenType::Const);
                 let type_identifier = this.Expect(TokenType::Identifier);
                 if type_identifier._type == TokenType::Unknown { return None; }
                 types.PushBack(type_identifier.Text());
                 this.type_spans.PushBack((type_identifier.Text(), type_identifier.span));
+                let mut bound = Vector<&ASTType>();
+
+                if constant {
+                    if !this.ExpectSuccess(TokenType::Colon) { return None; }
+                    let _type = this.ParseType()?;
+                    bound.PushBack(this.New<ASTConstantType>(_type, _type.span));
+                }
+
+                bounds.PushBack(bound);
                 if !this.Match(TokenType::Comma) { break; }
             }
 
@@ -3192,7 +3345,7 @@ pub class Parser {
         if !this.ExpectSuccess(TokenType::Assign) { return None; }
         let _type = this.ParseType()?;
         let type_definition = this.New<ASTTypeDeclaration>(identifier.Text(), types, Some(_type), token.span);
-        type_definition.name_span = identifier.span;
+        (type_definition.name_span, type_definition.bounds) = (identifier.span, bounds);
         type_definition.type_spans = this.type_spans.Copy();
         if !this.ExpectClose(TokenType::Semicolon) { return None; }
         this.Cover(type_definition, token.span);

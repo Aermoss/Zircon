@@ -1,0 +1,1527 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::map::Map;
+use std::ptr::SameObject;
+use std::sys::{HostSigned, HostUnsigned};
+use src::HIR::*;
+use src::HIRLowerer::HIRLowerer;
+
+const MAX_STEPS: usize = 50000000;
+const MAX_CALLS: usize = 256;
+const MAX_SIZE: usize = 16777216;
+
+pub enum PlaceRoot {
+    Slot(usize, usize), Constant(usize), Text(&HIRStringLiteral)
+}
+
+pub class ConstantPlace {
+    pub root: PlaceRoot,
+    pub path: Vector<usize>;
+
+    ConstantPlace(&mut this, root: PlaceRoot, path: Vector<usize>) {
+        (this.root, this.path) = (root, path);
+    }
+
+    pub fn Copy(&this) -> ConstantPlace {
+        ConstantPlace(this.root, this.path.Copy())
+    }
+
+    pub fn At(&this, index: usize) -> ConstantPlace {
+        let mut path = this.path.Copy();
+        path.PushBack(index);
+        ConstantPlace(this.root, path)
+    }
+
+    pub fn Parent(&this) -> ConstantPlace {
+        let mut path = this.path.Copy();
+        path.PopBack();
+        ConstantPlace(this.root, path)
+    }
+
+    pub fn Position(&this) -> usize {
+        *this.path.Back().Unwrap()
+    }
+
+    pub fn HasRoot(&this, root: &PlaceRoot) -> bool {
+        match this.root {
+            PlaceRoot::Slot(index, stamp) => if let PlaceRoot::Slot(other, other_stamp) = root { index == other && stamp == other_stamp } else { false },
+            PlaceRoot::Constant(index) => if let PlaceRoot::Constant(other) = root { index == other } else { false },
+            PlaceRoot::Text(text) => if let PlaceRoot::Text(other) = root { SameObject(text, other) } else { false }
+        }
+    }
+
+    pub fn SharesParent(&this, other: &ConstantPlace) -> bool {
+        if !this.HasRoot(&other.root) || this.path.Length() != other.path.Length() || this.path.Empty() { return false; }
+        for i in 0..this.path.Length() - 1 { if this.path[i] != other.path[i] { return false; } }
+        true
+    }
+
+    pub fn IsSame(&this, other: &ConstantPlace) -> bool {
+        if this.path.Empty() { return other.path.Empty() && this.HasRoot(&other.root); }
+        this.SharesParent(other) && this.Position() == other.Position()
+    }
+}
+
+pub enum ConstantValue {
+    Undefined, Null,
+    Boolean(bool),
+    Integer(HostUnsigned),
+#[if !SVAROG]
+    Float(f64),
+#[endif]
+    Function(&HIRFunctionDeclaration),
+    Address(&HIRExpression),
+    Reference(ConstantPlace),
+    Slice(ConstantPlace, usize, usize),
+    Aggregate(Vector<ConstantValue>),
+    Variant(&HIRVariantMember, Vector<ConstantValue>);
+
+    pub fn Copy(&this) -> ConstantValue {
+        match this {
+            ConstantValue::Undefined => ConstantValue::Undefined,
+            ConstantValue::Null => ConstantValue::Null,
+            ConstantValue::Boolean(value) => ConstantValue::Boolean(value),
+            ConstantValue::Integer(value) => ConstantValue::Integer(value),
+#[if !SVAROG]
+            ConstantValue::Float(value) => ConstantValue::Float(value),
+#[endif]
+            ConstantValue::Function(function) => ConstantValue::Function(function),
+            ConstantValue::Address(expression) => ConstantValue::Address(expression),
+            ConstantValue::Reference(place) => ConstantValue::Reference(place.Copy()),
+            ConstantValue::Slice(place, start, length) => ConstantValue::Slice(place.Copy(), start, length),
+            ConstantValue::Aggregate(parts) => ConstantValue::Aggregate(CopyParts(parts)),
+            ConstantValue::Variant(member, parts) => ConstantValue::Variant(member, CopyParts(parts))
+        }
+    }
+}
+
+fn CopyParts(parts: &Vector<ConstantValue>) -> Vector<ConstantValue> {
+    let mut result = Vector<ConstantValue>();
+    result.Reserve(parts.Length());
+    for part in parts { result.PushBack(part.Copy()); }
+    result
+}
+
+fn UnitValue() -> ConstantValue {
+    ConstantValue::Aggregate(Vector<ConstantValue>())
+}
+
+class ConstantSlot {
+    pub value: ConstantValue,
+    pub stamp: usize;
+
+    ConstantSlot(&mut this, value: ConstantValue, stamp: usize) {
+        (this.value, this.stamp) = (value, stamp);
+    }
+}
+
+class ConstantFrame {
+    pub base: usize,
+    pub bindings = Vector<(*void, usize)>(),
+    pub remembered = Vector<(*HIRExpression, ConstantPlace)>(),
+    pub targets: usize = 0;
+
+    ConstantFrame(&mut this, base: usize) {
+        this.base = base;
+    }
+}
+
+struct ConstantMark {
+    pub slots: usize,
+    pub bindings: usize,
+    pub remembered: usize
+}
+
+enum ConstantExit: u8 {
+    None, Failed, Return, Break, Continue
+}
+
+pub class Evaluator {
+    slots = Vector<ConstantSlot>(),
+    frames = Vector<ConstantFrame>(),
+    constants = Vector<ConstantValue>(),
+    cached = Map<*HIRExpression, usize>(),
+    stamp: usize = 0,
+    steps: usize = 0,
+    exit = ::ConstantExit::None,
+    target: usize = 0,
+    result: Option<ConstantValue> = None,
+    pub error = String();
+
+    pub fn Evaluate(&mut this, expression: &HIRExpression) -> Option<&HIRExpression> {
+        this.frames.PushBack(ConstantFrame(0));
+        let value = this.Compute(expression)?;
+        this.Express(&value, expression._type)
+    }
+
+    fn Fail(&mut this, message: &str) {
+        if this.exit == ConstantExit::Failed { return; }
+        this.exit = ConstantExit::Failed;
+        this.error = message.ToString();
+    }
+
+    fn FailAt(&mut this, message: &str, location: Option<&HIRExpression>) {
+        let position = if let Some(location) = location { this.Position(location) } else { String() };
+        this.Fail(message + position + ".");
+    }
+
+    fn Position(&mut this, location: &HIRExpression) -> String {
+        let Some(value) = this.Compute(location) else { return String(); };
+        let ConstantValue::Aggregate(parts) = value else { return String(); };
+        if parts.Length() != 3 { return String(); }
+        let mut result = " at ".ToString();
+
+        if let ConstantValue::Reference(place) = &parts[0] {
+            if let PlaceRoot::Text(text) = place.root { result += String::FromBytes(text.value.AsSlice()).UnwrapOr(String()); }
+        }
+
+        for i in 1usize..3 {
+            if let ConstantValue::Integer(number) = &parts[i] { result += ":" + String::FromInteger(number); }
+        }
+
+        result
+    }
+
+    fn Step(&mut this) -> bool {
+        this.steps += 1;
+        if this.steps <= MAX_STEPS { return true; }
+        this.Fail("the computation does not end, or takes too long.");
+        false
+    }
+
+    fn CountParts(&this, value: &ConstantValue) -> usize {
+        let parts = match value {
+            ConstantValue::Aggregate(parts) => parts,
+            ConstantValue::Variant(_, parts) => parts,
+            _ => return 1
+        };
+
+        let mut count: usize = 1;
+        for part in parts { count += this.CountParts(part); }
+        count
+    }
+
+    fn CopyValue(&mut this, value: &ConstantValue) -> Option<ConstantValue> {
+        this.steps += this.CountParts(value) / 4;
+        if this.Step() { Some(value.Copy()) } else { None }
+    }
+
+    fn Frame(&mut this) -> &mut ConstantFrame {
+        &mut this.frames[this.frames.Length() - 1]
+    }
+
+    fn Mark(&mut this) -> ConstantMark {
+        let slots = this.slots.Length();
+        let frame = this.Frame();
+        ConstantMark { slots: slots, bindings: frame.bindings.Length(), remembered: frame.remembered.Length() }
+    }
+
+    fn Release(&mut this, mark: ConstantMark) {
+        this.slots.Truncate(mark.slots);
+        let frame = this.Frame();
+        frame.bindings.Truncate(mark.bindings);
+        frame.remembered.Truncate(mark.remembered);
+    }
+
+    fn Hold(&mut this, value: ConstantValue) -> ConstantPlace {
+        this.stamp += 1;
+        this.slots.PushBack(ConstantSlot(value, this.stamp));
+        ConstantPlace(PlaceRoot::Slot(this.slots.Length() - 1, this.stamp), Vector<usize>())
+    }
+
+    fn Bind(&mut this, key: *void, value: ConstantValue) {
+        this.Hold(value);
+        let index = this.slots.Length() - 1;
+        this.Frame().bindings.PushBack((key, index));
+    }
+
+    fn BoundPlace(&mut this, key: *void) -> Option<ConstantPlace> {
+        let frame = this.Frame();
+        let mut i = frame.bindings.Length();
+
+        while i > 0 {
+            i -= 1;
+
+            if frame.bindings[i].0 == key {
+                let index = frame.bindings[i].1;
+                return Some(ConstantPlace(PlaceRoot::Slot(index, this.slots[index].stamp), Vector<usize>()));
+            }
+        }
+
+        this.Fail("a value used here is only known while the program runs.");
+        None
+    }
+
+    fn Remember(&mut this, expression: &HIRExpression, place: ConstantPlace) {
+        this.Frame().remembered.PushBack((expression, place));
+    }
+
+    fn Remembered(&mut this, expression: &HIRExpression) -> Option<ConstantPlace> {
+        if expression.shared { return None; }
+        let frame = this.Frame();
+        let mut i = frame.remembered.Length();
+
+        while i > 0 {
+            i -= 1;
+            if frame.remembered[i].0 == expression as *HIRExpression { return Some(frame.remembered[i].1.Copy()); }
+        }
+
+        None
+    }
+
+    fn Find(&mut this, place: &ConstantPlace) -> Option<&mut ConstantValue> {
+        let mut current: Option<&mut ConstantValue> = None;
+
+        match place.root {
+            PlaceRoot::Slot(index, stamp) => {
+                if index < this.slots.Length() && this.slots[index].stamp == stamp { current = Some(&mut this.slots[index].value); }
+            },
+            PlaceRoot::Constant(index) => { current = Some(&mut this.constants[index]); },
+            _ => {}
+        }
+
+        if current.IsNone() {
+            this.Fail("a reference points at a value that no longer exists.");
+            return None;
+        }
+
+        for index in place.path {
+            let mut next: Option<&mut ConstantValue> = None;
+
+            match current.Unwrap() {
+                ConstantValue::Aggregate(parts) | ConstantValue::Variant(_, parts) => {
+                    if index < parts.Length() { next = Some(&mut parts[index]); }
+                },
+                ConstantValue::Undefined => {
+                    this.Fail("a value is used before it is initialized.");
+                    return None;
+                },
+                _ => {}
+            }
+
+            if next.IsNone() {
+                this.Fail("a pointer leaves the value it points at.");
+                return None;
+            }
+
+            current = next;
+        }
+
+        current
+    }
+
+    fn Load(&mut this, place: &ConstantPlace) -> Option<ConstantValue> {
+        if let PlaceRoot::Text(text) = place.root { return this.LoadText(text, place); }
+        let value = this.Find(place)?;
+        this.CopyValue(value)
+    }
+
+    fn LoadText(&mut this, text: &HIRStringLiteral, place: &ConstantPlace) -> Option<ConstantValue> {
+        if place.path.Empty() {
+            let mut parts = Vector<ConstantValue>();
+            for byte in text.value { parts.PushBack(ConstantValue::Integer(byte as HostUnsigned)); }
+            return Some(ConstantValue::Aggregate(parts));
+        }
+
+        let index = place.Position();
+        if index < text.value.Length() { return Some(ConstantValue::Integer(text.value[index] as HostUnsigned)); }
+        if index == text.value.Length() { return Some(ConstantValue::Integer(0)); }
+        this.Fail("a pointer leaves the value it points at.");
+        None
+    }
+
+    fn Store(&mut this, place: &ConstantPlace, value: ConstantValue) -> bool {
+        match place.root {
+            PlaceRoot::Slot(_, _) => {
+                let Some(target) = this.Find(place) else { return false; };
+                *target = value;
+                true
+            },
+            _ => {
+                this.Fail("a constant cannot be changed.");
+                false
+            }
+        }
+    }
+
+    fn UndefinedValue(&mut this, _type: &HIRType) -> Option<ConstantValue> {
+        let mut parts = Vector<ConstantValue>();
+
+        if _type.IsArray() {
+            if !this.CheckLength(_type.Length()) { return None; }
+            for _ in 0.._type.Length() { parts.PushBack(this.UndefinedValue(_type.Element())?); }
+        } else if _type.IsTuple() {
+            for element in (_type as &HIRTupleType).elements { parts.PushBack(this.UndefinedValue(element)?); }
+        } else if _type.IsStructure() {
+            for field in (_type as &HIRStructureType).declaration.fields { parts.PushBack(this.UndefinedValue(field._type)?); }
+        } else {
+            return Some(ConstantValue::Undefined);
+        }
+
+        Some(ConstantValue::Aggregate(parts))
+    }
+
+    fn CheckLength(&mut this, length: usize) -> bool {
+        this.steps += length;
+        if length <= MAX_SIZE && this.steps <= MAX_STEPS { return true; }
+        this.Fail("an array is too large.");
+        false
+    }
+
+    fn Locate(&mut this, expression: &HIRExpression) -> Option<ConstantPlace> {
+        if let Some(place) = this.Remembered(expression) { return Some(place); }
+
+        match expression.kind {
+            HIRExpressionKind::Inferred => {
+                if let Some(resolved) = (expression as &HIRInferredExpression).resolved { return this.Locate(resolved); }
+            },
+            HIRExpressionKind::BindingReference => { return this.BoundPlace(this.BindingKey((expression as &HIRBindingReference).binding)); },
+            HIRExpressionKind::DeclarationReference => {
+                let declaration = (expression as &HIRDeclarationReference).declaration;
+                if declaration.kind == HIRDeclarationKind::Parameter { return this.BoundPlace(declaration as *void); }
+
+                if declaration.kind == HIRDeclarationKind::Static {
+                    this.Fail("static '" + declaration.name + "' has no value until the program runs.");
+                    return None;
+                }
+            },
+            HIRExpressionKind::IndexAccess => { return this.LocateElement(expression as &HIRIndexAccessExpression); },
+            HIRExpressionKind::TupleAccess => {
+                let access = expression as &HIRTupleAccessExpression;
+                return Some(this.Locate(access.instance)?.At(access.index));
+            },
+            HIRExpressionKind::FieldAccess => {
+                let access = expression as &HIRFieldAccessExpression;
+                return Some(this.Locate(access.instance)?.At(access.field.index));
+            },
+            HIRExpressionKind::MemberAccess => {
+                let access = expression as &HIRMemberAccessExpression;
+                return Some(this.Locate(access.instance)?.At(access.field.index));
+            },
+            HIRExpressionKind::Unary if (expression as &HIRUnaryExpression).kind == HIRUnaryKind::Dereference => {
+                return this.ComputePlace((expression as &HIRUnaryExpression).operand);
+            },
+            HIRExpressionKind::Literal if expression.shared => { return this.LocateConstant(expression); },
+            _ => {}
+        }
+
+        let place = this.Hold(this.Compute(expression)?);
+        this.Remember(expression, place.Copy());
+        Some(place)
+    }
+
+    fn LocateScrutinee(&mut this, expression: &HIRExpression) -> Option<ConstantPlace> {
+        if let Some(place) = this.Remembered(expression) { return Some(place); }
+        let place = this.Locate(expression)?;
+
+        match expression.kind {
+            HIRExpressionKind::BindingReference | HIRExpressionKind::DeclarationReference | HIRExpressionKind::Literal => {},
+            _ => { if this.Remembered(expression).IsNone() { this.Remember(expression, place.Copy()); } }
+        }
+
+        Some(place)
+    }
+
+    fn LocateConstant(&mut this, expression: &HIRExpression) -> Option<ConstantPlace> {
+        if !this.cached.Contains(&(expression as *HIRExpression)) {
+            let value = this.Compute(expression)?;
+            this.constants.PushBack(value);
+            this.cached[expression as *HIRExpression] = this.constants.Length() - 1;
+        }
+
+        Some(ConstantPlace(PlaceRoot::Constant(this.cached[expression as *HIRExpression]), Vector<usize>()))
+    }
+
+    fn ComputePlace(&mut this, expression: &HIRExpression) -> Option<ConstantPlace> {
+        match this.Compute(expression)? {
+            ConstantValue::Reference(place) => Some(place),
+            ConstantValue::Null => {
+                this.Fail("a null pointer is used.");
+                None
+            },
+            ConstantValue::Address(_) => {
+                this.Fail("a static has no value until the program runs.");
+                None
+            },
+            _ => {
+                this.Fail("a pointer is used before it is initialized.");
+                None
+            }
+        }
+    }
+
+    fn LocateElement(&mut this, access: &HIRIndexAccessExpression) -> Option<ConstantPlace> {
+        let _type = access.value._type;
+
+        if _type.IsSlice() {
+            let holder = this.Locate(access.value)?;
+            let ConstantValue::Slice(place, start, length) = this.Load(&holder)? else { return this.InvalidPlace(); };
+            let index = this.ComputeIndex(access.index)?;
+            if !this.CheckIndex(index, length, access.location) { return None; }
+            return Some(place.At(start + index));
+        }
+
+        if _type.IsArray() {
+            let place = this.Locate(access.value)?;
+            let index = this.ComputeIndex(access.index)?;
+            if access.location.IsSome() && !this.CheckIndex(index, _type.Length(), access.location) { return None; }
+            return Some(place.At(index));
+        }
+
+        let place = this.ComputePlace(access.value)?;
+        let index = this.ComputeIndex(access.index)?;
+        this.MovePlace(&place, index)
+    }
+
+    fn InvalidPlace(&mut this) -> Option<ConstantPlace> {
+        this.Invalid();
+        None
+    }
+
+    fn Invalid(&mut this) -> Option<ConstantValue> {
+        this.Fail("a value is used before it is initialized.");
+        None
+    }
+
+    fn ComputeIndex(&mut this, expression: &HIRExpression) -> Option<usize> {
+        let value = this.Compute(expression)?;
+
+        if let ConstantValue::Integer(value) = value {
+            let width = expression._type.Width();
+            let builder = &HIRLowerer::Get().builder;
+            return Some(if expression._type.IsSigned() { builder.SignExtend(value, width) as usize } else { value as usize });
+        }
+
+        this.Invalid();
+        None
+    }
+
+    fn CheckIndex(&mut this, index: usize, length: usize, location: Option<&HIRExpression>) -> bool {
+        if index < length { return true; }
+        this.FailAt("index " + String::FromInteger(index as HostUnsigned) + " is out of bounds, the length is " + String::FromInteger(length as HostUnsigned), location);
+        false
+    }
+
+    fn MovePlace(&mut this, place: &ConstantPlace, offset: usize) -> Option<ConstantPlace> {
+        if offset == 0 { return Some(place.Copy()); }
+
+        if place.path.Empty() {
+            this.Fail("a pointer leaves the value it points at.");
+            return None;
+        }
+
+        Some(place.Parent().At(place.Position() + offset))
+    }
+
+    fn BindingKey(&this, pattern: &HIRIdentifierPattern) -> *void {
+        let mut root = pattern;
+
+        while let Some(canonical) = root.canonical {
+            if SameObject(canonical, root) { break; }
+            root = canonical;
+        }
+
+        root as *void
+    }
+
+    fn Compute(&mut this, expression: &HIRExpression) -> Option<ConstantValue> {
+        if !this.Step() { return None; }
+        if let Some(place) = this.Remembered(expression) { return this.Load(&place); }
+
+        match expression.kind {
+            HIRExpressionKind::Literal => this.ComputeLiteral(expression as &HIRLiteral),
+            HIRExpressionKind::BindingReference | HIRExpressionKind::IndexAccess | HIRExpressionKind::TupleAccess | HIRExpressionKind::FieldAccess | HIRExpressionKind::MemberAccess => {
+                let place = this.Locate(expression)?;
+                this.Load(&place)
+            },
+            HIRExpressionKind::DeclarationReference => {
+                let declaration = (expression as &HIRDeclarationReference).declaration;
+                if declaration.kind == HIRDeclarationKind::Function { return Some(ConstantValue::Function(declaration as &HIRFunctionDeclaration)); }
+                let place = this.Locate(expression)?;
+                this.Load(&place)
+            },
+            HIRExpressionKind::Inferred => {
+                let Some(resolved) = (expression as &HIRInferredExpression).resolved else { return this.Invalid(); };
+                this.Compute(resolved)
+            },
+            HIRExpressionKind::TagAccess => {
+                let place = this.Locate((expression as &HIRTagAccessExpression).instance)?;
+                let member = this.ActiveMember(&place)?;
+                Some(ConstantValue::Integer(member.index as HostUnsigned))
+            },
+            HIRExpressionKind::Assignment => this.ComputeAssignment(expression as &HIRAssignmentExpression),
+            HIRExpressionKind::Unary => this.ComputeUnary(expression as &HIRUnaryExpression),
+            HIRExpressionKind::Binary => this.ComputeBinary(expression as &HIRBinaryExpression),
+            HIRExpressionKind::Cast => this.ComputeCast(expression as &HIRCastExpression),
+            HIRExpressionKind::Call => this.ComputeCall(expression as &HIRCallExpression),
+            HIRExpressionKind::Slice => this.ComputeSlice(expression as &HIRSliceExpression),
+            HIRExpressionKind::Subslice => this.ComputeSubslice(expression as &HIRSubsliceExpression),
+            HIRExpressionKind::SliceAccess => this.ComputeSliceAccess(expression as &HIRSliceAccessExpression),
+            HIRExpressionKind::Intrinsic => this.ComputeIntrinsic(expression as &HIRIntrinsicExpression),
+            HIRExpressionKind::Destructor => Some(UnitValue()),
+            HIRExpressionKind::Constructor => {
+                this.Fail("class '" + expression._type.Name() + "' cannot be created at compile time.");
+                None
+            },
+            HIRExpressionKind::Block => this.ComputeBlock(expression as &HIRBlockExpression),
+            HIRExpressionKind::If => this.ComputeIf(expression as &HIRIfExpression),
+            HIRExpressionKind::While => this.ComputeWhile(expression as &HIRWhileExpression),
+            HIRExpressionKind::Loop => this.ComputeLoop(expression as &HIRLoopExpression),
+            HIRExpressionKind::For => this.ComputeFor(expression as &HIRForExpression),
+            HIRExpressionKind::Match => this.ComputeMatch(expression as &HIRMatchExpression),
+            HIRExpressionKind::Return => {
+                let value = if let Some(value) = (expression as &HIRReturnExpression).value { this.Compute(value)? } else { UnitValue() };
+                (this.result, this.exit) = (Some(value), ConstantExit::Return);
+                None
+            },
+            HIRExpressionKind::Break => {
+                let _break = expression as &HIRBreakExpression;
+                let value = if let Some(value) = _break.value { this.Compute(value)? } else { UnitValue() };
+                let targets = this.Frame().targets;
+                (this.result, this.exit, this.target) = (Some(value), ConstantExit::Break, targets - 1 - _break.depth);
+                None
+            },
+            HIRExpressionKind::Continue => {
+                let targets = this.Frame().targets;
+                (this.exit, this.target) = (ConstantExit::Continue, targets - 1 - (expression as &HIRContinueExpression).depth);
+                None
+            },
+            _ => {
+                this.Fail("this expression cannot run at compile time.");
+                None
+            }
+        }
+    }
+
+    fn ActiveMember(&mut this, place: &ConstantPlace) -> Option<&HIRVariantMember> {
+        if let ConstantValue::Variant(member, _) = this.Find(place)? { return Some(member); }
+        this.Invalid();
+        None
+    }
+
+    fn ComputeParts(&mut this, expressions: &Vector<&HIRExpression>, order: &Vector<usize>) -> Option<Vector<ConstantValue>> {
+        let mut parts = Vector<ConstantValue>();
+
+        if order.Empty() {
+            for expression in expressions { parts.PushBack(this.Compute(expression)?); }
+            return Some(parts);
+        }
+
+        for _ in 0..expressions.Length() { parts.PushBack(ConstantValue::Undefined); }
+        for index in order { parts[index] = this.Compute(expressions[index])?; }
+        Some(parts)
+    }
+
+    fn ComputeLiteral(&mut this, literal: &HIRLiteral) -> Option<ConstantValue> {
+        match literal.kind {
+            HIRLiteralKind::Boolean => Some(ConstantValue::Boolean((literal as &HIRBooleanLiteral).value)),
+            HIRLiteralKind::Character => Some(ConstantValue::Integer((literal as &HIRCharacterLiteral).value as HostUnsigned)),
+            HIRLiteralKind::Integer => Some(ConstantValue::Integer((literal as &HIRIntegerLiteral).value)),
+#[if !SVAROG]
+            HIRLiteralKind::Float => Some(this.RoundFloat((literal as &HIRFloatLiteral).value, literal._type)),
+#[endif]
+            HIRLiteralKind::String => {
+                let text = literal as &HIRStringLiteral;
+                let place = ConstantPlace(PlaceRoot::Text(text), Vector<usize>());
+                if literal._type.IsSlice() { return Some(ConstantValue::Slice(place, 0, text.value.Length())); }
+                if literal._type.IsReference() && literal._type.Pointee().IsArray() { return Some(ConstantValue::Reference(place)); }
+                Some(ConstantValue::Reference(place.At(0)))
+            },
+            HIRLiteralKind::Array => this.ComputeArray(literal as &HIRArrayLiteral),
+            HIRLiteralKind::Tuple => Some(ConstantValue::Aggregate(this.ComputeParts(&(literal as &HIRTupleLiteral).elements, &Vector<usize>())?)),
+            HIRLiteralKind::Structure => {
+                let structure = literal as &HIRStructureLiteral;
+                Some(ConstantValue::Aggregate(this.ComputeParts(&structure.fields, &structure.order)?))
+            },
+            HIRLiteralKind::Variant => {
+                let variant = literal as &HIRVariantLiteral;
+                Some(ConstantValue::Variant(variant.member, this.ComputeParts(&variant.fields, &variant.order)?))
+            },
+            HIRLiteralKind::Null => Some(ConstantValue::Null),
+            _ => this.UndefinedValue(literal._type)
+        }
+    }
+
+    fn ComputeArray(&mut this, array: &HIRArrayLiteral) -> Option<ConstantValue> {
+        if array.repeat.IsNone() { return Some(ConstantValue::Aggregate(this.ComputeParts(&array.elements, &Vector<usize>())?)); }
+        let value = this.Compute(array.elements[0])?;
+        let length = array._type.Length();
+        if !this.CheckLength(length) { return None; }
+        let mut parts = Vector<ConstantValue>();
+        for _ in 0..length { parts.PushBack(this.CopyValue(&value)?); }
+        Some(ConstantValue::Aggregate(parts))
+    }
+
+    fn ComputeAssignment(&mut this, assignment: &HIRAssignmentExpression) -> Option<ConstantValue> {
+        if let Some(operand) = assignment.operand {
+            let place = this.Hold(this.Compute(operand)?);
+            this.Remember(operand, place);
+            let target = this.Locate(assignment.left)?;
+            this.Remember(assignment.left, target.Copy());
+            let value = this.Compute(assignment.right)?;
+            this.Frame().remembered.PopBack();
+            return if this.Store(&target, value) { Some(UnitValue()) } else { None };
+        }
+
+        let value = this.Compute(assignment.right)?;
+        let target = this.Locate(assignment.left)?;
+        if this.Store(&target, value) { Some(UnitValue()) } else { None }
+    }
+
+    fn IntegerResult(&mut this, value: HostUnsigned, _type: &HIRType) -> Option<ConstantValue> {
+        Some(ConstantValue::Integer(HIRLowerer::Get().builder.MaskToWidth(value, _type.Width())))
+    }
+
+    fn WideFailure(&mut this) -> Option<ConstantValue> {
+        this.Fail("this 128-bit value cannot be computed at compile time.");
+        None
+    }
+
+    fn ComputeArithmetic(&mut this, kind: HIRBinaryKind, left: HostUnsigned, right: HostUnsigned, _type: &HIRType) -> Option<ConstantValue> {
+        let result = HIRLowerer::Get().builder.Arithmetic(kind, left, right, _type);
+        if result.foldable { Some(ConstantValue::Integer(result.value)) } else { this.WideFailure() }
+    }
+
+    fn ComputeUnary(&mut this, unary: &HIRUnaryExpression) -> Option<ConstantValue> {
+        if unary.kind == HIRUnaryKind::Dereference {
+            let place = this.ComputePlace(unary.operand)?;
+            return this.Load(&place);
+        }
+
+        if unary.kind == HIRUnaryKind::AddressOf {
+            if unary.operand.kind == HIRExpressionKind::DeclarationReference {
+                let kind = (unary.operand as &HIRDeclarationReference).declaration.kind;
+                if kind == HIRDeclarationKind::Static || kind == HIRDeclarationKind::Function { return Some(ConstantValue::Address(unary)); }
+            }
+
+            return Some(ConstantValue::Reference(this.Locate(unary.operand)?));
+        }
+
+        let _type = unary.operand._type;
+
+        match this.Compute(unary.operand)? {
+            ConstantValue::Boolean(value) => Some(ConstantValue::Boolean(!value)),
+            ConstantValue::Integer(value) => {
+                if unary.kind == HIRUnaryKind::Negate { return this.ComputeArithmetic(HIRBinaryKind::Subtract, 0, value, _type); }
+                if HIRLowerer::Get().builder.IsWide(_type) { return this.WideFailure(); }
+                this.IntegerResult(!value, _type)
+            },
+#[if !SVAROG]
+            ConstantValue::Float(value) => Some(ConstantValue::Float(-value)),
+#[endif]
+            _ => this.Invalid()
+        }
+    }
+
+    fn ComputeBinary(&mut this, binary: &HIRBinaryExpression) -> Option<ConstantValue> {
+        if let Some(text) = binary.overflow {
+            this.Fail(text + ".");
+            return None;
+        }
+
+        let left = this.Compute(binary.left)?;
+
+        if binary.kind == HIRBinaryKind::LogicalAnd || binary.kind == HIRBinaryKind::LogicalOr {
+            let ConstantValue::Boolean(value) = left else { return this.Invalid(); };
+            if value == (binary.kind == HIRBinaryKind::LogicalOr) { return Some(ConstantValue::Boolean(value)); }
+            return this.Compute(binary.right);
+        }
+
+        let right = this.Compute(binary.right)?;
+        let _type = binary.left._type;
+        if _type.IsUnit() { return Some(ConstantValue::Boolean(binary.kind == HIRBinaryKind::Equal)); }
+
+        if this.IsUndefined(&left) || this.IsUndefined(&right) { return this.Invalid(); }
+
+        match &left {
+            ConstantValue::Boolean(left) => {
+                let ConstantValue::Boolean(right) = right else { return this.Invalid(); };
+                Some(ConstantValue::Boolean(this.CompareBooleans(binary.kind, left, right)))
+            },
+            ConstantValue::Integer(left) => {
+                match &right {
+                    ConstantValue::Integer(right) => this.ComputeIntegers(binary, left, right),
+                    ConstantValue::Reference(place) if binary.kind == HIRBinaryKind::Add => {
+                        let offset = this.PointerOffset(left, _type);
+                        Some(ConstantValue::Reference(this.MovePlace(place, offset)?))
+                    },
+                    _ => this.Invalid()
+                }
+            },
+#[if !SVAROG]
+            ConstantValue::Float(left) => {
+                let ConstantValue::Float(right) = right else { return this.Invalid(); };
+                this.ComputeFloats(binary.kind, left, right, _type)
+            },
+#[endif]
+            _ => this.ComputePointers(binary, &left, &right)
+        }
+    }
+
+    fn CompareBooleans(&this, kind: HIRBinaryKind, left: bool, right: bool) -> bool {
+        match kind {
+            HIRBinaryKind::BitwiseAnd => left && right,
+            HIRBinaryKind::BitwiseOr => left || right,
+            HIRBinaryKind::Equal => left == right,
+            _ => left != right
+        }
+    }
+
+    fn PointerOffset(&this, value: HostUnsigned, _type: &HIRType) -> usize {
+        if _type.IsSigned() { HIRLowerer::Get().builder.SignExtend(value, _type.Width()) as usize } else { value as usize }
+    }
+
+    fn ComputeIntegers(&mut this, binary: &HIRBinaryExpression, left: HostUnsigned, right: HostUnsigned) -> Option<ConstantValue> {
+        let _type = binary.left._type;
+        let (kind, width) = (binary.kind, _type.Width());
+        let builder = &HIRLowerer::Get().builder;
+        let wide = builder.IsWide(_type);
+
+        match kind {
+            HIRBinaryKind::Add | HIRBinaryKind::Subtract | HIRBinaryKind::Multiply => this.ComputeArithmetic(kind, left, right, _type),
+            HIRBinaryKind::Divide | HIRBinaryKind::Modulo => {
+                if right == 0 {
+                    this.FailAt("division by zero", binary.location);
+                    return None;
+                }
+
+                if !wide && builder.Arithmetic(kind, left, right, _type).overflow {
+                    this.FailAt("a division overflows", binary.location);
+                    return None;
+                }
+
+                this.ComputeArithmetic(kind, left, right, _type)
+            },
+            HIRBinaryKind::BitwiseAnd => Some(ConstantValue::Integer(left & right)),
+            HIRBinaryKind::BitwiseOr => Some(ConstantValue::Integer(left | right)),
+            HIRBinaryKind::BitwiseXor => Some(ConstantValue::Integer(left ^ right)),
+            HIRBinaryKind::LeftShift | HIRBinaryKind::RightShift => {
+                if wide { return this.WideFailure(); }
+                let amount = right & (width - 1) as HostUnsigned;
+                if kind == HIRBinaryKind::LeftShift { return this.IntegerResult(left << amount, _type); }
+                this.IntegerResult(if _type.IsSigned() { (builder.SignExtend(left, width) >> amount as HostSigned) as HostUnsigned } else { left >> amount }, _type)
+            },
+            _ => {
+                if _type.IsSigned() && !wide {
+                    let (left, right) = (builder.SignExtend(left, width), builder.SignExtend(right, width));
+                    return Some(ConstantValue::Boolean(this.CompareOrder(kind, left < right, left == right)));
+                }
+
+                Some(ConstantValue::Boolean(this.CompareOrder(kind, left < right, left == right)))
+            }
+        }
+    }
+
+    fn CompareOrder(&this, kind: HIRBinaryKind, less: bool, equal: bool) -> bool {
+        match kind {
+            HIRBinaryKind::Equal => equal,
+            HIRBinaryKind::NotEqual => !equal,
+            HIRBinaryKind::Less => less,
+            HIRBinaryKind::LessEqual => less || equal,
+            HIRBinaryKind::Greater => !less && !equal,
+            _ => !less
+        }
+    }
+
+#[if !SVAROG]
+    fn RoundFloat(&this, value: f64, _type: &HIRType) -> ConstantValue {
+        ConstantValue::Float(if _type.Width() == 32 { value as f32 as f64 } else { value })
+    }
+
+    fn ComputeFloats(&mut this, kind: HIRBinaryKind, left: f64, right: f64, _type: &HIRType) -> Option<ConstantValue> {
+        let result = match kind {
+            HIRBinaryKind::Add => left + right,
+            HIRBinaryKind::Subtract => left - right,
+            HIRBinaryKind::Multiply => left * right,
+            HIRBinaryKind::Divide => left / right,
+            HIRBinaryKind::Modulo => left % right,
+            HIRBinaryKind::Equal => { return Some(ConstantValue::Boolean(left == right)); },
+            HIRBinaryKind::NotEqual => { return Some(ConstantValue::Boolean(left != right)); },
+            HIRBinaryKind::Less => { return Some(ConstantValue::Boolean(left < right)); },
+            HIRBinaryKind::LessEqual => { return Some(ConstantValue::Boolean(left <= right)); },
+            HIRBinaryKind::Greater => { return Some(ConstantValue::Boolean(left > right)); },
+            _ => { return Some(ConstantValue::Boolean(left >= right)); }
+        };
+
+        Some(this.RoundFloat(result, _type))
+    }
+#[endif]
+
+    fn ComputePointers(&mut this, binary: &HIRBinaryExpression, left: &ConstantValue, right: &ConstantValue) -> Option<ConstantValue> {
+        if let ConstantValue::Reference(place) = left {
+            if let ConstantValue::Integer(offset) = right {
+                let distance = this.PointerOffset(offset, binary.right._type);
+                return Some(ConstantValue::Reference(this.MovePlace(place, if binary.kind == HIRBinaryKind::Subtract { 0usize - distance } else { distance })?));
+            }
+
+            if let ConstantValue::Reference(other) = right {
+                if binary.kind == HIRBinaryKind::Equal { return Some(ConstantValue::Boolean(place.IsSame(other))); }
+                if binary.kind == HIRBinaryKind::NotEqual { return Some(ConstantValue::Boolean(!place.IsSame(other))); }
+
+                if place.SharesParent(other) {
+                    let (first, second) = (place.Position(), other.Position());
+                    if binary.kind == HIRBinaryKind::Subtract { return Some(ConstantValue::Integer((first - second) as HostUnsigned)); }
+                    return Some(ConstantValue::Boolean(this.CompareOrder(binary.kind, first < second, first == second)));
+                }
+            }
+        }
+
+        if (this.IsNull(left) || this.IsNull(right)) && (binary.kind == HIRBinaryKind::Equal || binary.kind == HIRBinaryKind::NotEqual) && this.IsPointer(left) && this.IsPointer(right) {
+            return Some(ConstantValue::Boolean((this.IsNull(left) && this.IsNull(right)) == (binary.kind == HIRBinaryKind::Equal)));
+        }
+
+        this.Fail("these values cannot be compared at compile time.");
+        None
+    }
+
+    fn IsUndefined(&this, value: &ConstantValue) -> bool {
+        match value {
+            ConstantValue::Undefined => true,
+            _ => false
+        }
+    }
+
+    fn IsNull(&this, value: &ConstantValue) -> bool {
+        match value {
+            ConstantValue::Null => true,
+            _ => false
+        }
+    }
+
+    fn IsPointer(&this, value: &ConstantValue) -> bool {
+        match value {
+            ConstantValue::Null | ConstantValue::Reference(_) | ConstantValue::Address(_) | ConstantValue::Function(_) => true,
+            _ => false
+        }
+    }
+
+    fn ComputeCast(&mut this, cast: &HIRCastExpression) -> Option<ConstantValue> {
+        let value = this.Compute(cast.value)?;
+        if this.IsUndefined(&value) { return this.Invalid(); }
+        let (source, target) = (cast.value._type, cast._type);
+
+        if cast.mode != HIRCastMode::Direct {
+            this.Fail("a class cannot be cast at compile time.");
+            return None;
+        }
+
+        if source.IsSame(target) { return Some(value); }
+
+        match &value {
+            ConstantValue::Boolean(value) if target.IsInteger() => Some(ConstantValue::Integer(if value { 1 } else { 0 })),
+            ConstantValue::Integer(value) => this.CastInteger(value, source, target),
+#[if !SVAROG]
+            ConstantValue::Float(value) => {
+                if !target.IsInteger() { return Some(this.RoundFloat(value, target)); }
+                let Some(converted) = HIRLowerer::Get().builder.FloatToInteger(value, target) else { return this.WideFailure(); };
+                Some(ConstantValue::Integer(converted))
+            },
+#[endif]
+            ConstantValue::Address(expression) if target.IsPointer() => Some(ConstantValue::Address(HIRLowerer::Get().builder.Cast(expression, target))),
+            ConstantValue::Reference(place) if target.IsPointer() && source.IsPointer() => {
+                let (from, to) = (source.Pointee(), target.Pointee());
+                if from.IsSame(to) { return Some(ConstantValue::Reference(place.Copy())); }
+                if from.IsArray() && from.Element().IsSame(to) { return Some(ConstantValue::Reference(place.At(0))); }
+                this.CastFailure(source, target)
+            },
+            ConstantValue::Slice(place, start, length) if target.IsSlice() && source.IsSlice() && target.Element().IsSame(source.Element()) => Some(ConstantValue::Slice(place.Copy(), start, length)),
+            ConstantValue::Null | ConstantValue::Undefined | ConstantValue::Function(_) if !target.IsInteger() => Some(value.Copy()),
+            _ => this.CastFailure(source, target)
+        }
+    }
+
+    fn CastFailure(&mut this, source: &HIRType, target: &HIRType) -> Option<ConstantValue> {
+        this.Fail("type '" + source.Name() + "' cannot be cast to '" + target.Name() + "' at compile time.");
+        None
+    }
+
+    fn CastInteger(&mut this, value: HostUnsigned, source: &HIRType, target: &HIRType) -> Option<ConstantValue> {
+        let builder = &HIRLowerer::Get().builder;
+        let signed = source.IsSigned() && !source.IsCharacter() && !builder.IsWide(source);
+
+#[if !SVAROG]
+        if target.IsFloat() { return Some(ConstantValue::Float(builder.IntegerToFloat(value, source, target))); }
+#[endif]
+
+        if target.IsPointer() || target.IsFunction() { return this.CastFailure(source, target); }
+        let mut converted = value;
+
+        if signed && target.Width() > source.Width() {
+            let extended = builder.SignExtend(value, source.Width());
+            if extended < 0 && builder.IsWide(target) { return this.WideFailure(); }
+            converted = extended as HostUnsigned;
+        }
+
+        if target.IsCharacter() && char::FromCodePoint(converted as u32).IsNone() {
+            this.Fail(String::FromInteger(converted) + " is not a character.");
+            return None;
+        }
+
+        this.IntegerResult(converted, target)
+    }
+
+    fn ComputeSlice(&mut this, slice: &HIRSliceExpression) -> Option<ConstantValue> {
+        let data = this.Compute(slice.data)?;
+        let length = this.ComputeIndex(slice.length)?;
+
+        if let ConstantValue::Reference(place) = &data {
+            if !place.path.Empty() { return Some(ConstantValue::Slice(place.Parent(), place.Position(), length)); }
+        }
+
+        if length == 0 { return Some(ConstantValue::Slice(this.Hold(UnitValue()), 0, 0)); }
+        this.Fail("this slice cannot be created at compile time.");
+        None
+    }
+
+    fn ComputeSubslice(&mut this, subslice: &HIRSubsliceExpression) -> Option<ConstantValue> {
+        let holder = this.Locate(subslice.instance)?;
+        let start = this.ComputeIndex(subslice.start)?;
+        let end = this.ComputeIndex(subslice.end)?;
+
+        let (place, first, length) = if subslice.instance._type.IsArray() {
+            (holder, 0usize, subslice.instance._type.Length())
+        } else {
+            let ConstantValue::Slice(place, first, length) = this.Load(&holder)? else { return this.Invalid(); };
+            (place, first, length)
+        };
+
+        if start > end || end > length {
+            this.FailAt("range " + String::FromInteger(start as HostUnsigned) + ".." + String::FromInteger(end as HostUnsigned) + " is out of bounds, the length is " + String::FromInteger(length as HostUnsigned), Some(subslice.location));
+            return None;
+        }
+
+        if subslice.instance._type.IsText() {
+            for index in [start, end] {
+                if index == 0 || index == length { continue; }
+                let ConstantValue::Integer(byte) = this.Load(&place.At(first + index))? else { return this.Invalid(); };
+                if byte & 0xC0 != 0x80 { continue; }
+                this.FailAt("index " + String::FromInteger(index as HostUnsigned) + " is inside a character of the text", Some(subslice.location));
+                return None;
+            }
+        }
+
+        Some(ConstantValue::Slice(place, first + start, end - start))
+    }
+
+    fn ComputeSliceAccess(&mut this, access: &HIRSliceAccessExpression) -> Option<ConstantValue> {
+        let holder = this.Locate(access.instance)?;
+        let ConstantValue::Slice(place, start, length) = this.Load(&holder)? else { return this.Invalid(); };
+        Some(if access.field == HIRSliceField::Length { ConstantValue::Integer(length as HostUnsigned) } else { ConstantValue::Reference(place.At(start)) })
+    }
+
+    fn ComputeIntrinsic(&mut this, intrinsic: &HIRIntrinsicExpression) -> Option<ConstantValue> {
+        if intrinsic.kind == HIRIntrinsicKind::VolatileRead || intrinsic.kind == HIRIntrinsicKind::VolatileWrite {
+            this.Fail("volatile memory cannot be used at compile time.");
+            return None;
+        }
+
+        if !HIRLowerer::Get().HasLayout(intrinsic._type) {
+            this.Fail("the size of '" + intrinsic._type.Name() + "' is not known yet.");
+            return None;
+        }
+
+        let value = match intrinsic.kind {
+            HIRIntrinsicKind::SizeOf => intrinsic._type.Size(),
+            HIRIntrinsicKind::AlignOf => intrinsic._type.Alignment(),
+            _ => intrinsic._type.FieldOffset(intrinsic.index)
+        };
+
+        Some(ConstantValue::Integer(value as HostUnsigned))
+    }
+
+    fn ComputeCall(&mut this, call: &HIRCallExpression) -> Option<ConstantValue> {
+        let ConstantValue::Function(function) = this.Compute(call.callee)? else {
+            this.Fail("this function pointer is only known while the program runs.");
+            return None;
+        };
+
+        let mut arguments = Vector<ConstantValue>();
+        let count = call.arguments.Length();
+
+        if call.value_first {
+            let last = this.Compute(call.arguments[count - 1])?;
+            for i in 0..count - 1 { arguments.PushBack(this.Compute(call.arguments[i])?); }
+            arguments.PushBack(last);
+        } else {
+            for argument in call.arguments { arguments.PushBack(this.Compute(argument)?); }
+        }
+
+        if HIRLowerer::Get().IsPanic(function) {
+            let message = String::FromBytes(this.Bytes(&arguments[0])?.AsSlice()).UnwrapOr(String());
+            let position = if let Some(location) = call.location { this.Position(location) } else { String() };
+            this.Fail("it panicked" + position + ": " + message);
+            return None;
+        }
+
+        if function.caller_location.IsSome() && call.location.IsSome() { arguments.PushBack(this.Compute(call.location.Unwrap())?); }
+        this.Invoke(function, arguments)
+    }
+
+    fn Invoke(&mut this, function: &HIRFunctionDeclaration, mut arguments: Vector<ConstantValue>) -> Option<ConstantValue> {
+        if !HIRLowerer::Get().IsConstantFunction(function) {
+            this.Fail("'" + function.name + "' is not a 'const fn'.");
+            return None;
+        }
+
+        if this.frames.Length() > MAX_CALLS {
+            this.Fail("'" + function.name + "' calls itself too many times.");
+            return None;
+        }
+
+        let Some(body) = HIRLowerer::Get().ConstantBody(function) else {
+            this.exit = ConstantExit::Failed;
+            return None;
+        };
+
+        let base = this.slots.Length();
+        this.frames.PushBack(ConstantFrame(base));
+
+        if let Some(location) = function.caller_location { this.Bind(location as *void, arguments.PopBack().Unwrap()); }
+
+        while !arguments.Empty() {
+            let index = arguments.Length() - 1;
+            this.Bind(function.parameters[index] as *void, arguments.PopBack().Unwrap());
+        }
+
+        let mut value = this.ComputeBlock(body);
+
+        if value.IsNone() && this.exit == ConstantExit::Return {
+            this.exit = ConstantExit::None;
+            value = this.result.Take();
+        }
+
+        this.frames.PopBack();
+        this.slots.Truncate(base);
+        value
+    }
+
+    fn EnterTarget(&mut this) -> usize {
+        let frame = this.Frame();
+        frame.targets += 1;
+        frame.targets - 1
+    }
+
+    fn Continues(&mut this, index: usize) -> bool {
+        if this.exit != ConstantExit::Continue || this.target != index { return false; }
+        this.exit = ConstantExit::None;
+        true
+    }
+
+    fn BreakValue(&mut this, index: usize) -> Option<ConstantValue> {
+        if this.exit != ConstantExit::Break || this.target != index { return None; }
+        this.exit = ConstantExit::None;
+        this.result.Take()
+    }
+
+    fn ComputeBlock(&mut this, block: &HIRBlockExpression) -> Option<ConstantValue> {
+        if !this.Step() { return None; }
+        if block.label.Empty() { return this.ComputeStatements(block); }
+        let index = this.EnterTarget();
+        let mut value = this.ComputeStatements(block);
+        if value.IsNone() { value = this.BreakValue(index); }
+        this.Frame().targets = index;
+        value
+    }
+
+    fn ComputeStatements(&mut this, block: &HIRBlockExpression) -> Option<ConstantValue> {
+        for statement in block.statements { if !this.RunStatement(statement) { return None; } }
+        if let Some(tail) = block.tail { return this.Compute(tail); }
+        Some(UnitValue())
+    }
+
+    fn RunStatement(&mut this, statement: &HIRStatement) -> bool {
+        match statement.kind {
+            HIRStatementKind::Variable => this.RunLet(statement as &HIRLetStatement),
+            HIRStatementKind::Expression => this.Compute((statement as &HIRExpressionStatement).expression).IsSome(),
+            HIRStatementKind::Assembly => {
+                this.Fail("assembly cannot run at compile time.");
+                false
+            }
+        }
+    }
+
+    fn RunLet(&mut this, _let: &HIRLetStatement) -> bool {
+        let Some(else_body) = _let.else_body else {
+            if let Some(initializer) = _let.initializer {
+                if _let.pattern.kind != HIRPatternKind::Identifier && this.LocateScrutinee(initializer).IsNone() { return false; }
+            }
+
+            return this.BindPattern(_let.pattern);
+        };
+
+        let Some(place) = this.LocateScrutinee(_let.initializer.Unwrap()) else { return false; };
+        let Some(matched) = this.Matches(_let.pattern, &place) else { return false; };
+        if matched { return this.BindPattern(_let.pattern); }
+        this.Compute(else_body);
+        false
+    }
+
+    fn CheckCondition(&mut this, condition: &HIRCondition) -> Option<bool> {
+        if let Some(pattern) = condition.pattern {
+            let place = this.LocateScrutinee(condition.expression)?;
+            return this.Matches(pattern, &place);
+        }
+
+        this.CheckBoolean(condition.expression)
+    }
+
+    fn CheckBoolean(&mut this, expression: &HIRExpression) -> Option<bool> {
+        if let ConstantValue::Boolean(value) = this.Compute(expression)? { return Some(value); }
+        this.Invalid();
+        None
+    }
+
+    fn ComputeIf(&mut this, _if: &HIRIfExpression) -> Option<ConstantValue> {
+        if this.CheckCondition(_if.condition)? {
+            if let Some(pattern) = _if.condition.pattern { if !this.BindPattern(pattern) { return None; } }
+            return this.ComputeBlock(_if.then_body);
+        }
+
+        if let Some(else_body) = _if.else_body { this.Compute(else_body) } else { Some(UnitValue()) }
+    }
+
+    fn RunCondition(&mut this, _while: &HIRWhileExpression) -> Option<bool> {
+        if let Some(prelude) = _while.prelude { if !this.RunStatement(prelude) { return None; } }
+        this.CheckCondition(_while.condition)
+    }
+
+    fn ComputeWhile(&mut this, _while: &HIRWhileExpression) -> Option<ConstantValue> {
+        let mut entered = false;
+
+        loop {
+            let mark = this.Mark();
+
+            if !this.RunCondition(_while)? {
+                this.Release(mark);
+                break;
+            }
+
+            entered = true;
+            if let Some(pattern) = _while.condition.pattern { if !this.BindPattern(pattern) { return None; } }
+            let index = this.EnterTarget();
+            let finished = this.ComputeBlock(_while.while_body).IsSome() || this.Continues(index);
+            this.Frame().targets = index;
+            if !finished { return this.BreakValue(index); }
+            this.Release(mark);
+        }
+
+        if !entered { if let Some(else_body) = _while.else_body { return this.ComputeBlock(else_body); } }
+        Some(UnitValue())
+    }
+
+    fn ComputeLoop(&mut this, _loop: &HIRLoopExpression) -> Option<ConstantValue> {
+        loop {
+            let mark = this.Mark();
+            let index = this.EnterTarget();
+            let finished = this.ComputeBlock(_loop.body.Unwrap()).IsSome() || this.Continues(index);
+            this.Frame().targets = index;
+            if !finished { return this.BreakValue(index); }
+            this.Release(mark);
+        }
+    }
+
+    fn ComputeFor(&mut this, _for: &HIRForExpression) -> Option<ConstantValue> {
+        if !this.BindPattern(_for.iterator) || !this.BindPattern(_for.target) { return None; }
+
+        loop {
+            let mark = this.Mark();
+            if !this.CheckBoolean(_for.condition)? { break; }
+            let index = this.EnterTarget();
+            let finished = this.ComputeBlock(_for.body).IsSome() || this.Continues(index);
+            this.Frame().targets = index;
+            if !finished { return this.BreakValue(index); }
+            if let Some(remaining) = _for.remaining { if !this.CheckBoolean(remaining)? { break; } }
+            this.Compute(_for.step)?;
+            this.Release(mark);
+        }
+
+        Some(UnitValue())
+    }
+
+    fn ComputeMatch(&mut this, _match: &HIRMatchExpression) -> Option<ConstantValue> {
+        let place = this.LocateScrutinee(_match.target)?;
+
+        for arm in _match.arms {
+            if !this.Matches(arm.pattern, &place)? { continue; }
+            if !this.BindPattern(arm.pattern) { return None; }
+            if let Some(guard) = arm.guard { if !this.CheckBoolean(guard)? { continue; } }
+            if let Some(binding) = arm.binding { if !this.BindPattern(binding) { return None; } }
+            return this.ComputeBlock(arm.body);
+        }
+
+        if !_match.IsExhaustive() { return Some(UnitValue()); }
+        this.FailAt("no 'match' arm fits the value", Some(_match.location));
+        None
+    }
+
+    fn Bytes(&mut this, value: &ConstantValue) -> Option<Vector<u8>> {
+        let mut bytes = Vector<u8>();
+
+        let ConstantValue::Slice(place, start, length) = value else {
+            this.Invalid();
+            return None;
+        };
+
+        for i in 0..length {
+            let ConstantValue::Integer(byte) = this.Load(&place.At(start + i))? else {
+                this.Invalid();
+                return None;
+            };
+
+            bytes.PushBack(byte as u8);
+        }
+
+        Some(bytes)
+    }
+
+    fn MatchesValue(&mut this, place: &ConstantPlace, expression: &HIRExpression) -> Option<bool> {
+        let value = this.Load(place)?;
+        let expected = this.Compute(expression)?;
+
+        if expression._type.IsSlice() {
+            let bytes = this.Bytes(&value)?;
+            return Some(bytes == this.Bytes(&expected)?);
+        }
+
+        match &value {
+            ConstantValue::Boolean(value) => if let ConstantValue::Boolean(other) = expected { return Some(value == other); },
+            ConstantValue::Integer(value) => if let ConstantValue::Integer(other) = expected { return Some(value == other); },
+#[if !SVAROG]
+            ConstantValue::Float(value) => if let ConstantValue::Float(other) = expected { return Some(value == other); },
+#[endif]
+            _ => {}
+        }
+
+        this.Invalid();
+        None
+    }
+
+    fn MatchesRange(&mut this, range: &HIRRangePattern, place: &ConstantPlace) -> Option<bool> {
+        for start in [true, false] {
+            let bound = if start { range.start } else { range.end };
+            let Some(bound) = bound else { continue; };
+            let kind = if start { HIRBinaryKind::GreaterEqual } else if range.inclusive { HIRBinaryKind::LessEqual } else { HIRBinaryKind::Less };
+            let (value, limit) = (this.Load(place)?, this.Compute(bound)?);
+            let mut inside: Option<ConstantValue> = None;
+
+            match &value {
+                ConstantValue::Integer(value) => {
+                    if let ConstantValue::Integer(limit) = limit {
+                        let _type = bound._type;
+                        let builder = &HIRLowerer::Get().builder;
+
+                        inside = Some(ConstantValue::Boolean(if _type.IsSigned() && !builder.IsWide(_type) {
+                            let (left, right) = (builder.SignExtend(value, _type.Width()), builder.SignExtend(limit, _type.Width()));
+                            this.CompareOrder(kind, left < right, left == right)
+                        } else {
+                            this.CompareOrder(kind, value < limit, value == limit)
+                        }));
+                    }
+                },
+#[if !SVAROG]
+                ConstantValue::Float(value) => {
+                    if let ConstantValue::Float(limit) = limit { inside = this.ComputeFloats(kind, value, limit, bound._type); }
+                },
+#[endif]
+                _ => {}
+            }
+
+            let Some(ConstantValue::Boolean(inside)) = inside else {
+                this.Invalid();
+                return None;
+            };
+
+            if !inside { return Some(false); }
+        }
+
+        Some(true)
+    }
+
+    fn MatchesAll(&mut this, patterns: &Vector<&HIRPattern>, place: &ConstantPlace) -> Option<bool> {
+        for i in 0..patterns.Length() { if !this.Matches(patterns[i], &place.At(i))? { return Some(false); } }
+        Some(true)
+    }
+
+    fn Matches(&mut this, pattern: &HIRPattern, place: &ConstantPlace) -> Option<bool> {
+        match pattern.kind {
+            HIRPatternKind::Literal => this.MatchesValue(place, (pattern as &HIRLiteralPattern).literal),
+            HIRPatternKind::Enumeration => this.MatchesValue(place, (pattern as &HIREnumerationPattern).member.value),
+            HIRPatternKind::Range => this.MatchesRange(pattern as &HIRRangePattern, place),
+            HIRPatternKind::Tuple => this.MatchesAll(&(pattern as &HIRTuplePattern).patterns, place),
+            HIRPatternKind::Array => {
+                let array = pattern as &HIRArrayPattern;
+
+                if let Some(text) = array.text.AsRef() {
+                    let bytes = this.Bytes(&ConstantValue::Slice(place.Copy(), 0, text.Length()))?;
+                    return Some(bytes == text);
+                }
+
+                this.MatchesAll(&array.patterns, place)
+            },
+            HIRPatternKind::Structure => {
+                let structure = pattern as &HIRStructurePattern;
+
+                for part in structure.patterns {
+                    let field = part as &HIRFieldPattern;
+
+                    for candidate in structure.declaration.fields {
+                        if candidate.name == field.name && !this.Matches(field.pattern, &place.At(candidate.index))? { return Some(false); }
+                    }
+                }
+
+                Some(true)
+            },
+            HIRPatternKind::Variant => this.MatchesVariant(pattern as &HIRVariantPattern, place),
+            HIRPatternKind::Or => {
+                for part in (pattern as &HIROrPattern).patterns { if this.Matches(part, place)? { return Some(true); } }
+                Some(false)
+            },
+            HIRPatternKind::Binding => this.Matches((pattern as &HIRBindingPattern).pattern, place),
+            HIRPatternKind::Dereference => {
+                let ConstantValue::Reference(inner) = this.Load(place)? else {
+                    this.Invalid();
+                    return None;
+                };
+
+                this.Matches((pattern as &HIRDereferencePattern).pattern, &inner)
+            },
+            _ => Some(true)
+        }
+    }
+
+    fn MatchesVariant(&mut this, variant: &HIRVariantPattern, place: &ConstantPlace) -> Option<bool> {
+        let member = variant.member;
+        if this.ActiveMember(place)?.index != member.index { return Some(false); }
+        if !member.structure { return this.MatchesAll(&variant.patterns, place); }
+
+        for part in variant.patterns {
+            let field = part as &HIRFieldPattern;
+
+            for candidate in member.fields {
+                if candidate.name == field.name && !this.Matches(field.pattern, &place.At(candidate.index))? { return Some(false); }
+            }
+        }
+
+        Some(true)
+    }
+
+    fn BindPatterns(&mut this, patterns: &Vector<&HIRPattern>) -> bool {
+        for pattern in patterns { if !this.BindPattern(pattern) { return false; } }
+        true
+    }
+
+    fn BindPattern(&mut this, pattern: &HIRPattern) -> bool {
+        match pattern.kind {
+            HIRPatternKind::Identifier => {
+                let identifier = pattern as &HIRIdentifierPattern;
+                let value = if let Some(value) = identifier.value { this.Compute(value) } else { this.UndefinedValue(identifier._type) };
+                let Some(value) = value else { return false; };
+                this.Bind(this.BindingKey(identifier), value);
+                true
+            },
+            HIRPatternKind::Tuple => this.BindPatterns(&(pattern as &HIRTuplePattern).patterns),
+            HIRPatternKind::Array => this.BindPatterns(&(pattern as &HIRArrayPattern).patterns),
+            HIRPatternKind::Field => this.BindPattern((pattern as &HIRFieldPattern).pattern),
+            HIRPatternKind::Structure => this.BindPatterns(&(pattern as &HIRStructurePattern).patterns),
+            HIRPatternKind::Variant => this.BindPatterns(&(pattern as &HIRVariantPattern).patterns),
+            HIRPatternKind::Dereference => {
+                let dereference = pattern as &HIRDereferencePattern;
+                this.BindPattern(dereference.binding) && this.BindPattern(dereference.pattern)
+            },
+            HIRPatternKind::Binding => {
+                let bound = pattern as &HIRBindingPattern;
+                this.BindPattern(bound.binding) && this.BindPattern(bound.pattern)
+            },
+            HIRPatternKind::Or => this.BindAlternative(pattern as &HIROrPattern),
+            _ => true
+        }
+    }
+
+    fn BindAlternative(&mut this, or: &HIROrPattern) -> bool {
+        let Some(target) = or.target else { return this.BindPatterns(&or.patterns); };
+        if or.patterns.Length() == 1 { return this.BindPatterns(&or.patterns); }
+        let Some(place) = this.Locate(target) else { return false; };
+
+        for alternative in or.patterns {
+            let Some(matched) = this.Matches(alternative, &place) else { return false; };
+            if matched { return this.BindPattern(alternative); }
+        }
+
+        true
+    }
+
+    fn ExpressParts(&mut this, parts: &Vector<ConstantValue>, types: &Vector<&HIRType>) -> Option<Vector<&HIRExpression>> {
+        let mut result = Vector<&HIRExpression>();
+        for i in 0..parts.Length() { result.PushBack(this.Express(&parts[i], types[if types.Length() == 1 { 0 } else { i }])?); }
+        Some(result)
+    }
+
+    fn Express(&mut this, value: &ConstantValue, _type: &HIRType) -> Option<&HIRExpression> {
+        let builder = &mut HIRLowerer::Get().builder;
+
+        match value {
+            ConstantValue::Boolean(value) => Some(builder.BooleanLiteral(value, _type)),
+            ConstantValue::Integer(value) => {
+                if _type.IsCharacter() { return Some(builder.CharacterLiteral(char::FromCodePoint(value as u32).UnwrapOr(' '), _type)); }
+                Some(builder.IntegerLiteral(value, _type))
+            },
+#[if !SVAROG]
+            ConstantValue::Float(value) => Some(builder.FoldedFloat(value, _type)),
+#[endif]
+            ConstantValue::Null => Some(builder.NullLiteral(_type)),
+            ConstantValue::Function(function) => Some(builder.ReferenceDeclaration(function, false)),
+            ConstantValue::Address(expression) => Some(expression),
+            ConstantValue::Aggregate(parts) => this.ExpressAggregate(parts, _type),
+            ConstantValue::Variant(member, parts) => {
+                let mut types = Vector<&HIRType>();
+                for field in member.fields { types.PushBack(field._type); }
+                Some(builder.VariantLiteral(member, this.ExpressParts(parts, &types)?))
+            },
+            ConstantValue::Slice(_, _, _) if _type.Element().IsSame(HIRLowerer::Get().context.IntegerType(8, false)) => Some(builder.BytesLiteral(this.Bytes(value)?, _type)),
+            ConstantValue::Reference(place) => {
+                if let PlaceRoot::Text(text) = place.root {
+                    if place.path.Empty() || (place.path.Length() == 1 && place.Position() == 0) { return Some(builder.BytesLiteral(text.value.Copy(), _type)); }
+                }
+
+                this.Fail("the result holds a reference to a value that exists only at compile time.");
+                None
+            },
+            ConstantValue::Slice(_, _, _) => {
+                this.Fail("the result holds a slice of values that exist only at compile time.");
+                None
+            },
+            ConstantValue::Undefined => {
+                this.Fail("a part of the result is not initialized.");
+                None
+            }
+        }
+    }
+
+    fn ExpressAggregate(&mut this, parts: &Vector<ConstantValue>, _type: &HIRType) -> Option<&HIRExpression> {
+        let builder = &mut HIRLowerer::Get().builder;
+        let mut types = Vector<&HIRType>();
+
+        if _type.IsArray() {
+            types.PushBack(_type.Element());
+            return Some(builder.ArrayLiteral(this.ExpressParts(parts, &types)?, _type));
+        }
+
+        if _type.IsTuple() { return Some(builder.TupleLiteral(this.ExpressParts(parts, &(_type as &HIRTupleType).elements)?, _type)); }
+        for field in (_type as &HIRStructureType).declaration.fields { types.PushBack(field._type); }
+        Some(builder.StructureLiteral(this.ExpressParts(parts, &types)?, _type))
+    }
+}

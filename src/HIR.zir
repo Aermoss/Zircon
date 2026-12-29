@@ -28,7 +28,7 @@ use src::Source::SourceSpan;
 
 pub enum HIRTypeKind: u8 {
     Inferred, Never, Void, Boolean, Character, Integer, Float, Pointer, Reference,
-    Slice, Array, Tuple, Function, Class, Structure, Enumeration, Variant
+    Slice, Array, Tuple, Function, Class, Structure, Enumeration, Variant, Value
 }
 
 pub fn HoldsObject<T>(values: &Vector<&T>, value: &T) -> bool {
@@ -61,7 +61,7 @@ pub class HIRType: Equatable {
 
     pub fn IsMutable(&this) -> bool { (this.kind == HIRTypeKind::Pointer && (this as &HIRPointerType).mutable) || (this.kind == HIRTypeKind::Reference && (this as &HIRReferenceType).mutable) || (this.kind == HIRTypeKind::Slice && (this as &HIRSliceType).mutable) }
     pub fn IsLiteral(&this) -> bool { this.kind == HIRTypeKind::Inferred || (this.kind == HIRTypeKind::Integer && (this as &HIRIntegerType).literal) || (this.kind == HIRTypeKind::Float && (this as &HIRFloatType).literal) || this.IsTextLiteral() }
-    pub fn IsSigned(&this) -> bool { this.kind == HIRTypeKind::Integer && (this as &HIRIntegerType).signed }
+    pub fn IsSigned(&this) -> bool { (this.kind == HIRTypeKind::Integer && (this as &HIRIntegerType).signed) || (this.kind == HIRTypeKind::Enumeration && (this as &HIREnumerationType).underlying.signed) }
 
     pub fn IsInferred(&this) -> bool { this.kind == HIRTypeKind::Inferred }
     pub fn IsNever(&this) -> bool { this.kind == HIRTypeKind::Never }
@@ -97,6 +97,7 @@ pub class HIRType: Equatable {
     pub fn IsPacked(&this) -> bool { this.kind == HIRTypeKind::Structure && (this as &HIRStructureType).declaration.packed }
     pub fn IsEnumeration(&this) -> bool { this.kind == HIRTypeKind::Enumeration }
     pub fn IsVariant(&this) -> bool { this.kind == HIRTypeKind::Variant }
+    pub fn IsValue(&this) -> bool { this.kind == HIRTypeKind::Value }
 
     pub fn IsTrivial(&this) -> bool {
         if this.IsNever() || this.IsVoid() || this.IsBoolean() || this.IsCharacter() || this.IsInteger() || this.IsFloat() || this.IsPointer() || this.IsReference() || this.IsSlice() || this.IsFunction() || this.IsEnumeration() {
@@ -296,7 +297,7 @@ pub class HIRType: Equatable {
         }
 
         if left.IsArray() && right.IsArray() {
-            left.Length() == right.Length() && left.Element().IsSame(right.Element())
+            left.Length() == right.Length() && (left as &HIRArrayType).open == (right as &HIRArrayType).open && left.Element().IsSame(right.Element())
         } else if left.IsSlice() && right.IsSlice() {
             left.IsText() == right.IsText() && left.IsMutable() == right.IsMutable() && left.Element().IsSame(right.Element())
         } else if left.IsTuple() && right.IsTuple() {
@@ -873,13 +874,14 @@ pub class HIRType: Equatable {
             },
             HIRTypeKind::Float => (this as &HIRFloatType).width == (other as &HIRFloatType).width,
             HIRTypeKind::Slice => this.IsText() == other.IsText() && this.Element() == other.Element(),
-            HIRTypeKind::Array => this.Length() == other.Length() && this.Element() == other.Element(),
+            HIRTypeKind::Array => this.Length() == other.Length() && (this as &HIRArrayType).open == (other as &HIRArrayType).open && this.Element() == other.Element(),
             HIRTypeKind::Tuple => HIRType::AreEqual(&(this as &HIRTupleType).elements, &(other as &HIRTupleType).elements),
             HIRTypeKind::Function => this.IsUnsafeFunction() == other.IsUnsafeFunction() && this.IsSameFunction(other),
             HIRTypeKind::Class => SameObject((this as &HIRClassType).declaration, (other as &HIRClassType).declaration),
             HIRTypeKind::Structure => SameObject((this as &HIRStructureType).declaration, (other as &HIRStructureType).declaration),
             HIRTypeKind::Enumeration => SameObject((this as &HIREnumerationType).declaration, (other as &HIREnumerationType).declaration),
             HIRTypeKind::Variant => SameObject((this as &HIRVariantType).declaration, (other as &HIRVariantType).declaration),
+            HIRTypeKind::Value => (this as &HIRValueType).value == (other as &HIRValueType).value && (this as &HIRValueType).open == (other as &HIRValueType).open && (this as &HIRValueType)._type.IsSame((other as &HIRValueType)._type),
             _ => true
         }
     }
@@ -921,7 +923,7 @@ pub class HIRType: Equatable {
             },
             HIRTypeKind::Array => {
                 let array = this as &HIRArrayType;
-                '[' + array.element.Name() + "; " + String::FromInteger(array.length as HostUnsigned) + ']'
+                '[' + array.element.Name() + "; " + array.LengthName() + ']'
             },
             HIRTypeKind::Tuple => {
                 let mut result = '('.ToString();
@@ -969,7 +971,8 @@ pub class HIRType: Equatable {
 
         for i in 0..instance.types.Length() {
             if i != 0 { result += ", "; }
-            result += instance.types[i].Name();
+            let _type = instance.types[i];
+            result += if _type.IsValue() && (_type as &HIRValueType).IsDerived() { "{ " + _type.Name() + " }" } else { _type.Name() };
         }
 
         result + '>'
@@ -1113,6 +1116,7 @@ pub class HIRSliceType: HIRType {
 pub class HIRArrayType: HIRType {
     pub element: &HIRType,
     pub length: usize,
+    pub open = String(),
     pub copy_constructor: Option<&mut HIRFunctionDeclaration> = None,
     pub destructor: Option<&mut HIRFunctionDeclaration> = None;
 
@@ -1121,7 +1125,39 @@ pub class HIRArrayType: HIRType {
     }
 
     pub override fn ToString(&this) -> String {
-        '[' + this.element.ToString() + "; " + String::FromInteger(this.length as HostUnsigned) + ']'
+        '[' + this.element.ToString() + "; " + this.LengthName() + ']'
+    }
+
+    pub fn LengthName(&this) -> String {
+        if this.open.Empty() { String::FromInteger(this.length as HostUnsigned) } else { this.open.Copy() }
+    }
+}
+
+pub class HIRValueType: HIRType {
+    pub _type: &HIRType,
+    pub value: HostUnsigned,
+    pub open: String;
+
+    HIRValueType(&mut this, _type: &HIRType, value: HostUnsigned, open: String): HIRType(HIRTypeKind::Value) {
+        (this._type, this.value, this.open) = (_type, value, open);
+    }
+
+    pub fn IsDerived(&this) -> bool {
+        for i in 0..this.open.Length() {
+            let byte = this.open[i];
+            if byte != b'_' && !(byte as char).IsAsciiAlphanumeric() { return true; }
+        }
+
+        false
+    }
+
+    pub override fn ToString(&this) -> String {
+        if !this.open.Empty() { return this.open.Copy(); }
+        if this._type.IsBoolean() { return if this.value != 0 { "true" } else { "false" }.ToString(); }
+        if this._type.IsCharacter() { return "'" + char::FromCodePoint(this.value as u32).UnwrapOr(' ').ToString() + "'"; }
+        if !this._type.IsSigned() { return String::FromInteger(this.value); }
+        let shift = (size_of<HostUnsigned>() * 8) as u32 - this._type.Width();
+        String::FromInteger((this.value << shift as HostUnsigned) as HostSigned >> shift as HostSigned)
     }
 }
 
@@ -1248,7 +1284,7 @@ pub class HIRInferredType: HIRType {
 }
 
 pub enum HIRPatternKind: u8 {
-    Wildcard, Rest, Literal, Range, Identifier, Tuple, Array, Field, Structure, Enumeration, Variant, Or, Dereference
+    Wildcard, Rest, Literal, Range, Identifier, Binding, Tuple, Array, Field, Structure, Enumeration, Variant, Or, Dereference
 }
 
 pub class HIRPattern {
@@ -1305,6 +1341,9 @@ pub class HIRPattern {
             HIRPatternKind::Dereference => {
                 return (this as &HIRDereferencePattern).pattern.IsIrrefutable();
             },
+            HIRPatternKind::Binding => {
+                return (this as &HIRBindingPattern).pattern.IsIrrefutable();
+            },
             _ => {}
         }
 
@@ -1322,6 +1361,10 @@ pub class HIRPattern {
             HIRPatternKind::Or => { result = (this as &HIROrPattern).patterns.Copy(); },
             HIRPatternKind::Field => { result.PushBack((this as &HIRFieldPattern).pattern); },
             HIRPatternKind::Dereference => { result.PushBack((this as &HIRDereferencePattern).pattern); },
+            HIRPatternKind::Binding => {
+                result.PushBack((this as &HIRBindingPattern).binding);
+                result.PushBack((this as &HIRBindingPattern).pattern);
+            },
             _ => {}
         }
 
@@ -1544,6 +1587,19 @@ pub class HIRDereferencePattern: HIRPattern {
     }
 }
 
+pub class HIRBindingPattern: HIRPattern {
+    pub binding: &HIRIdentifierPattern,
+    pub pattern: &HIRPattern;
+
+    HIRBindingPattern(&mut this, binding: &HIRIdentifierPattern, pattern: &HIRPattern): HIRPattern(HIRPatternKind::Binding) {
+        (this.binding, this.pattern) = (binding, pattern);
+    }
+
+    pub override fn ToString(&this) -> String {
+        this.binding.ToString() + " @ " + this.pattern.ToString()
+    }
+}
+
 pub class HIROrPattern: HIRPattern {
     pub patterns: Vector<&HIRPattern>,
     pub target: Option<&HIRExpression>;
@@ -1644,7 +1700,9 @@ pub enum HIRLiteralKind: u8 {
 }
 
 pub class HIRLiteral: HIRExpression {
-    pub kind: HIRLiteralKind;
+    pub kind: HIRLiteralKind,
+    pub parameter = false,
+    pub open: Option<&String> = None;
 
     HIRLiteral(&mut this, kind: HIRLiteralKind, _type: &HIRType): HIRExpression(HIRExpressionKind::Literal, _type) {
         this.kind = kind;
@@ -1659,6 +1717,7 @@ pub class HIRBooleanLiteral: HIRLiteral {
     }
 
     pub override fn ToString(&this) -> String {
+        if let Some(open) = this.open { return open.Copy(); }
         (if this.value { "true" } else { "false" }).ToString()
     }
 }
@@ -1671,6 +1730,7 @@ pub class HIRCharacterLiteral: HIRLiteral {
     }
 
     pub override fn ToString(&this) -> String {
+        if let Some(open) = this.open { return open.Copy(); }
         '\'' + this.value.ToString().Escape() + '\''
     }
 }
@@ -1690,6 +1750,7 @@ pub class HIRIntegerLiteral: HIRLiteral {
     }
 
     pub override fn ToString(&this) -> String {
+        if let Some(open) = this.open { return open.Copy(); }
         String::FromInteger(this.value)
     }
 }
@@ -1967,6 +2028,7 @@ pub class HIRBinaryExpression: HIRExpression {
     pub left: &HIRExpression,
     pub right: &HIRExpression,
     pub destructors: Vector<&HIRExpression>,
+    pub overflow: Option<&String> = None,
     pub location: Option<&HIRExpression> = None;
 
     HIRBinaryExpression(&mut this, kind: HIRBinaryKind, left: &HIRExpression, right: &HIRExpression, destructors: Vector<&HIRExpression>, _type: &HIRType): HIRExpression(HIRExpressionKind::Binary, _type) {
@@ -2551,6 +2613,7 @@ pub class HIRPatternChecker {
         loop {
             match pattern.kind {
                 HIRPatternKind::Dereference => { pattern = (pattern as &HIRDereferencePattern).pattern; },
+                HIRPatternKind::Binding => { pattern = (pattern as &HIRBindingPattern).pattern; },
                 HIRPatternKind::Field => { pattern = (pattern as &HIRFieldPattern).pattern; },
                 HIRPatternKind::Wildcard | HIRPatternKind::Identifier | HIRPatternKind::Rest => { return None; },
                 _ => { return Some(pattern); }
@@ -3581,6 +3644,7 @@ pub class HIRFunctionDeclaration: HIRLinkableDeclaration {
     pub parameters: Vector<&HIRParameterDeclaration>,
     pub _return: &HIRType,
     pub body: Option<&HIRBlockExpression> = None,
+    pub evaluated: Option<&HIRBlockExpression> = None,
     pub instance: Option<&GenericInstance> = None,
     pub node: Option<&ASTFunctionDeclaration>,
     pub uninitialized_fields = Vector<&HIRFieldDeclaration>(),
@@ -3589,6 +3653,9 @@ pub class HIRFunctionDeclaration: HIRLinkableDeclaration {
     pub infers_return = false,
     pub referenced = false,
     pub deferred = false,
+    pub failed = false,
+    pub synthesized = false,
+    pub inherited = false,
     pub shared = false,
     pub foreign = false,
     pub instantiated = false,
@@ -4191,18 +4258,29 @@ pub class HIRContext {
         this.New<HIRSliceType>(this.IntegerType(8, false) as &HIRType, false, true, true)
     }
 
+    pub fn ValueType(&mut this, _type: &HIRType, value: HostUnsigned, open: &String) -> &mut HIRValueType {
+        this.New<HIRValueType>(_type, value, open.Copy())
+    }
+
     pub fn ArrayType(&mut this, element: &HIRType, length: usize) -> &mut HIRArrayType {
+        this.ArrayType(element, length, &String())
+    }
+
+    pub fn ArrayType(&mut this, element: &HIRType, length: usize, open: &String) -> &mut HIRArrayType {
         if element.ContainsLiteral() {
-            return this.New<HIRArrayType>(element, length);
+            let _type = this.New<HIRArrayType>(element, length);
+            _type.open = open.Copy();
+            return _type;
         }
 
         for existing in this.array_types {
-            if existing.length == length && existing.element.IsSame(element) {
+            if existing.length == length && existing.open == open && existing.element.IsSame(element) {
                 return existing;
             }
         }
 
         let _type = this.New<HIRArrayType>(element, length);
+        _type.open = open.Copy();
         this.array_types.PushBack(_type);
         _type
     }
@@ -4323,6 +4401,10 @@ pub class HIRBuilder {
 
     pub fn OrPattern(&mut this, patterns: Vector<&HIRPattern>, target: Option<&HIRExpression>) -> &mut HIROrPattern {
         this.context.New<HIROrPattern>(patterns, target)
+    }
+
+    pub fn BindingPattern(&mut this, binding: &HIRIdentifierPattern, pattern: &HIRPattern) -> &mut HIRBindingPattern {
+        this.context.New<HIRBindingPattern>(binding, pattern)
     }
 
     pub fn DereferencePattern(&mut this, binding: &HIRIdentifierPattern, pattern: &HIRPattern) -> &mut HIRDereferencePattern {
@@ -4480,19 +4562,19 @@ pub class HIRBuilder {
         this.context.New<HIRUnaryExpression>(HIRUnaryKind::Dereference, operand, operand._type.Pointee(), HIRExpressionCategory::Place, operand._type.IsMutable())
     }
 
-    fn MaskToWidth(&this, value: HostUnsigned, width: u32) -> HostUnsigned {
+    pub fn MaskToWidth(&this, value: HostUnsigned, width: u32) -> HostUnsigned {
         if width >= (size_of<HostUnsigned>() * 8) as u32 { return value; }
         value & ((1 as HostUnsigned << width) - 1)
     }
 
 #[if !SVAROG]
-    fn FoldedFloat(&mut this, value: f64, _type: &HIRType) -> &mut HIRFloatLiteral {
+    pub fn FoldedFloat(&mut this, value: f64, _type: &HIRType) -> &mut HIRFloatLiteral {
         if value == value { return this.FloatLiteral(value, _type); }
         let quiet: u64 = 0x7FF8000000000000;
         this.FloatLiteral(unsafe { *(&quiet as *u64 as *f64) }, _type)
     }
 
-    fn SaturateToInteger(&this, value: f64, target: &HIRType) -> HostUnsigned {
+    pub fn SaturateToInteger(&this, value: f64, target: &HIRType) -> HostUnsigned {
         let width = target.Width();
         let limit = (1 as HostUnsigned << (width - 1)) - 1;
         let half = (1 as HostUnsigned << (width - 1)) as f64;
@@ -4517,9 +4599,27 @@ pub class HIRBuilder {
 
         this.MaskToWidth(raw, width)
     }
+
+    pub fn FloatToInteger(&this, value: f64, target: &HIRType) -> Option<HostUnsigned> {
+        if !this.IsWide(target) { return Some(this.SaturateToInteger(value, target)); }
+        if value != value { return Some(0); }
+        if value <= -1.0 && !target.IsSigned() { return Some(0); }
+        let limit = (1 as HostUnsigned << (size_of<HostUnsigned>() * 8 - 1) as HostUnsigned) as f64 * 2.0;
+        if value <= -1.0 || value >= limit { return None; }
+        Some(if value <= 0.0 { 0 } else { value as HostUnsigned })
+    }
+
+    pub fn IntegerToFloat(&this, value: HostUnsigned, source: &HIRType, target: &HIRType) -> f64 {
+        if source.IsSigned() && !this.IsWide(source) {
+            let signed = this.SignExtend(value, source.Width());
+            return if target.Width() == 32 { signed as f32 as f64 } else { signed as f64 };
+        }
+
+        if target.Width() == 32 { value as f32 as f64 } else { value as f64 }
+    }
 #[endif]
 
-    fn IsWide(&this, _type: &HIRType) -> bool {
+    pub fn IsWide(&this, _type: &HIRType) -> bool {
         _type.Width() > (size_of<HostUnsigned>() * 8) as u32
     }
 
@@ -4600,15 +4700,41 @@ pub class HIRBuilder {
         }
     }
 
+    fn Derive(&mut this, folded: &HIRExpression, open: bool, source: &HIRExpression) {
+        if folded.kind != HIRExpressionKind::Literal { return; }
+        let literal = unsafe { folded as &mut HIRLiteral };
+        literal.parameter = true;
+        if open { literal.open = Some(this.context.New<String>('(' + source.ToString() + ')')); }
+    }
+
+    fn CanFold(&this, kind: HIRBinaryKind, left: &HIRLiteral, right: &HIRLiteral) -> bool {
+        if left.kind != HIRLiteralKind::Integer || right.kind != HIRLiteralKind::Integer { return true; }
+        let (first, second) = ((left as &HIRIntegerLiteral).value, (right as &HIRIntegerLiteral).value);
+
+        match kind {
+            HIRBinaryKind::Divide | HIRBinaryKind::Modulo if second == 0 => false,
+            HIRBinaryKind::Add | HIRBinaryKind::Subtract | HIRBinaryKind::Multiply | HIRBinaryKind::Divide | HIRBinaryKind::Modulo => !this.Arithmetic(kind, first, second, left._type).overflow,
+            HIRBinaryKind::LeftShift | HIRBinaryKind::RightShift => second < left._type.Width() as HostUnsigned,
+            _ => true
+        }
+    }
+
     pub fn Unary(&mut this, kind: HIRUnaryKind, operand: &HIRExpression) -> &HIRExpression {
         if operand.kind == HIRExpressionKind::Literal && kind != HIRUnaryKind::AddressOf && kind != HIRUnaryKind::Dereference {
-            if let Some(folded) = this.FoldUnary(kind, operand as &HIRLiteral, operand._type) { return folded; }
+            let literal = operand as &HIRLiteral;
+
+            if !literal.parameter || kind != HIRUnaryKind::Negate || literal.kind != HIRLiteralKind::Integer || !this.Arithmetic(HIRBinaryKind::Subtract, 0, (literal as &HIRIntegerLiteral).value, operand._type).overflow {
+                if let Some(folded) = this.FoldUnary(kind, literal, operand._type) {
+                    if literal.parameter { this.Derive(folded, literal.open.IsSome(), this.context.New<HIRUnaryExpression>(kind, operand, operand._type, HIRExpressionCategory::Value, false)); }
+                    return folded;
+                }
+            }
         }
 
         this.context.New<HIRUnaryExpression>(kind, operand, operand._type, HIRExpressionCategory::Value, false)
     }
 
-    fn SignExtend(&this, value: HostUnsigned, width: u32) -> HostSigned {
+    pub fn SignExtend(&this, value: HostUnsigned, width: u32) -> HostSigned {
         let masked = this.MaskToWidth(value, width);
         if width >= (size_of<HostUnsigned>() * 8) as u32 { return masked as HostSigned; }
         let sign_bit = 1 as HostUnsigned << (width - 1);
@@ -4688,7 +4814,15 @@ pub class HIRBuilder {
 
     pub fn Binary(&mut this, kind: HIRBinaryKind, left: &HIRExpression, right: &HIRExpression, destructors: Vector<&HIRExpression>, _type: &HIRType) -> &HIRExpression {
         if left.kind == HIRExpressionKind::Literal && right.kind == HIRExpressionKind::Literal {
-            if let Some(folded) = this.FoldBinary(kind, left as &HIRLiteral, right as &HIRLiteral, _type) { return folded; }
+            let (first, second) = (left as &HIRLiteral, right as &HIRLiteral);
+            let parameter = first.parameter || second.parameter;
+
+            if !parameter || this.CanFold(kind, first, second) {
+                if let Some(folded) = this.FoldBinary(kind, first, second, _type) {
+                    if parameter { this.Derive(folded, first.open.IsSome() || second.open.IsSome(), this.context.New<HIRBinaryExpression>(kind, left, right, Vector<&HIRExpression>(), _type)); }
+                    return folded;
+                }
+            }
         }
 
         this.context.New<HIRBinaryExpression>(kind, left, right, destructors, _type)
@@ -4721,12 +4855,12 @@ pub class HIRBuilder {
 
 #[if !SVAROG]
                 if target.IsFloat() {
-                    Some(this.FloatLiteral(if value._type.IsInteger() && value._type.IsSigned() && !this.IsWide(value._type) { this.SignExtend(raw, value._type.Width()) as f64 } else { raw as f64 }, target))
+                    Some(this.FloatLiteral(this.IntegerToFloat(raw, value._type, target), target))
                 } else {
 #[endif]
                     let mut converted = raw;
 
-                    if value._type.IsInteger() && value._type.IsSigned() && target.Width() > value._type.Width() {
+                    if value._type.IsSigned() && target.Width() > value._type.Width() {
                         if this.IsWide(target) && this.Magnitude(raw, value._type).1 { return None; }
                         converted = this.SignExtend(raw, value._type.Width()) as HostUnsigned;
                     }
@@ -4742,7 +4876,7 @@ pub class HIRBuilder {
                 let value = (value as &HIRFloatLiteral).value;
 
                 if target.IsInteger() {
-                    Some(this.IntegerLiteral(this.SaturateToInteger(value, target), target))
+                    Some(this.IntegerLiteral(this.FloatToInteger(value, target)?, target))
                 } else {
                     Some(this.FloatLiteral(value, target))
                 }
@@ -4754,7 +4888,10 @@ pub class HIRBuilder {
 
     pub fn Cast(&mut this, value: &HIRExpression, _type: &HIRType) -> &HIRExpression {
         if value.kind == HIRExpressionKind::Literal {
-            if let Some(folded) = this.FoldCast(value as &HIRLiteral, _type) { return folded; }
+            if let Some(folded) = this.FoldCast(value as &HIRLiteral, _type) {
+                if (value as &HIRLiteral).parameter { this.Derive(folded, (value as &HIRLiteral).open.IsSome(), this.context.New<HIRCastExpression>(value, HIRCastMode::Direct, _type, Option<&HIRExpression>::None, _type)); }
+                return folded;
+            }
         }
 
         this.context.New<HIRCastExpression>(value, HIRCastMode::Direct, _type, Option<&HIRExpression>::None, _type)

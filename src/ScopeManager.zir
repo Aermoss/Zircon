@@ -60,6 +60,7 @@ pub class ScopeManager {
     pub arena = Arena(),
     state: &mut LookupState,
     pub lambdas = Vector<&mut HIRClosure>(),
+    pub hidden: Option<&mut Scope> = None,
     files = Map<u32, &mut Scope>(),
     pub current: &mut Scope;
 
@@ -472,13 +473,43 @@ pub class ScopeManager {
         None
     }
 
+    fn HasGeneric(&this, candidates: &Vector<&Symbol>) -> bool {
+        candidates.Iter().Any(|symbol| symbol.kind == SymbolKind::Generic)
+    }
+
+    fn ConstantsAt(&this, candidates: &Vector<&Symbol>, index: usize, scoped: bool) -> Vector<Option<&ASTConstantType>> {
+        let mut result = Vector<Option<&ASTConstantType>>();
+
+        for symbol in candidates {
+            if symbol.kind != SymbolKind::Generic { continue; }
+            let generic = symbol.generic.Unwrap();
+            if scoped && generic.declaration.kind == ASTDeclarationKind::Function { continue; }
+            if index < generic.types.Length() || generic.HasPack() { result.PushBack(HIRLowerer::Get().ConstantParameter(generic, index)); }
+        }
+
+        result
+    }
+
+    fn IsAccepted(&this, candidates: &Vector<&Symbol>, types: &Vector<&HIRType>) -> bool {
+        candidates.Iter().Any(|symbol| symbol.kind == SymbolKind::Generic && symbol.generic.Unwrap().types.Length() == types.Length() && HIRLowerer::Get().Accepts(symbol.generic.Unwrap(), types))
+    }
+
     fn LookupScope(&this, scope: &Scope, index: usize, path: &ASTPath) -> Option<&Scope> {
         let &segment = path.segments[index];
         let mut types = Vector<&HIRType>();
 
-        for _type in segment.types {
-            let resolved = HIRLowerer::Get().LowerType(_type)?;
-            types.PushBack(resolved);
+        if !segment.types.Empty() {
+            let candidates = this.Visible(scope, &segment.name, path.span);
+            if !this.HasGeneric(&candidates) { return None; }
+
+            for i in 0..segment.types.Length() {
+                let Some(resolved) = HIRLowerer::Get().LowerArgument(segment.types[i], HIRLowerer::Get().ArgumentConstant(segment.types[i], &this.ConstantsAt(&candidates, i, true))) else {
+                    HIRLowerer::Get().argument_failed = true;
+                    return None;
+                };
+
+                types.PushBack(resolved);
+            }
         }
 
         if !types.Empty() {
@@ -536,17 +567,25 @@ pub class ScopeManager {
     fn Applied(&this, candidates: Vector<&Symbol>, segment: &ASTPathSegment, path: &ASTPath) -> Vector<&Symbol> {
         let mut types = Vector<&HIRType>();
 
-        for _type in segment.types {
-            let Some(resolved) = HIRLowerer::Get().LowerType(_type) else { return Vector<&Symbol>(); };
+        if !segment.types.Empty() && !this.HasGeneric(&candidates) { return Vector<&Symbol>(); }
+
+        for i in 0..segment.types.Length() {
+            let Some(resolved) = HIRLowerer::Get().LowerArgument(segment.types[i], HIRLowerer::Get().ArgumentConstant(segment.types[i], &this.ConstantsAt(&candidates, i, false))) else {
+                HIRLowerer::Get().argument_failed = true;
+                return Vector<&Symbol>();
+            };
+
             types.PushBack(resolved);
         }
 
         let mut symbols = Vector<&Symbol>();
+        let accepted = !types.Empty() && this.IsAccepted(&candidates, &types);
 
         for symbol in candidates {
             if !types.Empty() {
                 if symbol.kind != SymbolKind::Generic { continue; }
                 let generic = symbol.generic.Unwrap();
+                if accepted && !generic.HasPack() && !HIRLowerer::Get().Accepts(generic, &types) { continue; }
                 this.Use(symbol, segment, path);
 
                 if generic.HasPack() {
@@ -685,6 +724,7 @@ pub class ScopeManager {
 
     pub fn Resolve(&this, path: &ASTPath, test: bool) -> Vector<&Symbol> {
         SemanticIndex::ReceivePath(path);
+        HIRLowerer::Get().argument_failed = false;
 
         if path.segments.Empty() {
             return Vector<&Symbol>();
@@ -769,6 +809,11 @@ pub class ScopeManager {
 
         if name.Empty() { return; }
 
+        if HIRLowerer::Get().argument_failed {
+            HIRLowerer::Get().argument_failed = false;
+            return;
+        }
+
         if let Some(import) = this.FailedImport(first, path.span) {
             this.ReportImport(import);
             return;
@@ -800,8 +845,25 @@ pub class ScopeManager {
             return;
         }
 
+        if path.segments.Length() == 1 && this.IsHiddenLocal(first) {
+            Logger::Log("'" + first + "' is only known while the program runs, a constant cannot use it.", path, LogSeverity::Error);
+            return;
+        }
+
         let hint = HIRLowerer::Get().MissingHint(first, path.span);
         Logger::Log("Symbol '" + (if hint.Empty() { name } else { first }) + "' not found." + hint, path, LogSeverity::Error);
+    }
+
+    fn IsHiddenLocal(&this, name: &String) -> bool {
+        let mut cursor: Option<&Scope> = if let Some(hidden) = this.hidden { Some(hidden) } else { None };
+
+        while let Some(scope) = cursor {
+            if scope.global { return false; }
+            if scope.Has(name) { return true; }
+            cursor = scope.Parent();
+        }
+
+        false
     }
 
     fn HiddenName(&this, module: &Module, name: &String) -> String {
@@ -924,6 +986,7 @@ pub class ScopeManager {
 
     pub fn ResolveType(&this, path: &ASTPath, test: bool) -> Vector<&Symbol> {
         SemanticIndex::ReceivePath(path);
+        HIRLowerer::Get().argument_failed = false;
 
         if path.segments.Empty() {
             return Vector<&Symbol>();
@@ -995,6 +1058,22 @@ pub class ScopeManager {
         let mut fallback: Option<&mut GenericDeclaration> = None;
         let mut fallback_types = Vector<&HIRType>();
         let (mut functions, mut generic_functions) = (false, false);
+        let mut arguments = Vector<&HIRType>();
+        let mut candidates = Vector<&Symbol>();
+        for symbol in symbols { if symbol.kind == SymbolKind::Generic && symbol.generic.Unwrap().declaration.kind == ASTDeclarationKind::Function { candidates.PushBack(symbol); } }
+
+        if !candidates.Empty() {
+            for i in 0..segment.types.Length() {
+                let Some(resolved) = HIRLowerer::Get().LowerArgument(segment.types[i], HIRLowerer::Get().ArgumentConstant(segment.types[i], &this.ConstantsAt(&candidates, i, false))) else {
+                    HIRLowerer::Get().inference_failed = true;
+                    return result;
+                };
+
+                arguments.PushBack(resolved);
+            }
+        }
+
+        let accepted = !arguments.Empty() && this.IsAccepted(&candidates, &arguments);
 
         for symbol in symbols {
             match symbol.kind {
@@ -1019,9 +1098,9 @@ pub class ScopeManager {
                         }
                     }
 
-                    for _type in segment.types {
-                        let Some(resolved) = HIRLowerer::Get().LowerType(_type) else { continue; };
-                        types.PushBack(resolved);
+                    if !segment.types.Empty() {
+                        if accepted && !generic.HasPack() && !HIRLowerer::Get().Accepts(generic, &arguments) { continue; }
+                        types = arguments.Copy();
                     }
 
                     if !function.pack_name.Empty() {

@@ -21,6 +21,9 @@ use src::Logger::{LogSeverity, Logger};
 use src::Scope::Scope;
 use src::Symbol::Symbol;
 
+const MAX_INSTANCES: usize = 4096;
+const MAX_DEPTH: usize = 128;
+
 pub class GenericInstance {
     pub generic: &mut GenericDeclaration,
     pub demanded = false,
@@ -121,17 +124,21 @@ pub class GenericDeclaration {
 
                 if instance.completed < HIRLoweringPass::Second && HIRLowerer::Get().current_pass >= HIRLoweringPass::Second {
                     instance.active = HIRLoweringPass::Second;
+                    HIRLowerer::Get().settling += 1;
                     HIRLowerer::Get().LowerClassDeclarationSecondPass(instance.declaration.Unwrap() as &mut HIRClassDeclaration, _class, instance.scope.Unwrap());
+                    HIRLowerer::Get().settling -= 1;
                     (instance.completed, instance.active) = (HIRLoweringPass::Second, HIRLoweringPass::None);
                 }
 
                 if instance.demanded && instance.completed < HIRLoweringPass::Third && HIRLowerer::Get().current_pass >= HIRLoweringPass::Third {
                     instance.active = HIRLoweringPass::Third;
+                    HIRLowerer::Get().settling += 1;
                     HIRLowerer::Get().LowerClassDeclarationThirdPass(instance.declaration.Unwrap() as &mut HIRClassDeclaration, _class, instance.scope.Unwrap());
+                    HIRLowerer::Get().settling -= 1;
                     (instance.completed, instance.active) = (HIRLoweringPass::Third, HIRLoweringPass::None);
                 }
 
-                if instance.demanded && instance.completed < HIRLoweringPass::Fourth && HIRLowerer::Get().current_pass >= HIRLoweringPass::Fourth {
+                if instance.demanded && instance.completed < HIRLoweringPass::Fourth && HIRLowerer::Get().current_pass >= HIRLoweringPass::Fourth && !HIRLowerer::Get().Postpones(instance) {
                     instance.active = HIRLoweringPass::Fourth;
                     HIRLowerer::Get().LowerClassDeclarationFourthPass(instance.declaration.Unwrap() as &mut HIRClassDeclaration, _class, instance.scope.Unwrap());
                     (instance.completed, instance.active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
@@ -150,17 +157,21 @@ pub class GenericDeclaration {
 
                 if instance.completed < HIRLoweringPass::Second && HIRLowerer::Get().current_pass >= HIRLoweringPass::Second {
                     instance.active = HIRLoweringPass::Second;
+                    HIRLowerer::Get().settling += 1;
                     HIRLowerer::Get().LowerStructureDeclarationSecondPass(instance.declaration.Unwrap() as &mut HIRStructureDeclaration, structure, instance.scope.Unwrap());
+                    HIRLowerer::Get().settling -= 1;
                     (instance.completed, instance.active) = (HIRLoweringPass::Second, HIRLoweringPass::None);
                 }
 
                 if instance.demanded && instance.completed < HIRLoweringPass::Third && HIRLowerer::Get().current_pass >= HIRLoweringPass::Third {
                     instance.active = HIRLoweringPass::Third;
+                    HIRLowerer::Get().settling += 1;
                     HIRLowerer::Get().LowerStructureDeclarationThirdPass(instance.declaration.Unwrap() as &mut HIRStructureDeclaration, structure, instance.scope.Unwrap());
+                    HIRLowerer::Get().settling -= 1;
                     (instance.completed, instance.active) = (HIRLoweringPass::Third, HIRLoweringPass::None);
                 }
 
-                if instance.demanded && instance.completed < HIRLoweringPass::Fourth && HIRLowerer::Get().current_pass >= HIRLoweringPass::Fourth {
+                if instance.demanded && instance.completed < HIRLoweringPass::Fourth && HIRLowerer::Get().current_pass >= HIRLoweringPass::Fourth && !HIRLowerer::Get().Postpones(instance) {
                     instance.active = HIRLoweringPass::Fourth;
                     HIRLowerer::Get().LowerStructureDeclarationFourthPass(instance.declaration.Unwrap() as &mut HIRStructureDeclaration, structure, instance.scope.Unwrap());
                     (instance.completed, instance.active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
@@ -179,17 +190,21 @@ pub class GenericDeclaration {
 
                 if instance.completed < HIRLoweringPass::Second && HIRLowerer::Get().current_pass >= HIRLoweringPass::Second {
                     instance.active = HIRLoweringPass::Second;
+                    HIRLowerer::Get().settling += 1;
                     HIRLowerer::Get().LowerVariantDeclarationSecondPass(instance.declaration.Unwrap() as &mut HIRVariantDeclaration, variant, instance.scope.Unwrap());
+                    HIRLowerer::Get().settling -= 1;
                     (instance.completed, instance.active) = (HIRLoweringPass::Second, HIRLoweringPass::None);
                 }
 
                 if instance.demanded && instance.completed < HIRLoweringPass::Third && HIRLowerer::Get().current_pass >= HIRLoweringPass::Third {
                     instance.active = HIRLoweringPass::Third;
+                    HIRLowerer::Get().settling += 1;
                     HIRLowerer::Get().LowerVariantDeclarationThirdPass(instance.declaration.Unwrap() as &mut HIRVariantDeclaration, variant, instance.scope.Unwrap());
+                    HIRLowerer::Get().settling -= 1;
                     (instance.completed, instance.active) = (HIRLoweringPass::Third, HIRLoweringPass::None);
                 }
 
-                if instance.demanded && instance.completed < HIRLoweringPass::Fourth && HIRLowerer::Get().current_pass >= HIRLoweringPass::Fourth {
+                if instance.demanded && instance.completed < HIRLoweringPass::Fourth && HIRLowerer::Get().current_pass >= HIRLoweringPass::Fourth && !HIRLowerer::Get().Postpones(instance) {
                     instance.active = HIRLoweringPass::Fourth;
                     HIRLowerer::Get().LowerVariantDeclarationFourthPass(instance.declaration.Unwrap() as &mut HIRVariantDeclaration, variant, instance.scope.Unwrap());
                     (instance.completed, instance.active) = (HIRLoweringPass::Fourth, HIRLoweringPass::None);
@@ -223,6 +238,7 @@ pub class GenericDeclaration {
         HIRLowerer::Get().module.probing = probing;
         HIRLowerer::Get().scope_manager.PopScope();
         HIRLowerer::Get().SwapFrame(&mut frame);
+        HIRLowerer::Get().CompletePostponed();
     }
 
     pub fn Complete(&mut this, instance: &mut GenericInstance) {
@@ -257,6 +273,7 @@ pub class GenericDeclaration {
             return None;
         }
 
+        if !HIRLowerer::Get().CheckValues(this, types, node.UnwrapOr(this.declaration)) { return None; }
         let mut existing: Option<&mut GenericInstance> = None;
 
         for current in this.instances {
@@ -279,8 +296,16 @@ pub class GenericDeclaration {
             }
         }
 
+        let opened = existing.IsNone() && this.IsOpened(types);
+
+        if existing.IsNone() && !opened && this.HasValue(types) && this.IsEndless() {
+            Logger::Log("The values given to '" + this.name + "' keep changing, using it with itself never ends.", node, LogSeverity::Error);
+            return None;
+        }
+
         if existing.IsNone() && !HIRLowerer::Get().CheckTypeSize(&this.name, types, node.UnwrapOr(this.declaration)) { return None; }
         let instance = if let Some(instance) = existing { instance } else { this.AddInstance(types, node) };
+        if opened { instance.rejected = true; }
 
         if instance.active == HIRLoweringPass::None {
             this.LowerInstance(instance);
@@ -289,6 +314,23 @@ pub class GenericDeclaration {
         }
 
         Some(instance)
+    }
+
+    fn HasValue(&this, types: &Vector<&HIRType>) -> bool {
+        types.Iter().Any(|_type| _type.IsValue())
+    }
+
+    fn IsOpened(&this, types: &Vector<&HIRType>) -> bool {
+        if !HIRLowerer::Get().module.probing || !this.HasValue(types) || this.declaration.kind == ASTDeclarationKind::Type { return false; }
+        if this.declaration.kind != ASTDeclarationKind::Function { return types.Iter().Any(|_type| _type.IsValue() && (*_type as &HIRValueType).IsDerived()); }
+        this.instances.Iter().Any(|instance| instance.probe && instance.active == HIRLoweringPass::Fourth)
+    }
+
+    fn IsEndless(&this) -> bool {
+        if this.instances.Length() > MAX_INSTANCES { return true; }
+        let mut depth: usize = 0;
+        for instance in this.instances { if instance.active != HIRLoweringPass::None { depth += 1; } }
+        depth > MAX_DEPTH
     }
 
     fn AddInstance(&mut this, types: &Vector<&HIRType>, node: Option<&ASTNode>) -> &mut GenericInstance {

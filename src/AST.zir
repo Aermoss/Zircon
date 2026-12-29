@@ -107,7 +107,7 @@ pub class ASTPath: ASTNode {
 }
 
 pub enum ASTTypeKind: u8 {
-    Never, Path, Pointer, Reference, Array, Tuple, Function;
+    Never, Path, Pointer, Reference, Array, Tuple, Function, Value, Constant;
 
     pub fn ToString(this) -> String {
         match this {
@@ -117,7 +117,9 @@ pub enum ASTTypeKind: u8 {
             ASTTypeKind::Reference => "Reference",
             ASTTypeKind::Array => "Array",
             ASTTypeKind::Tuple => "Tuple",
-            ASTTypeKind::Function => "Function"
+            ASTTypeKind::Function => "Function",
+            ASTTypeKind::Value => "Value",
+            ASTTypeKind::Constant => "Constant"
         }.ToString()
     }
 }
@@ -137,6 +139,30 @@ pub class ASTNeverType: ASTType {
 
     pub override fn ToString(&this) -> String {
         '!'.ToString()
+    }
+}
+
+pub class ASTValueType: ASTType {
+    pub expression: &ASTExpression;
+
+    ASTValueType(&mut this, expression: &ASTExpression, span: SourceSpan): ASTType(ASTTypeKind::Value, span) {
+        this.expression = expression;
+    }
+
+    pub override fn ToString(&this) -> String {
+        this.expression.ToString()
+    }
+}
+
+pub class ASTConstantType: ASTType {
+    pub _type: &ASTType;
+
+    ASTConstantType(&mut this, _type: &ASTType, span: SourceSpan): ASTType(ASTTypeKind::Constant, span) {
+        this._type = _type;
+    }
+
+    pub override fn ToString(&this) -> String {
+        this._type.ToString()
     }
 }
 
@@ -244,7 +270,7 @@ pub class ASTFunctionType: ASTType {
 }
 
 pub enum ASTPatternKind: u8 {
-    Wildcard, Rest, Literal, Range, Identifier, Tuple, Array, Field, Structure, Variant, Path, Or;
+    Wildcard, Rest, Literal, Range, Identifier, Binding, Tuple, Array, Field, Structure, Variant, Path, Or;
 
     pub fn ToString(this) -> String {
         match this {
@@ -253,6 +279,7 @@ pub enum ASTPatternKind: u8 {
             ASTPatternKind::Literal => "Literal",
             ASTPatternKind::Range => "Range",
             ASTPatternKind::Identifier => "Identifier",
+            ASTPatternKind::Binding => "Binding",
             ASTPatternKind::Tuple => "Tuple",
             ASTPatternKind::Array => "Array",
             ASTPatternKind::Field => "Field",
@@ -359,6 +386,15 @@ pub class ASTPathPattern: ASTPattern {
     }
 }
 
+pub class ASTBindingPattern: ASTPattern {
+    pub identifier: &ASTIdentifierPattern,
+    pub pattern: &ASTPattern;
+
+    ASTBindingPattern(&mut this, identifier: &ASTIdentifierPattern, pattern: &ASTPattern, span: SourceSpan): ASTPattern(ASTPatternKind::Binding, span) {
+        (this.identifier, this.pattern) = (identifier, pattern);
+    }
+}
+
 pub class ASTOrPattern: ASTPattern {
     pub patterns = Vector<&ASTPattern>();
 
@@ -369,7 +405,7 @@ pub enum ASTExpressionKind: u8 {
     Literal, Path, Unary, Binary, Call,
     PackSplat, MemberAccess, TupleAccess, IndexAccess, Cast,
     Assignment, Await, Range,
-    Block, If, While, Loop, For, Match, Return, Break, Continue, Try, Lambda;
+    Block, If, While, Loop, For, Match, Return, Break, Continue, Try, Lambda, Const;
 
     pub fn ToString(this) -> String {
         match this {
@@ -396,7 +432,8 @@ pub enum ASTExpressionKind: u8 {
             ASTExpressionKind::Break => "Break",
             ASTExpressionKind::Continue => "Continue",
             ASTExpressionKind::Try => "Try",
-            ASTExpressionKind::Lambda => "Lambda"
+            ASTExpressionKind::Lambda => "Lambda",
+            ASTExpressionKind::Const => "Const"
         }.ToString()
     }
 }
@@ -860,9 +897,22 @@ pub class ASTBlockExpression: ASTExpression {
     }
 }
 
+pub class ASTConstExpression: ASTExpression {
+    pub body: &ASTBlockExpression;
+
+    ASTConstExpression(&mut this, body: &ASTBlockExpression, span: SourceSpan): ASTExpression(ASTExpressionKind::Const, span) {
+        this.body = body;
+    }
+
+    pub override fn ToString(&this) -> String {
+        "const { ... }".ToString()
+    }
+}
+
 pub class ASTCondition {
     pub pattern: Option<&ASTPattern> = None,
-    pub expression: &ASTExpression;
+    pub expression: &ASTExpression,
+    pub next: Option<&ASTCondition> = None;
 
     ASTCondition(&mut this, expression: &ASTExpression) {
         this.expression = expression;
@@ -873,18 +923,18 @@ pub class ASTCondition {
     }
 
     pub fn ToString(&this) -> String {
-        if this.pattern.IsSome() {
-            return "let ... = " + this.expression.ToString();
-        }
-
-        this.expression.ToString()
+        let mut result = this.expression.ToString();
+        if this.pattern.IsSome() { result = "let ... = " + result; }
+        if let Some(next) = this.next { result += " && " + next.ToString(); }
+        result
     }
 }
 
 pub class ASTIfExpression: ASTExpression {
     pub condition: &ASTCondition,
     pub body: &ASTBlockExpression,
-    pub _else: Option<&ASTExpression>;
+    pub _else: Option<&ASTExpression>,
+    pub repeated = false;
 
     ASTIfExpression(&mut this, condition: &ASTCondition, body: &ASTBlockExpression, _else: Option<&ASTExpression>, span: SourceSpan): ASTExpression(ASTExpressionKind::If, span) {
         (this.condition, this.body, this._else) = (condition, body, _else);
@@ -912,7 +962,9 @@ pub class ASTWhileExpression: ASTExpression {
 
 pub class ASTLoopExpression: ASTExpression {
     pub body: &ASTBlockExpression,
-    pub label = String();
+    pub label = String(),
+    pub chained = false,
+    pub exits = false;
 
     ASTLoopExpression(&mut this, body: &ASTBlockExpression, span: SourceSpan): ASTExpression(ASTExpressionKind::Loop, span) {
         this.body = body;
@@ -1070,7 +1122,8 @@ pub class ASTLetStatement: ASTStatement {
 
 pub class ASTExpressionStatement: ASTStatement {
     pub expression: &ASTExpression,
-    pub semicolon: bool;
+    pub semicolon: bool,
+    pub discards = false;
 
     ASTExpressionStatement(&mut this, expression: &ASTExpression, semicolon: bool, span: SourceSpan): ASTStatement(ASTStatementKind::Expression, span) {
         (this.expression, this.semicolon) = (expression, semicolon);
@@ -1177,6 +1230,7 @@ pub class ASTFunctionDeclaration: ASTDeclaration {
     pub _virtual: bool,
     pub _override: bool,
     pub _unsafe: bool,
+    pub _const = false,
     pub _return: Option<&ASTType> = None,
     pub constructors = Vector<&ASTCallExpression>(),
     pub body: Option<&ASTBlockExpression> = None,
@@ -1355,7 +1409,8 @@ pub class ASTProtocolDeclaration: ASTDeclaration {
 pub class ASTTypeDeclaration: ASTDeclaration {
     pub name: String,
     pub _type: Option<&ASTType>,
-    pub types: Vector<String>;
+    pub types: Vector<String>,
+    pub bounds = Vector<Vector<&ASTType>>();
 
     ASTTypeDeclaration(&mut this, name: String, types: Vector<String>, _type: Option<&ASTType>, span: SourceSpan): ASTDeclaration(ASTDeclarationKind::Type, span) {
         (this.name, this.types, this._type) = (name, types, _type);

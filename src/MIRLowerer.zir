@@ -21,6 +21,7 @@ use std::set::Set;
 use std::sys::{HostSigned, HostUnsigned};
 use src::ABI::{ABIClassifier, ABIFunction, ABIPassMode, ABIValue};
 use src::AST::ASTNode;
+use src::Evaluator::Evaluator;
 use src::HIR::*;
 use src::Logger::{LogSeverity, Logger};
 use src::MIR::*;
@@ -29,6 +30,14 @@ use src::Mangler::Mangler;
 use src::Target::TargetInfo;
 
 const MAX_REPEATED_CONSTANT: usize = 64 * 1024 * 1024;
+
+#[if !SVAROG]
+fn FloatBits(value: f64, width: u32) -> HostUnsigned {
+    if width == 64 { return unsafe { *(&value as *f64 as *u64) }; }
+    let single = value as f32;
+    (unsafe { *(&single as *f32 as *u32) }) as HostUnsigned
+}
+#[endif]
 
 pub class MIRLowerer {
     pub context = MIRContext(),
@@ -1326,6 +1335,9 @@ pub class MIRLowerer {
 
                 return true;
             },
+            HIRPatternKind::Binding => {
+                return this.SwitchCaseValue((pattern as &HIRBindingPattern).pattern, width, values);
+            },
             _ => {
                 return false;
             }
@@ -1534,10 +1546,12 @@ pub class MIRLowerer {
         if let (Some(value), Some(destination)) = (_break.value, destination) {
             let slot = this.ExitSlot(destination, start);
             this.LowerControlExpression(value, Some(slot));
+            if this.builder.GetCurrentBlock().HasTerminator() { return; }
             this.LowerExit(&_break.temporaries, &_break.destructors, start);
             this.MoveExitValue(slot, destination);
         } else {
             if let Some(value) = _break.value { this.LowerControlExpression(value, None); }
+            if this.builder.GetCurrentBlock().HasTerminator() { return; }
             this.LowerExit(&_break.temporaries, &_break.destructors, start);
         }
 
@@ -1661,21 +1675,126 @@ pub class MIRLowerer {
         this.builder.ConstantStruct(fields, _type)
     }
 
-    fn VariantConstant(&mut this, literal: &HIRVariantLiteral) -> &MIRValue {
+    fn VariantConstant(&mut this, literal: &HIRVariantLiteral) -> Option<&MIRValue> {
         let _type = this.LowerType(literal._type);
 
-        if this.IsNullableVariant(literal._type) || literal.member.index == 0 {
-            return this.builder.ConstantNull(_type);
+        if this.IsNullableVariant(literal._type) {
+            if literal.fields.Empty() { return Some(this.builder.ConstantNull(_type)); }
+            let pointer = this.LowerConstantExpression(literal.fields[0])?;
+            let storage = (_type as &MIRStructureType).fields[0] as &MIRArrayType;
+            let mut elements = Vector<&MIRValue>();
+            elements.PushBack(this.builder.ConstantCast(MIRCastKind::PtrToInt, pointer, storage.element));
+            let mut fields = Vector<&MIRValue>();
+            fields.PushBack(this.builder.ConstantArray(elements, storage));
+            return Some(this.builder.ConstantStruct(fields, _type));
         }
 
+        let mut bytes = Vector<u8>();
+        bytes.Resize(literal._type.Size());
+        if !this.WriteConstant(&mut bytes, 0, literal) { return None; }
+        if bytes.Iter().All(|byte| *byte == 0) { return Some(this.builder.ConstantNull(_type)); }
         let storage = (_type as &MIRStructureType).fields[0] as &MIRArrayType;
+        let size = bytes.Length() / storage.length;
         let mut elements = Vector<&MIRValue>();
-        elements.PushBack(this.builder.ConstantInteger(literal.member.index as HostUnsigned, storage.element));
-        for _ in 1..storage.length { elements.PushBack(this.builder.ConstantInteger(0, storage.element)); }
+
+        for i in 0..storage.length {
+            let half = size_of<HostUnsigned>();
+            let element = this.builder.ConstantInteger(0, storage.element);
+
+            for j in 0..size {
+                let bits = bytes[i * size + j] as HostUnsigned << (j % half * 8) as HostUnsigned;
+                if j < half { element.value |= bits; } else { element.high |= bits; }
+            }
+
+            elements.PushBack(element);
+        }
 
         let mut fields = Vector<&MIRValue>();
         fields.PushBack(this.builder.ConstantArray(elements, storage));
-        this.builder.ConstantStruct(fields, _type)
+        Some(this.builder.ConstantStruct(fields, _type))
+    }
+
+    fn WriteConstant(&mut this, bytes: &mut Vector<u8>, offset: usize, expression: &HIRExpression) -> bool {
+        let _type = expression._type;
+
+        if expression.kind == HIRExpressionKind::Literal {
+            match (expression as &HIRLiteral).kind {
+                HIRLiteralKind::Array => {
+                    let array = expression as &HIRArrayLiteral;
+                    let size = _type.Element().Size();
+
+                    for i in 0.._type.Length() {
+                        if !this.WriteConstant(bytes, offset + i * size, array.elements[if array.repeat.IsSome() { 0 } else { i }]) { return false; }
+                    }
+
+                    return true;
+                },
+                HIRLiteralKind::Tuple => { return this.WriteFields(bytes, offset, 0, &(expression as &HIRTupleLiteral).elements); },
+                HIRLiteralKind::Structure => {
+                    let fields = &(expression as &HIRStructureLiteral).fields;
+                    for i in 0..fields.Length() { if !this.WriteConstant(bytes, offset + _type.FieldOffset(i), fields[i]) { return false; } }
+                    return true;
+                },
+                HIRLiteralKind::Variant => {
+                    let variant = expression as &HIRVariantLiteral;
+                    if this.IsNullableVariant(_type) { return variant.fields.Empty() || this.WriteConstant(bytes, offset, variant.fields[0]); }
+                    bytes[offset] = variant.member.index as u8;
+                    return this.WriteFields(bytes, offset, 1, &variant.fields);
+                },
+                _ => {}
+            }
+        }
+
+        let Some(value) = this.LowerConstantExpression(expression) else { return false; };
+        let mut bits = this.ConstantBits(value, _type);
+
+        if bits.IsNone() && expression.kind != HIRExpressionKind::Literal {
+            if let Some(computed) = Evaluator().Evaluate(expression) { return this.WriteConstant(bytes, offset, computed); }
+        }
+
+        let Some(halves) = bits else {
+            Logger::Log("A value of type '" + _type.Name() + "' in this enum cannot be stored in the program.", LogSeverity::Error);
+            return false;
+        };
+
+        let half = size_of<HostUnsigned>();
+        for i in 0.._type.Size() { bytes[offset + i] = ((if i < half { halves.0 } else { halves.1 }) >> (i % half * 8) as HostUnsigned) as u8; }
+        true
+    }
+
+    fn IsShiftAmount(&this, value: &MIRValue, width: u32) -> bool {
+        if value.kind != MIRValueKind::Constant || (value as &MIRConstant).kind != MIRConstantKind::Integer { return false; }
+        (value as &MIRConstantInteger).value < width as HostUnsigned && (value as &MIRConstantInteger).high == 0
+    }
+
+    fn ConstantBits(&this, value: &MIRValue, _type: &HIRType) -> Option<(HostUnsigned, HostUnsigned)> {
+        if value.kind != MIRValueKind::Constant { return None; }
+
+        match (value as &MIRConstant).kind {
+            MIRConstantKind::Integer => Some(((value as &MIRConstantInteger).value, (value as &MIRConstantInteger).high)),
+#[if !SVAROG]
+            MIRConstantKind::Float => Some((FloatBits((value as &MIRConstantFloat).value, _type.Width()), 0)),
+#[endif]
+            MIRConstantKind::Null | MIRConstantKind::Undef => Some((0, 0)),
+            MIRConstantKind::Expression if (value as &MIRConstantExpression).kind == MIRConstantExpressionKind::Unary => {
+                let unary = value as &MIRUnaryExpression;
+                if unary.kind != MIRUnaryKind::Neg { return None; }
+                let (low, high) = this.ConstantBits(unary.operand, _type)?;
+                Some((0 as HostUnsigned - low, !high + (if low == 0 { 1 } else { 0 })))
+            },
+            _ => None
+        }
+    }
+
+    fn WriteFields(&mut this, bytes: &mut Vector<u8>, offset: usize, mut position: usize, fields: &Vector<&HIRExpression>) -> bool {
+        for field in fields {
+            let remainder = position % field._type.Alignment();
+            if remainder != 0 { position += field._type.Alignment() - remainder; }
+            if !this.WriteConstant(bytes, offset + position, field) { return false; }
+            position += field._type.Size();
+        }
+
+        true
     }
 
     fn LowerConstantExpression(&mut this, expression: &HIRExpression) -> Option<&MIRValue> {
@@ -1743,7 +1862,7 @@ pub class MIRLowerer {
 
                     return Some(this.builder.ConstantStruct(fields, _type));
                 },
-                HIRLiteralKind::Variant => return Some(this.VariantConstant(literal as &HIRVariantLiteral)),
+                HIRLiteralKind::Variant => return this.VariantConstant(literal as &HIRVariantLiteral),
                 _ => {}
             }
         }
@@ -2934,7 +3053,7 @@ pub class MIRLowerer {
             }
         }
 
-        if (binary.kind == HIRBinaryKind::LeftShift || binary.kind == HIRBinaryKind::RightShift) && right.kind != MIRValueKind::Constant {
+        if (binary.kind == HIRBinaryKind::LeftShift || binary.kind == HIRBinaryKind::RightShift) && !this.IsShiftAmount(right, left_type.Width()) {
             right = this.builder.BuildBinary("shift.amount".ToString(), MIRBinaryKind::And, right, this.builder.ConstantInteger((left_type.Width() - 1) as HostUnsigned, result_type), result_type);
         }
 
@@ -3067,6 +3186,7 @@ pub class MIRLowerer {
             HIRPatternKind::Enumeration => this.TestEnumerationPattern(pattern as &HIREnumerationPattern, target),
             HIRPatternKind::Variant => this.TestVariantPattern(pattern as &HIRVariantPattern, target),
             HIRPatternKind::Or => this.TestOrPattern(pattern as &HIROrPattern, target),
+            HIRPatternKind::Binding => this.TestPattern((pattern as &HIRBindingPattern).pattern, target),
             HIRPatternKind::Dereference => this.TestPattern((pattern as &HIRDereferencePattern).pattern, this.builder.BuildLoad("pattern.deref".ToString(), target)),
             _ => this.builder.ConstantInteger(1, this.context.IntegerType(1))
         }
@@ -3433,6 +3553,11 @@ pub class MIRLowerer {
                 let dereference = pattern as &HIRDereferencePattern;
                 this.BindPattern(dereference.binding);
                 this.BindPattern(dereference.pattern);
+            },
+            HIRPatternKind::Binding => {
+                let bound = pattern as &HIRBindingPattern;
+                this.BindPattern(bound.binding);
+                this.BindPattern(bound.pattern);
             },
             HIRPatternKind::Or => {
                 this.BindOrPattern(pattern as &HIROrPattern);
