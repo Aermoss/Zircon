@@ -1,0 +1,47 @@
+name: Retry
+
+on:
+  workflow_run:
+    workflows: [Build]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency:
+  group: retry-${{ github.event.workflow_run.id }}
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+
+    steps:
+      - name: Restart jobs that found no runner.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPTS: 6
+        run: |
+          while true; do
+            read -r status conclusion attempt < <(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq '[.status, .conclusion // "none", .run_attempt] | @tsv') || { sleep 60; continue; }
+
+            if [[ $status != completed ]]; then sleep 60; continue; fi
+            if [[ $conclusion == success ]]; then echo "The build succeeded."; exit 0; fi
+            if (( attempt >= ATTEMPTS )); then echo "::warning::No runner was found in $attempt attempts."; exit 0; fi
+
+            jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN/attempts/$attempt/jobs?per_page=100" --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .id')
+            if [[ -z $jobs ]]; then echo "There is no job to restart."; exit 0; fi
+
+            for job in $jobs; do
+              messages=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message')
+              if [[ $messages != *"not acquired by Runner"* ]]; then echo "Job $job did not stop because of a missing runner."; exit 0; fi
+            done
+
+            echo "Attempt $attempt found no runner, restarting."
+            gh run rerun "$RUN" --failed
+            sleep 60
+          done
