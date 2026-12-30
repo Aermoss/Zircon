@@ -16,10 +16,11 @@
 
 use std::char::{CharIndices, Chars};
 use std::deref::Deref;
+use std::fmt::{DebugWriter, IntegerDigits};
 use std::hash::Hasher;
-use std::math::Min;
+use std::math::{Max, Min};
 use std::mem::{AllocateArray, free, memcpy};
-use std::panic::PanicIndex;
+use std::panic::{Panic, PanicIndex};
 use std::sys::{HostSigned, HostUnsigned};
 
 extern "C" {
@@ -395,6 +396,81 @@ fn FormatDouble(value: f64) -> String {
     FormatShortest(negative, fraction | (1 as u64 << 52), biased - 1075, fraction == 0 && biased > 1)
 }
 
+fn BigShiftRight(value: &Vector<u32>, bits: HostSigned) -> Vector<u32> {
+    let mut result = Vector<u32>();
+    let (offset, shift) = ((bits / 32) as usize, (bits % 32) as u32);
+
+    for i in offset..value.Length() {
+        let high = if shift != 0 && i + 1 < value.Length() { value[i + 1] << (32 - shift) } else { 0 };
+        result.PushBack((value[i] >> shift) | high);
+    }
+
+    result
+}
+
+fn BigRoundRight(value: &Vector<u32>, bits: HostSigned) -> Vector<u32> {
+    let mut result = BigShiftRight(value, bits);
+    let mut rest = value.Copy();
+    BigSubtract(&mut rest, &BigShiftLeft(&result, bits));
+    let half = BigCompare(&rest, &BigShiftLeft(&BigFrom(1), bits - 1));
+    let odd = !result.Empty() && (result[0] & 1) != 0;
+    if half > 0 || (half == 0 && odd) { result = BigAdd(&result, &BigFrom(1)); }
+    result
+}
+
+fn BigDigits(value: &Vector<u32>) -> String {
+    let mut parts = Vector<u32>();
+    let mut rest = value.Copy();
+
+    while BigBitLength(&rest) != 0 {
+        let mut remainder: u64 = 0;
+
+        for i in 0..rest.Length() {
+            let index = rest.Length() - 1 - i;
+            let current = (remainder << 32) | rest[index] as u64;
+            rest[index] = (current / 1000000000) as u32;
+            remainder = current % 1000000000;
+        }
+
+        while !rest.Empty() && rest[rest.Length() - 1] == 0 { rest.PopBack(); }
+        parts.PushBack(remainder as u32);
+    }
+
+    let mut result = String();
+
+    for i in 0..parts.Length() {
+        let digits = String::FromInteger(parts[parts.Length() - 1 - i] as HostUnsigned);
+        if i > 0 { for _ in digits.Length()..9 { result += '0'; } }
+        result += digits;
+    }
+
+    result
+}
+
+fn FormatFixed(value: f64, count: usize) -> String {
+    if value != value { return "nan".ToString(); }
+    let mut copy = value;
+    let bits = unsafe { *((&mut copy as *mut f64) as *mut u64) };
+    let (negative, biased, fraction) = ((bits >> 63) != 0, ((bits >> 52) & 0x7FF) as HostSigned, bits & 0xFFFFFFFFFFFFF);
+    if biased == 0x7FF { return (if negative { "-inf" } else { "inf" }).ToString(); }
+    let (mantissa, exponent) = if biased == 0 { (fraction, -1074 as HostSigned) } else { (fraction | (1 as u64 << 52), biased - 1075) };
+
+    let mut number = BigFrom(mantissa);
+    BigTimesPowerOfTen(&mut number, count as HostSigned);
+    let digits = BigDigits(&if exponent >= 0 { BigShiftLeft(&number, exponent) } else { BigRoundRight(&number, -exponent) });
+
+    let mut text = String();
+    for _ in digits.Length()..(count + 1) { text += '0'; }
+    text += digits;
+
+    let point = text.Length() - count;
+    let mut result = if negative { "-".ToString() } else { String() };
+    result += text[..point];
+    if count > 0 { result += '.'; }
+    result += text[point..];
+    result
+}
+
 fn FormatSingle(value: f32) -> String {
     if value != value { return "nan".ToString(); }
     let mut copy = value;
@@ -411,7 +487,9 @@ pub unsafe fn FromC(pointer: *i8) -> String {
     unsafe { slice(pointer as *u8, strlen(pointer)) }.ToValidUtf8()
 }
 
-pub class String: Comparable, Hashable, Display, Deref {
+static mut EMPTY: [u8; 1] = [0];
+
+pub class String: Comparable, Hashable, Display, Debug, Deref {
     data: *mut u8 = null,
     length: usize = 0,
     capacity: usize = 0;
@@ -446,26 +524,32 @@ pub class String: Comparable, Hashable, Display, Deref {
     pub fn Length(&this) -> usize { this.length }
 
     fn Allocate(&mut this, length: usize) {
+        if length == 0 {
+            (this.data, this.length, this.capacity) = (unsafe { &mut EMPTY[0] as *mut u8 }, 0, 0);
+            return;
+        }
+
         (this.data, this.length, this.capacity) = (AllocateArray<u8>(length + 1), length, length);
         unsafe { this.data[length] = 0; }
     }
 
     fn Release(&mut this) {
-        unsafe { free(this.data as *mut void); }
-        (this.data, this.length, this.capacity) = (null, 0, 0);
+        if this.capacity != 0 { unsafe { free(this.data as *mut void); } }
+        this.Allocate(0);
     }
 
     fn Append(&mut this, string: *u8, count: usize) {
+        if count == 0 { return; }
         let length = this.length + count;
 
-        if this.data != null && length <= this.capacity {
+        if length <= this.capacity {
             unsafe { memcpy((this.data + this.length), string, count); }
         } else {
-            let capacity = if length > this.capacity * 2 { length } else { this.capacity * 2 };
+            let capacity = if this.capacity == 0 { length } else { Max(Max(length, this.capacity * 2), 16) };
             let data = AllocateArray<u8>(capacity + 1);
-            if this.data != null { unsafe { memcpy(data, this.data, this.length); } }
+            unsafe { memcpy(data, this.data, this.length); }
             unsafe { memcpy((data + this.length), string, count); }
-            unsafe { free(this.data as *mut void); }
+            if this.capacity != 0 { unsafe { free(this.data as *mut void); } }
             (this.data, this.capacity) = (data, capacity);
         }
 
@@ -475,21 +559,23 @@ pub class String: Comparable, Hashable, Display, Deref {
 
     pub fn Clear(&mut this) {
         this.Release();
-        this.Allocate(0);
     }
 
-    pub fn FromInteger(mut value: HostUnsigned, base: HostUnsigned) -> String {
+    pub fn Reserve(&mut this, capacity: usize) {
+        if capacity <= this.capacity { return; }
+        if capacity == !0usize { Panic("The requested size does not fit in memory."); }
+        let data = AllocateArray<u8>(capacity + 1);
+        unsafe { memcpy(data, this.data, this.length + 1); }
+        if this.capacity != 0 { unsafe { free(this.data as *mut void); } }
+        (this.data, this.capacity) = (data, capacity);
+    }
+
+    pub fn FromInteger(value: HostUnsigned, base: HostUnsigned) -> String {
         if base < 2 || base > 36 { String() }
         else if value == 0 { "0".ToString() }
         else {
-            let mut result = String();
-
-            while value > 0 {
-                result += "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[(value % base) as usize] as char;
-                value /= base;
-            }
-
-            result.Reverse()
+            let mut buffer = [0u8; 64];
+            String(IntegerDigits(value, base, false, &mut buffer))
         }
     }
 
@@ -585,6 +671,10 @@ pub class String: Comparable, Hashable, Display, Deref {
     pub fn FromFloat(value: f64) -> String {
         FormatDouble(value)
     }
+
+    pub fn FromFixed(value: f64, digits: usize) -> String {
+        FormatFixed(value, digits)
+    }
 #[endif]
 
     pub fn FromBytes(bytes: &[u8]) -> Option<String> {
@@ -597,6 +687,10 @@ pub class String: Comparable, Hashable, Display, Deref {
 
     pub fn ToString(&this) -> String {
         this.Copy()
+    }
+
+    pub fn WriteDebug(&this, out: &mut DebugWriter) {
+        (**this).WriteDebug(out);
     }
 
     pub fn Hash(&this) -> HostUnsigned {
@@ -637,7 +731,6 @@ pub class String: Comparable, Hashable, Display, Deref {
     pub fn operator*=(&mut this, count: usize) -> &mut String {
         if count <= 0 {
             this.Release();
-            this.Allocate(0);
             this
         } else {
             let temp = this.Copy();
@@ -778,8 +871,8 @@ extend &str: Comparable, Hashable, Display {
         this.Length() == 0
     }
 
-    pub fn ToString(this) -> String {
-        String(this)
+    pub fn ToString(&this) -> String {
+        String(*this)
     }
 
     fn ParseUnsigned(this, start: usize, base: HostUnsigned) -> Option<HostUnsigned> {
@@ -1174,53 +1267,106 @@ pub protocol Display {
     fn ToString(&this) -> String;
 }
 
-extend bool: Display { pub fn ToString(this) -> String { (if this { "true" } else { "false" }).ToString() } }
-extend u8: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
-extend u16: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
-extend u32: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
-extend usize: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
-extend i8: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }
-extend i16: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }
-extend i32: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }
-extend isize: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }
+extend bool: Display {
+    pub fn ToString(&this) -> String {
+        (if *this { "true" } else { "false" }).ToString()
+    }
+}
+
+extend u8: Display {
+    pub fn ToString(&this) -> String {
+        String::FromInteger(*this as HostUnsigned)
+    }
+}
+
+extend u16: Display {
+    pub fn ToString(&this) -> String {
+        String::FromInteger(*this as HostUnsigned)
+    }
+}
+
+extend u32: Display {
+    pub fn ToString(&this) -> String {
+        String::FromInteger(*this as HostUnsigned)
+    }
+}
+
+extend usize: Display {
+    pub fn ToString(&this) -> String {
+        String::FromInteger(*this as HostUnsigned)
+    }
+}
+
+extend i8: Display {
+    pub fn ToString(&this) -> String {
+        String::FromInteger(*this as HostSigned)
+    }
+}
+
+extend i16: Display {
+    pub fn ToString(&this) -> String {
+        String::FromInteger(*this as HostSigned)
+    }
+}
+
+extend i32: Display {
+    pub fn ToString(&this) -> String {
+        String::FromInteger(*this as HostSigned)
+    }
+}
+
+extend isize: Display {
+    pub fn ToString(&this) -> String {
+        String::FromInteger(*this as HostSigned)
+    }
+}
+
 #[if !SVAROG]
-extend u64: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostUnsigned) } }
-extend i64: Display { pub fn ToString(this) -> String { String::FromInteger(this as HostSigned) } }
-extend f32: Display { pub fn ToString(this) -> String { FormatSingle(this) } }
-extend f64: Display { pub fn ToString(this) -> String { String::FromFloat(this) } }
+extend u64: Display {
+    pub fn ToString(&this) -> String {
+        String::FromInteger(*this as HostUnsigned)
+    }
+}
+
+extend i64: Display {
+    pub fn ToString(&this) -> String {
+        String::FromInteger(*this as HostSigned)
+    }
+}
+
+extend f32: Display {
+    pub fn ToString(&this) -> String {
+        FormatSingle(*this)
+    }
+}
+
+extend f64: Display {
+    pub fn ToString(&this) -> String {
+        String::FromFloat(*this)
+    }
+}
 #[endif]
 
 extend<A: Display, B: Display> (A, B): Display {
     pub fn ToString(&this) -> String {
-        let mut result = "(".ToString();
-        result += this.0.ToString();
-        result += ", ";
-        result += this.1.ToString();
-        result += ")";
-        result
+        f"({this.0}, {this.1})"
     }
 }
 
 extend<A: Display, B: Display, C: Display> (A, B, C): Display {
     pub fn ToString(&this) -> String {
-        let mut result = "(".ToString();
-        result += this.0.ToString();
-        result += ", ";
-        result += this.1.ToString();
-        result += ", ";
-        result += this.2.ToString();
-        result += ")";
-        result
+        f"({this.0}, {this.1}, {this.2})"
     }
 }
 
 extend<T: Display> &[T]: Display {
     pub fn ToString(&this) -> String {
-        let mut result = "[".ToString();
+        let (mut result, mut first) = ("[".ToString(), true);
 
-        for i in 0..this.Length() {
-            if i > 0 { result += ", "; }
-            result += this[i].ToString();
+        for value in *this {
+            if !first { result += ", "; }
+            first = false;
+            result += f"{value}";
         }
 
         result += "]";

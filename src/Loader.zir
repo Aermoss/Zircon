@@ -40,14 +40,42 @@ pub class Loader {
     includes = Vector<(String, SourceSpan)>(),
     pub dependencies = Set<String>(),
     prelude: Option<&mut Module> = None,
+    roots = Map<String, String>(),
     pub modules = Vector<&mut Module>();
 
     Loader(&mut this, parser: &mut Parser, include_paths: Vector<String>, defines: Set<String>) {
         (this.parser, this.include_paths, this.defines) = (parser, include_paths, defines);
+        this.AddRoots();
     }
 
     Loader(&mut this, store: &mut UnitStore, include_paths: Vector<String>, defines: Set<String>) {
         (this.parser, this.store, this.include_paths, this.defines) = (&mut store.parser, Some(store), include_paths, defines);
+        this.AddRoots();
+    }
+
+    fn AddRoots(&mut this) {
+        for i in 0..this.include_paths.Length() {
+            if let Ok(folder) = AbsolutePath(&this.include_paths[i]) { this.roots[PathKey(&folder)] = if i == 0 { String() } else { PathKey(&folder) }; }
+        }
+    }
+
+    pub fn PackageOf(&this, file: &Path) -> String {
+        let (mut folder, mut first, mut second, mut nested) = (file.Parent(), file.Stem(), String(), false);
+
+        while !folder.Empty() {
+            if let Some(root) = this.roots.Get(PathKey(&folder)) {
+                if nested && first == "std" { return first; }
+                if nested && first == "vendor" { return first + "::" + second; }
+                return root.Copy();
+            }
+
+            (first, second, nested) = (folder.FileName(), first, true);
+            let parent = folder.Parent();
+            if parent == folder { break; }
+            folder = parent;
+        }
+
+        String()
     }
 
     pub fn IsModule(&this, key: &String) -> bool {
@@ -221,7 +249,9 @@ pub class Loader {
         for dependency in unit.dependencies { this.dependencies.Insert(dependency.Copy()); }
         let module = this.arena.New<Module>(name, unit.files.Copy(), unit.declarations.Copy(), unit.deprecated.Copy());
         if module.packaged { module.digest = this.Digest(&unit.tokens); }
-        this.loaded[PathKey(AbsolutePath(file).UnwrapOr(Path(file)))] = module;
+        let path = AbsolutePath(file).UnwrapOr(Path(file));
+        module.package = this.PackageOf(&path);
+        this.loaded[PathKey(&path)] = module;
 
         for declaration in unit.uses {
             for item in declaration.items { this.Resolve(item); }

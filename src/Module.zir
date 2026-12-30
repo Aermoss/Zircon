@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use std::set::Set;
+use std::map::Map;
 use std::sys::HostUnsigned;
 use src::AST::*;
 use src::Scope::Scope;
@@ -29,7 +29,7 @@ pub class Import {
     pub alias: String,
     pub glob: bool,
     pub item: Option<&ASTUseItem> = None,
-    pub public: bool,
+    pub visibility: ASTVisibility,
     pub node: &ASTDeclaration,
     pub span: SourceSpan,
     pub parent: SourceSpan,
@@ -42,18 +42,30 @@ pub class Import {
     pub busy = false;
 
     Import(&mut this, item: &ASTUseItem, declaration: &ASTUseDeclaration, scope: &Scope) {
-        (this.path, this.alias, this.glob, this.public) = (item.rest.Copy(), item.alias.Copy(), item.glob, declaration.exported);
+        (this.path, this.alias, this.glob, this.visibility) = (item.rest.Copy(), item.alias.Copy(), item.glob, declaration.visibility);
         (this.node, this.span, this.parent, this.module, this.scope) = (declaration, item.span, item.parent, item.module, scope);
     }
 
     Import(&mut this, module: &mut Import, owner: &mut Module) {
-        (this.path, this.alias, this.glob, this.public) = (Vector<String>(), module.alias.Copy(), false, module.public);
+        (this.path, this.alias, this.glob, this.visibility) = (Vector<String>(), module.alias.Copy(), false, module.visibility);
         (this.node, this.span, this.parent, this.module, this.scope) = (module.node, module.span, module.parent, Some(owner), module.scope);
         this.optional = true;
     }
 
     pub fn Used(&this) -> bool {
         this.used || (this.twin.IsSome() && this.twin.Unwrap().used)
+    }
+
+    pub fn IsShared(&this) -> bool {
+        this.visibility != ASTVisibility::Private
+    }
+
+    pub fn IsOpenTo(&this, viewer: Option<&Module>) -> bool {
+        match this.visibility {
+            ASTVisibility::Private => false,
+            ASTVisibility::Package => if let Some(module) = this.scope.module { module.IsOpen(this.visibility, viewer) } else { false },
+            _ => true
+        }
     }
 
     pub fn Brings(&this, name: &String) -> bool {
@@ -79,7 +91,8 @@ pub class Module {
     pub files: Vector<u32>,
     pub declarations: Vector<&ASTDeclaration>,
     deprecated: Vector<SourceSpan>,
-    pub exported = Set<String>(),
+    pub package = String(),
+    pub exported = Map<String, ASTVisibility>(),
     pub library: bool,
     pub packaged: bool,
     pub digest: HostUnsigned = 0,
@@ -91,11 +104,27 @@ pub class Module {
         if !this.name.Empty() { this.segments = this.name.Split("::"); }
         this.packaged = !this.segments.Empty() && this.segments[0] == "std";
         this.library = this.packaged || (!this.segments.Empty() && this.segments[0] == "vendor");
-        for declaration in this.declarations { this.Export(declaration, declaration.exported); }
+        for declaration in this.declarations { this.Export(declaration); }
+    }
+
+    pub fn Title(&this) -> String {
+        if this.name.Empty() { "the main file".ToString() } else { "'" + this.name + "'" }
     }
 
     pub fn IsDeprecated(&this, span: SourceSpan) -> bool {
         this.deprecated.Iter().Any(|block| block.file == span.file && block.start <= span.start && span.end <= block.end)
+    }
+
+    pub fn IsOpen(&this, visibility: ASTVisibility, viewer: Option<&Module>) -> bool {
+        match visibility {
+            ASTVisibility::Private => false,
+            ASTVisibility::Package => viewer.IsSome() && viewer.Unwrap().package == this.package,
+            _ => true
+        }
+    }
+
+    pub fn Exports(&this, name: &String, viewer: Option<&Module>) -> bool {
+        this.exported.Contains(name) && this.IsOpen(*this.exported.Get(name).Unwrap(), viewer)
     }
 
     fn IsFunction(&this, declaration: &ASTDeclaration, name: &str) -> bool {
@@ -109,24 +138,30 @@ pub class Module {
         this.declarations.Iter().Any(|declaration| this.IsFunction(declaration, name))
     }
 
-    fn Export(&mut this, declaration: &ASTDeclaration, exported: bool) {
+    fn Export(&mut this, name: &String, visibility: ASTVisibility) {
+        if let Some(known) = this.exported.Get(name) { if *known == ASTVisibility::Public { return; } }
+        this.exported[name.Copy()] = visibility;
+    }
+
+    fn Export(&mut this, declaration: &ASTDeclaration) {
         if declaration.kind == ASTDeclarationKind::Extern {
-            for nested in (declaration as &ASTExternDeclaration).declarations { this.Export(nested, exported || nested.exported); }
+            for nested in (declaration as &ASTExternDeclaration).declarations { this.Export(nested); }
             return;
         }
 
-        if !exported { return; }
+        let visibility = declaration.visibility;
+        if visibility == ASTVisibility::Private { return; }
 
         match declaration.kind {
-            ASTDeclarationKind::Function => { this.exported.Insert((declaration as &ASTFunctionDeclaration).name.Copy()); },
-            ASTDeclarationKind::Class => { this.exported.Insert((declaration as &ASTClassDeclaration).name.Copy()); },
-            ASTDeclarationKind::Structure => { this.exported.Insert((declaration as &ASTStructureDeclaration).name.Copy()); },
-            ASTDeclarationKind::Enumeration => { this.exported.Insert((declaration as &ASTEnumerationDeclaration).name.Copy()); },
-            ASTDeclarationKind::Variant => { this.exported.Insert((declaration as &ASTVariantDeclaration).name.Copy()); },
-            ASTDeclarationKind::Constant => { this.exported.Insert((declaration as &ASTConstantDeclaration).name.Copy()); },
-            ASTDeclarationKind::Static => { this.exported.Insert((declaration as &ASTStaticDeclaration).name.Copy()); },
-            ASTDeclarationKind::Protocol => { this.exported.Insert((declaration as &ASTProtocolDeclaration).name.Copy()); },
-            ASTDeclarationKind::Type => { this.exported.Insert((declaration as &ASTTypeDeclaration).name.Copy()); },
+            ASTDeclarationKind::Function => { this.Export(&(declaration as &ASTFunctionDeclaration).name, visibility); },
+            ASTDeclarationKind::Class => { this.Export(&(declaration as &ASTClassDeclaration).name, visibility); },
+            ASTDeclarationKind::Structure => { this.Export(&(declaration as &ASTStructureDeclaration).name, visibility); },
+            ASTDeclarationKind::Enumeration => { this.Export(&(declaration as &ASTEnumerationDeclaration).name, visibility); },
+            ASTDeclarationKind::Variant => { this.Export(&(declaration as &ASTVariantDeclaration).name, visibility); },
+            ASTDeclarationKind::Constant => { this.Export(&(declaration as &ASTConstantDeclaration).name, visibility); },
+            ASTDeclarationKind::Static => { this.Export(&(declaration as &ASTStaticDeclaration).name, visibility); },
+            ASTDeclarationKind::Protocol => { this.Export(&(declaration as &ASTProtocolDeclaration).name, visibility); },
+            ASTDeclarationKind::Type => { this.Export(&(declaration as &ASTTypeDeclaration).name, visibility); },
             _ => {}
         }
     }

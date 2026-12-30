@@ -44,6 +44,7 @@ pub class MIRLowerer {
     builder: MIRBuilder,
     target_info: TargetInfo,
     pub interrupt: Option<&u32> = None,
+    source: Option<&HIRModule> = None,
     bindings = Map<*HIRIdentifierPattern, &MIRValue>(),
     parameters = Map<*HIRDeclaration, &MIRValue>(),
     temporaries = Map<*HIRExpression, &MIRValue>(),
@@ -87,6 +88,7 @@ pub class MIRLowerer {
     pub fn Lower(&mut this, module: &HIRModule) -> Option<&mut MIRModule> {
         this.module = Some(this.context.New<MIRModule>());
         this.builder = MIRBuilder(&mut this.context, this.module.Unwrap());
+        this.source = Some(module);
         this.LowerModule(module);
 
         for (_, (field, redundant)) in this.default_fields {
@@ -277,7 +279,7 @@ pub class MIRLowerer {
         }
 
         if function.instance.IsSome() || !this.namespaces.Empty() || !ModuleSegments(function).Empty() { return false; }
-        function.public || function.foreign || function.name == "Main"
+        function.IsPublic() || function.foreign || function.name == "Main"
     }
 
     fn SetOwner(&this, lowered: &mut MIRLinkableDeclaration, declaration: &HIRTypedDeclaration, shared: bool) {
@@ -475,7 +477,7 @@ pub class MIRLowerer {
     }
 
     fn LowerFunctionDeclarationFirstPass(&mut this, function: &HIRFunctionDeclaration) {
-        if function.deferred { return; }
+        if !this.source.Unwrap().Uses(function) { return; }
         let mut name = function.name.Copy();
 
         if function.abi == HIRDeclarationABI::Native && !function.no_mangle {
@@ -535,7 +537,7 @@ pub class MIRLowerer {
     }
 
     fn LowerFunctionDeclarationSecondPass(&mut this, function: &HIRFunctionDeclaration) {
-        if function.body.IsNone() { return; }
+        if function.body.IsNone() || !this.source.Unwrap().Uses(function) { return; }
         this.builder.SetCurrentFunction(this.declarations[function] as &mut MIRFunctionDeclaration);
         this.builder.SetCurrentBlock(this.builder.BuildBlock("entry".ToString()));
         let abi = this.ClassifyDeclaration(function);
@@ -772,7 +774,7 @@ pub class MIRLowerer {
         this.shared_owner = _class.instance.IsSome();
         this.namespaces.PushBack(Mangler::MangleName(&_class.name, &types, ModuleSegments(_class)));
 
-        if !_class.vtable.Empty() {
+        if this.source.Unwrap().HasVTable(_class) {
             let _type = this.context.ArrayType(this.context.PointerType(this.context.IntegerType(8)), _class.vtable.Length());
             let vtable = this.builder.BuildStatic(Mangler::MangleName("vtable".ToString(), Vector<&HIRType>(), this.namespaces.Copy()), _type, false, None, MIRDeclarationLinkage::External);
             this.SetOwner(vtable, _class, true);
@@ -796,7 +798,7 @@ pub class MIRLowerer {
     }
 
     fn LowerClassDeclarationFourthPass(&mut this, _class: &HIRClassDeclaration) {
-        if !_class.vtable.Empty() {
+        if this.source.Unwrap().HasVTable(_class) {
             let pointer = this.context.PointerType(this.context.IntegerType(8));
             let mut entries = Vector<&MIRValue>();
 
@@ -924,13 +926,11 @@ pub class MIRLowerer {
     }
 
     fn LowerExtendDeclarationFirstPass(&mut this, _extend: &HIRExtendDeclaration) {
-        this.namespaces.PushBack(Mangler::MangleName(&_extend.name, Vector<&HIRType>(), this.namespaces.Copy()));
-
         for method in _extend.methods {
+            this.namespaces.PushBack(Mangler::MangleName(&_extend.name, Vector<&HIRType>(), ModuleSegments(method)));
             this.LowerFunctionDeclarationFirstPass(method);
+            this.namespaces.PopBack();
         }
-
-        this.namespaces.PopBack();
     }
 
     fn LowerExtendDeclarationSecondPass(&mut this, _extend: &HIRExtendDeclaration) {

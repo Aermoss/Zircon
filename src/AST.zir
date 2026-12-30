@@ -405,7 +405,7 @@ pub enum ASTExpressionKind: u8 {
     Literal, Path, Unary, Binary, Call,
     PackSplat, MemberAccess, TupleAccess, IndexAccess, Cast,
     Assignment, Await, Range,
-    Block, If, While, Loop, For, Match, Return, Break, Continue, Try, Lambda, Const;
+    Block, If, While, Loop, For, Match, Return, Break, Continue, Try, Lambda, Const, Format, FormatPart;
 
     pub fn ToString(this) -> String {
         match this {
@@ -433,7 +433,9 @@ pub enum ASTExpressionKind: u8 {
             ASTExpressionKind::Continue => "Continue",
             ASTExpressionKind::Try => "Try",
             ASTExpressionKind::Lambda => "Lambda",
-            ASTExpressionKind::Const => "Const"
+            ASTExpressionKind::Const => "Const",
+            ASTExpressionKind::Format => "Format",
+            ASTExpressionKind::FormatPart => "FormatPart"
         }.ToString()
     }
 }
@@ -909,6 +911,89 @@ pub class ASTConstExpression: ASTExpression {
     }
 }
 
+pub enum ASTAlignment: u8 {
+    Default, Left, Center, Right
+}
+
+pub enum ASTFormatSize {
+    None, Number(usize), Value(&ASTExpression);
+
+    pub fn IsNone(&this) -> bool {
+        match this {
+            ASTFormatSize::None => true,
+            _ => false
+        }
+    }
+
+    pub fn ToString(&this) -> String {
+        match this {
+            ASTFormatSize::None => String(),
+            ASTFormatSize::Number(value) => value.ToString(),
+            ASTFormatSize::Value(_) => "::Size(0)".ToString()
+        }
+    }
+}
+
+pub class ASTFormatSpec {
+    pub fill = ' ',
+    pub alignment = ASTAlignment::Default,
+    pub sign = false,
+    pub prefix = false,
+    pub zero = false,
+    pub width = ASTFormatSize::None,
+    pub precision = ASTFormatSize::None,
+    pub kind: Option<char> = None,
+    pub span: SourceSpan;
+
+    ASTFormatSpec(&mut this, span: SourceSpan) {
+        this.span = span;
+    }
+
+    pub fn IsDebug(&this) -> bool {
+        this.kind.IsSome() && this.kind.Unwrap() == '?'
+    }
+
+    pub fn Values(&this) -> Vector<&ASTExpression> {
+        let mut result = Vector<&ASTExpression>();
+        if let ASTFormatSize::Value(width) = this.width { result.PushBack(width); }
+        if let ASTFormatSize::Value(precision) = this.precision { result.PushBack(precision); }
+        result
+    }
+}
+
+pub enum ASTFormatPurpose: u8 {
+    Write, Append, View, Copy, Text
+}
+
+pub class ASTFormatPart: ASTExpression {
+    pub expression: &ASTExpression,
+    pub format: Option<Unique<ASTFormatSpec>> = None,
+    pub purpose = ASTFormatPurpose::Write;
+
+    ASTFormatPart(&mut this, expression: &ASTExpression, purpose: ASTFormatPurpose): ASTExpression(ASTExpressionKind::FormatPart, expression.span) {
+        this.expression = expression;
+        this.purpose = purpose;
+    }
+
+    ASTFormatPart(&mut this, expression: &ASTExpression): ASTExpression(ASTExpressionKind::FormatPart, expression.span) {
+        this.expression = expression;
+    }
+
+    pub override fn ToString(&this) -> String {
+        "{" + this.expression.ToString() + "}"
+    }
+}
+
+pub class ASTFormatExpression: ASTExpression {
+    pub parts = Vector<&ASTFormatPart>();
+
+    ASTFormatExpression(&mut this, span: SourceSpan): ASTExpression(ASTExpressionKind::Format, span) {}
+
+    pub override fn ToString(&this) -> String {
+        "f\"...\"".ToString()
+    }
+}
+
 pub class ASTCondition {
     pub pattern: Option<&ASTPattern> = None,
     pub expression: &ASTExpression,
@@ -1177,9 +1262,26 @@ pub enum ASTDeclarationKind: u8 {
     }
 }
 
+pub enum ASTVisibility: u8 {
+    Private, Package, Readable, Public;
+
+    pub fn Prefix(this) -> &str {
+        match this {
+            ASTVisibility::Private => "",
+            ASTVisibility::Package => "pub(package) ",
+            ASTVisibility::Readable => "pub(get) ",
+            ASTVisibility::Public => "pub "
+        }
+    }
+
+    pub fn Refusal(this) -> &str {
+        if this == ASTVisibility::Package { "is only open to its own package." } else { "is private." }
+    }
+}
+
 pub class ASTDeclaration: ASTNode {
     pub kind: ASTDeclarationKind,
-    pub exported = false,
+    pub visibility = ASTVisibility::Private,
     pub name_span: SourceSpan,
     pub extent: SourceSpan,
     pub type_spans = Vector<(String, SourceSpan)>(),
@@ -1187,6 +1289,10 @@ pub class ASTDeclaration: ASTNode {
 
     ASTDeclaration(&mut this, kind: ASTDeclarationKind, span: SourceSpan): ASTNode(ASTNodeKind::Declaration, span) {
         (this.kind, this.name_span, this.extent) = (kind, span, span);
+    }
+
+    pub fn IsPublic(&this) -> bool {
+        this.visibility == ASTVisibility::Public
     }
 }
 
@@ -1219,7 +1325,6 @@ pub class ASTFunctionDeclaration: ASTDeclaration {
     pub track_caller: bool,
     pub must_use: bool,
     pub inline: ASTInlineKind,
-    pub public: bool,
     pub name: String,
     pub instance_kind = ::ASTInstanceKind::None,
     pub parameters = Vector<&ASTParameterDeclaration>(),
@@ -1239,10 +1344,11 @@ pub class ASTFunctionDeclaration: ASTDeclaration {
     pub where_clauses = Vector<(&ASTType, Vector<&ASTType>)>(),
     pub subjects = Vector<&ASTType>(),
     pub generic = false,
+    pub malformed = false,
     pub constructor = false;
 
-    ASTFunctionDeclaration(&mut this, name: String, public: bool, no_mangle: bool, track_caller: bool, must_use: bool, inline: ASTInlineKind, _virtual: bool, _override: bool, _unsafe: bool, span: SourceSpan): ASTDeclaration(ASTDeclarationKind::Function, span) {
-        (this.name, this.public, this.no_mangle, this.track_caller, this.must_use, this.inline) = (name, public, no_mangle, track_caller, must_use, inline);
+    ASTFunctionDeclaration(&mut this, name: String, no_mangle: bool, track_caller: bool, must_use: bool, inline: ASTInlineKind, _virtual: bool, _override: bool, _unsafe: bool, span: SourceSpan): ASTDeclaration(ASTDeclarationKind::Function, span) {
+        (this.name, this.no_mangle, this.track_caller, this.must_use, this.inline) = (name, no_mangle, track_caller, must_use, inline);
         (this._virtual, this._override, this._unsafe) = (_virtual, _override, _unsafe);
     }
 }
@@ -1250,11 +1356,10 @@ pub class ASTFunctionDeclaration: ASTDeclaration {
 pub class ASTFieldDeclaration: ASTDeclaration {
     pub name: String,
     pub _type: Option<&ASTType>,
-    pub initializer: Option<&ASTExpression>,
-    pub public: bool;
+    pub initializer: Option<&ASTExpression>;
 
-    ASTFieldDeclaration(&mut this, name: String, _type: Option<&ASTType>, initializer: Option<&ASTExpression>, public: bool, span: SourceSpan): ASTDeclaration(ASTDeclarationKind::Field, span) {
-        (this.name, this._type, this.initializer, this.public) = (name, _type, initializer, public);
+    ASTFieldDeclaration(&mut this, name: String, _type: Option<&ASTType>, initializer: Option<&ASTExpression>, span: SourceSpan): ASTDeclaration(ASTDeclarationKind::Field, span) {
+        (this.name, this._type, this.initializer) = (name, _type, initializer);
     }
 }
 

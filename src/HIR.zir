@@ -19,7 +19,7 @@ use std::map::Map;
 use std::ptr::SameObject;
 use std::set::Set;
 use std::sys::{HostSigned, HostUnsigned};
-use src::AST::{ASTClassDeclaration, ASTExpression, ASTFunctionDeclaration, ASTLambdaExpression, ASTNode, ASTProtocolDeclaration};
+use src::AST::{ASTClassDeclaration, ASTExpression, ASTFunctionDeclaration, ASTLambdaExpression, ASTNode, ASTProtocolDeclaration, ASTVisibility};
 use src::Generic::{GenericDeclaration, GenericInstance};
 use src::Logger::{LogSeverity, Logger};
 use src::Module::Module;
@@ -336,6 +336,8 @@ pub class HIRType: Equatable {
             }
 
             false
+        } else if this.IsPointer() && !this.IsNullPointer() {
+            this.Pointee().ContainsLiteral()
         } else {
             this.IsLiteral()
         }
@@ -367,7 +369,11 @@ pub class HIRType: Equatable {
         if this.IsNever() && Logger::HasError() { return 100; }
 
         if other.IsInferred() {
-            if this.IsReference() { return this.Pointee().ScoreParameter(other) - (if this.Pointee().IsVariant() { 3 } else { 0 }); }
+            if this.IsReference() {
+                let score = this.Pointee().ScoreParameter(other);
+                return if score > 3 && this.Pointee().IsVariant() { score - 3 } else { score };
+            }
+
             let instance = HIRLowerer::Get().InstanceOf(this);
             return if instance.IsSome() && SameObject(instance.Unwrap().generic, (other as &HIRInferredType).generic) { 90 } else { 0 };
         }
@@ -397,12 +403,19 @@ pub class HIRType: Equatable {
 
                 if left.width == right.width && left.signed == right.signed && left.native == right.native {
                     return 100;
-                } return 1;
+                } return 4;
             } else if this.IsFloat() && other.IsFloat() {
                 if (this as &HIRFloatType).width == (other as &HIRFloatType).width {
                     return 100;
-                } return 1;
+                } return 4;
             } return 0;
+        }
+
+        if this.kind != HIRTypeKind::Pointer && other.IsReference() && other.Pointee().IsLiteral() && !other.Pointee().IsInferred() {
+            if this.IsReference() && this.IsMutable() && !other.IsMutable() { return 0; }
+            let score = (if this.IsReference() { this.Pointee() } else { this }).ScoreParameter(other.Pointee());
+            if this.IsReference() { return if score > 1 && this.IsMutable() != other.IsMutable() { score - 1 } else { score }; }
+            return if score == 100 { 97 } else { 0 };
         }
 
         if this.IsSlice() {
@@ -412,7 +425,7 @@ pub class HIRType: Equatable {
 
             if other.IsReference() && other.Pointee().IsSlice() {
                 let score = this.ScoreParameter(other.Pointee());
-                return if score == 0 { 0 } else { score - 3 };
+                return if score > 3 { score - 3 } else { score };
             }
 
             if other.IsSlice() {
@@ -463,12 +476,13 @@ pub class HIRType: Equatable {
 
         if this.IsReference() {
             let score = this.Pointee().ScoreParameter(other);
-            if score != 0 { return score - 3; }
+            if score != 0 { return if score > 3 { score - 3 } else { 1 }; }
         }
 
         if other.IsReference() {
             let score = this.ScoreParameter(other.Pointee());
-            if score != 0 { return score - 3; }
+            if score != 100 && (this.IsTuple() || this.IsArray()) { return 0; }
+            if score != 0 { return if score > 3 { score - 3 } else { 1 }; }
         }
 
         if this.IsPointer() && other.IsPointer() {
@@ -851,9 +865,8 @@ pub class HIRType: Equatable {
                 continue;
             }
 
-            if method.public || HIRLowerer::Get().IsCurrentType(this) {
-                result.PushBack(method);
-            } *found = true;
+            if HIRLowerer::Get().CanUse(method) { result.PushBack(method); }
+            *found = true;
         }
 
         if !found && this.IsClass() && name != "operator=" && (this as &HIRClassType).declaration.parent.IsSome() && HIRLowerer::Get().DeclaredGenericMethod(this, name).IsNone() {
@@ -3640,7 +3653,7 @@ pub fn ModuleSegments(declaration: &HIRTypedDeclaration) -> Vector<String> {
 
 pub class HIRFunctionDeclaration: HIRLinkableDeclaration {
     pub no_mangle: bool,
-    pub public: bool,
+    pub visibility: ASTVisibility,
     pub parameters: Vector<&HIRParameterDeclaration>,
     pub _return: &HIRType,
     pub body: Option<&HIRBlockExpression> = None,
@@ -3653,6 +3666,7 @@ pub class HIRFunctionDeclaration: HIRLinkableDeclaration {
     pub infers_return = false,
     pub referenced = false,
     pub deferred = false,
+    pub used = false,
     pub failed = false,
     pub synthesized = false,
     pub inherited = false,
@@ -3667,14 +3681,22 @@ pub class HIRFunctionDeclaration: HIRLinkableDeclaration {
     pub abstract: bool,
     pub virtual_index: isize = -1;
 
-    HIRFunctionDeclaration(&mut this, name: String, parameters: Vector<&HIRParameterDeclaration>, _return: &HIRType, _type: &HIRType, no_mangle: bool, public: bool, abi: HIRDeclarationABI, node: Option<&ASTFunctionDeclaration>, _virtual: bool, _override: bool, _unsafe: bool, abstract: bool): HIRLinkableDeclaration(HIRDeclarationKind::Function, name, _type, abi, HIRDeclarationLinkage::External) {
-        (this.parameters, this._return, this.no_mangle, this.public, this.node) = (parameters, _return, no_mangle, public, node);
+    HIRFunctionDeclaration(&mut this, name: String, parameters: Vector<&HIRParameterDeclaration>, _return: &HIRType, _type: &HIRType, no_mangle: bool, visibility: ASTVisibility, abi: HIRDeclarationABI, node: Option<&ASTFunctionDeclaration>, _virtual: bool, _override: bool, _unsafe: bool, abstract: bool): HIRLinkableDeclaration(HIRDeclarationKind::Function, name, _type, abi, HIRDeclarationLinkage::External) {
+        (this.parameters, this._return, this.no_mangle, this.visibility, this.node) = (parameters, _return, no_mangle, visibility, node);
         (this._virtual, this._override, this._unsafe, this.abstract) = (_virtual, _override, _unsafe, abstract);
     }
 
     HIRFunctionDeclaration(&mut this, name: String, parameters: Vector<&HIRParameterDeclaration>, _return: &HIRType, _type: &HIRType, node: &ASTFunctionDeclaration, linkage: HIRDeclarationLinkage): HIRLinkableDeclaration(HIRDeclarationKind::Function, name, _type, HIRDeclarationABI::Native, linkage) {
-        (this.parameters, this._return, this.no_mangle, this.public, this.node) = (parameters, _return, false, false, Some(node));
+        (this.parameters, this._return, this.no_mangle, this.visibility, this.node) = (parameters, _return, false, ASTVisibility::Private, Some(node));
         (this._virtual, this._override, this._unsafe, this.abstract) = (false, false, false, false);
+    }
+
+    pub fn IsPublic(&this) -> bool {
+        this.visibility == ASTVisibility::Public
+    }
+
+    pub fn IsMalformed(&this) -> bool {
+        this.poisoned || this.parameters.Iter().Any(|parameter| parameter.poisoned)
     }
 
     pub fn IsTemplate(&this) -> bool {
@@ -3687,6 +3709,22 @@ pub class HIRFunctionDeclaration: HIRLinkableDeclaration {
         for i in 0..left.Length() { if !left[i].IsSame(right[i]) { return false; } }
         true
     }
+
+    pub fn SameCall(&this, other: &HIRFunctionDeclaration) -> bool {
+        let (left, right) = (this._type.Parameters(), other._type.Parameters());
+        if this.SameParameters(other) { return true; }
+        if left.Empty() || left.Length() != right.Length() || !this.IsMethod() || !other.IsMethod() || this._type.IsVariadic() != other._type.IsVariadic() { return false; }
+        for i in 1..left.Length() { if !left[i].IsSame(right[i]) { return false; } }
+        let (first, second) = (if left[0].IsReference() { left[0].Pointee() } else { left[0] }, if right[0].IsReference() { right[0].Pointee() } else { right[0] });
+        !this.ChangesReceiver() && !other.ChangesReceiver() && first.IsSame(second)
+    }
+
+    fn ChangesReceiver(&this) -> bool {
+        let receiver = this._type.Parameters()[0];
+        receiver.IsReference() && receiver.IsMutable()
+    }
+
+    pub fn IsMethod(&this) -> bool { !this.parameters.Empty() && this.parameters[0].name == "this" }
 
     pub fn IsDeclaredBy(&this, node: &ASTFunctionDeclaration) -> bool {
         match this.node {
@@ -3722,11 +3760,11 @@ pub class HIRFunctionDeclaration: HIRLinkableDeclaration {
 pub class HIRFieldDeclaration: HIRTypedDeclaration {
     pub index: usize,
     pub initializer: Option<&ASTExpression>,
-    pub public: bool,
+    pub visibility: ASTVisibility,
     pub scope: Option<&mut Scope>;
 
-    HIRFieldDeclaration(&mut this, name: String, _type: &HIRType, index: usize, initializer: Option<&ASTExpression>, public: bool, scope: Option<&mut Scope>): HIRTypedDeclaration(HIRDeclarationKind::Field, name, _type) {
-        (this.index, this.initializer, this.public, this.scope) = (index, initializer, public, scope);
+    HIRFieldDeclaration(&mut this, name: String, _type: &HIRType, index: usize, initializer: Option<&ASTExpression>, visibility: ASTVisibility, scope: Option<&mut Scope>): HIRTypedDeclaration(HIRDeclarationKind::Field, name, _type) {
+        (this.index, this.initializer, this.visibility, this.scope) = (index, initializer, visibility, scope);
     }
 
     pub fn HasUndefDefault(&this) -> bool {
@@ -3755,6 +3793,7 @@ pub class HIRClassDeclaration: HIRTypedDeclaration {
     pub node: Option<&ASTClassDeclaration> = None,
     pub vtable = Vector<&HIRFunctionDeclaration>(),
     pub vtable_ready = false,
+    pub used_vtable = false,
     pub vptr = false;
 
     HIRClassDeclaration(&mut this, name: String, context: &mut HIRContext): HIRTypedDeclaration(HIRDeclarationKind::Class, name, context.ClassType(this)) {}
@@ -4037,36 +4076,11 @@ pub class HIRExtensionRegistry {
         this.methods.AsSlice()[index].1.Iter().Any(|entry| SameObject(entry.1, function))
     }
 
-    pub fn HasPrivateMethod(&this, _type: &HIRType, name: &String) -> bool {
-        if let Some(index) = this.methods.Index(name) {
-            for entry in this.methods.AsSlice()[index].1 {
-                if entry.0 == _type && !entry.1.public { return true; }
-            }
-        }
-
-        false
-    }
-
-    pub fn GetCandidates(&this, _type: &HIRType, name: &String, node: Option<&ASTNode>, test: bool) -> Vector<&HIRFunctionDeclaration> {
+    pub fn Methods(&this, _type: &HIRType, name: &String) -> Vector<&HIRFunctionDeclaration> {
         let mut result = Vector<&HIRFunctionDeclaration>();
-        let mut found = false;
 
         if let Some(index) = this.methods.Index(name) {
-            for entry in this.methods.AsSlice()[index].1 {
-                if entry.0 != _type { continue; }
-
-                if entry.1.public || HIRLowerer::Get().IsCurrentType(_type) {
-                    result.PushBack(entry.1);
-                } found = true;
-            }
-        }
-
-        if result.Empty() && !test {
-            if found {
-                Logger::Log("Method '" + name + "' is not accessible.", node, LogSeverity::Error);
-            } else {
-                Logger::Log("Invalid arguments for method: '" + name + "'.", node, LogSeverity::Error);
-            }
+            for entry in this.methods.AsSlice()[index].1 { if entry.0 == _type { result.PushBack(entry.1); } }
         }
 
         result
@@ -4128,10 +4142,62 @@ pub class HIRAssemblyDeclaration: HIRDeclaration {
 pub class HIRModule {
     pub declarations = Vector<&HIRDeclaration>(),
     pub probes = Vector<&HIRDeclaration>(),
-    pub probing = false;
+    pub probing = false,
+    pub settled = false;
+
+    pub fn Settle(&mut this) {
+        this.settled = true;
+
+        for declaration in this.declarations {
+            for function in this.Functions(declaration) { function.used = !function.deferred; }
+
+            if declaration.kind == HIRDeclarationKind::Class {
+                let _class = unsafe { declaration as &mut HIRClassDeclaration };
+                _class.used_vtable = _class.vtable_ready;
+            }
+        }
+    }
+
+    pub fn Uses(&this, function: &HIRFunctionDeclaration) -> bool {
+        !function.deferred && (!this.settled || function.used)
+    }
+
+    pub fn HasVTable(&this, _class: &HIRClassDeclaration) -> bool {
+        !_class.vtable.Empty() && (!this.settled || _class.used_vtable)
+    }
+
+    fn Functions(&this, declaration: &HIRDeclaration) -> Vector<&mut HIRFunctionDeclaration> {
+        let mut functions = Vector<&mut HIRFunctionDeclaration>();
+
+        match declaration.kind {
+            HIRDeclarationKind::Function => { functions.PushBack(unsafe { declaration as &mut HIRFunctionDeclaration }); },
+            HIRDeclarationKind::Extend => { functions = (declaration as &HIRExtendDeclaration).methods.Copy(); },
+            HIRDeclarationKind::Class => {
+                let _class = declaration as &HIRClassDeclaration;
+                functions = _class.methods.Copy();
+                functions += _class.constructors.Copy();
+                if let Some(destructor) = _class.destructor { functions.PushBack(destructor); }
+            },
+            HIRDeclarationKind::Structure => {
+                let structure = declaration as &HIRStructureDeclaration;
+                functions = structure.methods.Copy();
+                if let Some(copy_constructor) = structure.copy_constructor { functions.PushBack(copy_constructor); }
+                if let Some(destructor) = structure.destructor { functions.PushBack(destructor); }
+            },
+            HIRDeclarationKind::Variant => {
+                let variant = declaration as &HIRVariantDeclaration;
+                functions = variant.methods.Copy();
+                if let Some(copy_constructor) = variant.copy_constructor { functions.PushBack(copy_constructor); }
+                if let Some(destructor) = variant.destructor { functions.PushBack(destructor); }
+            },
+            _ => {}
+        }
+
+        functions
+    }
 
     pub fn Add(&mut this, declaration: &HIRDeclaration) {
-        if this.probing {
+        if this.probing || this.settled {
             this.probes.PushBack(declaration);
         } else {
             this.declarations.PushBack(declaration);
@@ -4873,7 +4939,8 @@ pub class HIRBuilder {
             },
 #[if !SVAROG]
             HIRLiteralKind::Float => {
-                let value = (value as &HIRFloatLiteral).value;
+                let stored = (value as &HIRFloatLiteral).value;
+                let value = if value._type.Width() == 32 { (stored as f32) as f64 } else { stored };
 
                 if target.IsInteger() {
                     Some(this.IntegerLiteral(this.FloatToInteger(value, target)?, target))
@@ -5080,8 +5147,8 @@ pub class HIRBuilder {
         this.context.New<HIRParameterDeclaration>(name, _type, node)
     }
 
-    pub fn BuildFunctionDeclaration(&mut this, name: String, parameters: Vector<&HIRParameterDeclaration>, _return: &HIRType, _type: &HIRType, no_mangle: bool, public: bool, abi: HIRDeclarationABI, node: Option<&ASTFunctionDeclaration>, _virtual: bool, _override: bool, _unsafe: bool, abstract: bool) -> &mut HIRFunctionDeclaration {
-        this.context.New<HIRFunctionDeclaration>(name, parameters, _return, _type, no_mangle, public, abi, node, _virtual, _override, _unsafe, abstract)
+    pub fn BuildFunctionDeclaration(&mut this, name: String, parameters: Vector<&HIRParameterDeclaration>, _return: &HIRType, _type: &HIRType, no_mangle: bool, visibility: ASTVisibility, abi: HIRDeclarationABI, node: Option<&ASTFunctionDeclaration>, _virtual: bool, _override: bool, _unsafe: bool, abstract: bool) -> &mut HIRFunctionDeclaration {
+        this.context.New<HIRFunctionDeclaration>(name, parameters, _return, _type, no_mangle, visibility, abi, node, _virtual, _override, _unsafe, abstract)
     }
 
     pub fn BuildLambdaDeclaration(&mut this, name: String, parameters: Vector<&HIRParameterDeclaration>, _return: &HIRType, _type: &HIRType, node: &ASTFunctionDeclaration) -> &mut HIRFunctionDeclaration {
@@ -5096,8 +5163,8 @@ pub class HIRBuilder {
         this.function
     }
 
-    pub fn BuildFieldDeclaration(&mut this, name: String, _type: &HIRType, index: usize, initializer: Option<&ASTExpression>, public: bool, scope: Option<&mut Scope>) -> &mut HIRFieldDeclaration {
-        this.context.New<HIRFieldDeclaration>(name, _type, index, initializer, public, scope)
+    pub fn BuildFieldDeclaration(&mut this, name: String, _type: &HIRType, index: usize, initializer: Option<&ASTExpression>, visibility: ASTVisibility, scope: Option<&mut Scope>) -> &mut HIRFieldDeclaration {
+        this.context.New<HIRFieldDeclaration>(name, _type, index, initializer, visibility, scope)
     }
 
     pub fn BuildClassDeclaration(&mut this, name: String) -> &mut HIRClassDeclaration {

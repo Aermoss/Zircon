@@ -1,0 +1,472 @@
+/*
+ * Copyright 2025-2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::panic::Panic;
+use std::sys::{HostSigned, HostUnsigned};
+
+pub fn IntegerDigits(mut value: HostUnsigned, base: HostUnsigned, lower: bool, buffer: &mut [u8; 64]) -> &str {
+    let mut start = buffer.Length();
+
+    loop {
+        let digit = (value % base) as u8;
+        start -= 1;
+        buffer[start] = if digit < 10 { b'0' + digit } else if lower { b'a' + digit - 10 } else { b'A' + digit - 10 };
+        value /= base;
+        if value == 0 { break; }
+    }
+
+    unsafe { buffer[start..] as &str }
+}
+
+pub fn WriteUnsigned(value: HostUnsigned, out: &mut String) {
+    let mut buffer = [0u8; 64];
+    out += IntegerDigits(value, 10, false, &mut buffer);
+}
+
+pub fn WriteBoolean(value: bool, out: &mut String) {
+    out += if value { "true" } else { "false" };
+}
+
+pub fn WriteSigned(value: HostSigned, out: &mut String) {
+    if value < 0 { out += '-'; }
+    WriteUnsigned(if value < 0 { !(value as HostUnsigned) + 1 } else { value as HostUnsigned }, out);
+}
+
+pub struct TextMark {
+    start: usize,
+    length: usize
+}
+
+pub fn Mark(text: &String) -> TextMark {
+    TextMark { start: text.Data() as usize, length: text.Length() }
+}
+
+pub fn WriteView(text: &str, mark: &TextMark, out: &mut String) {
+    let start = text.AsBytes().Data() as usize;
+
+    if start < mark.start || start >= mark.start + mark.length {
+        out += text;
+        return;
+    }
+
+    let offset = start - mark.start;
+    let whole: &str = out;
+    out += whole[offset..(offset + text.Length())];
+}
+
+pub enum Alignment: u8 {
+    Default, Left, Center, Right
+}
+
+pub struct Format {
+    pub fill: char,
+    pub alignment: Alignment,
+    pub sign: bool,
+    pub prefix: bool,
+    pub zero: bool,
+    pub width: usize,
+    pub precision: Option<usize>,
+    pub kind: char;
+
+    fn Fill(&this, count: usize, out: &mut String) {
+        for _ in 0..count { out += this.fill; }
+    }
+
+    fn Align(&this, text: &str, alignment: Alignment, out: &mut String) {
+        let length = text.Chars().Count();
+        let space = if length < this.width { this.width - length } else { 0 };
+
+        let before = match if this.alignment == Alignment::Default { alignment } else { this.alignment } {
+            Alignment::Right => space,
+            Alignment::Center => space / 2,
+            _ => 0
+        };
+
+        this.Fill(before, out);
+        out += text;
+        this.Fill(space - before, out);
+    }
+
+    fn WriteDigits(&this, negative: bool, prefix: &str, digits: &str, out: &mut String) {
+        let sign = if negative { "-" } else if this.sign && digits != "nan" { "+" } else { "" };
+        let length = sign.Length() + prefix.Length() + digits.Length();
+
+        if this.zero && digits[0].IsAsciiHexDigit() {
+            out += sign;
+            out += prefix;
+            for _ in length..this.width { out += '0'; }
+            out += digits;
+            return;
+        }
+
+        if this.width <= length {
+            out += sign;
+            out += prefix;
+            out += digits;
+            return;
+        }
+
+        this.Align(&(sign + prefix + digits), Alignment::Right, out);
+    }
+
+    fn WriteInteger(&this, value: HostUnsigned, negative: bool, out: &mut String) {
+        let (base, prefix): (HostUnsigned, &str) = match this.kind {
+            'x' | 'X' => (16, "0x"),
+            'b' => (2, "0b"),
+            'o' => (8, "0o"),
+            _ => (10, "")
+        };
+
+        let mut buffer = [0u8; 64];
+        this.WriteDigits(negative, if this.prefix { prefix } else { "" }, IntegerDigits(value, base, this.kind == 'x', &mut buffer), out);
+    }
+}
+
+@track_caller
+pub fn Size(value: usize) -> usize {
+    if value > 65535 { Panic("A width or a number of digits can be at most 65535."); }
+    value
+}
+
+pub fn WriteText(text: &str, format: &Format, out: &mut String) {
+    let mut length = text.Length();
+
+    if let Some(precision) = format.precision {
+        if let Some(end) = text.CharIndices().Skip(precision).Next() { length = end.0; }
+    }
+
+    format.Align(text[..length], Alignment::Left, out);
+}
+
+pub fn WriteNumber(text: &str, format: &Format, out: &mut String) {
+    format.WriteDigits(text.StartsWith('-'), "", if text.StartsWith('-') { text[1..] } else { text }, out);
+}
+
+pub fn WriteUnsigned(value: HostUnsigned, format: &Format, out: &mut String) {
+    format.WriteInteger(value, false, out);
+}
+
+pub fn WriteSigned(value: HostSigned, format: &Format, out: &mut String) {
+    format.WriteInteger(if value < 0 { !(value as HostUnsigned) + 1 } else { value as HostUnsigned }, value < 0, out);
+}
+
+#[if !SVAROG]
+pub fn WriteFloat(value: f64, format: &Format, out: &mut String) {
+    WriteNumber(&String::FromFixed(value, format.precision.UnwrapOr(6)), format, out);
+}
+#[endif]
+
+pub fn WriteDebug<T: Debug>(value: &T, format: &Format, out: &mut String) {
+    if format.width == 0 {
+        value.WriteDebug(&mut DebugWriter(out, format.prefix));
+        return;
+    }
+
+    let mut text = String();
+    value.WriteDebug(&mut DebugWriter(&mut text, format.prefix));
+    format.Align(&text, Alignment::Left, out);
+}
+
+pub protocol Debug {
+    fn WriteDebug(&this, out: &mut DebugWriter);
+}
+
+pub class DebugWriter {
+    text: &mut String,
+    pretty: bool,
+    depth: usize = 0;
+
+    DebugWriter(&mut this, text: &mut String, pretty: bool) {
+        this.text = text;
+        this.pretty = pretty;
+    }
+
+    pub fn Write(&mut this, text: &str) {
+        this.text += text;
+    }
+
+    pub fn Struct(&mut this, name: &str) -> DebugGroup {
+        DebugGroup(this, name, "{", "}", true)
+    }
+
+    pub fn Tuple(&mut this, name: &str) -> DebugGroup {
+        DebugGroup(this, name, "(", ")", false)
+    }
+
+    pub fn List(&mut this) -> DebugGroup {
+        DebugGroup(this, "", "[", "]", false)
+    }
+
+    pub fn Set(&mut this) -> DebugGroup {
+        DebugGroup(this, "", "{", "}", false)
+    }
+
+    pub fn Map(&mut this) -> DebugGroup {
+        this.Set()
+    }
+
+    fn WriteQuoted(&mut this, character: char, quote: char) {
+        match character {
+            '\\' => { this.text += "\\\\"; },
+            '\n' => { this.text += "\\n"; },
+            '\r' => { this.text += "\\r"; },
+            '\t' => { this.text += "\\t"; },
+            '\0' => { this.text += "\\0"; },
+            _ if character == quote => {
+                this.text += '\\';
+                this.text += character;
+            },
+            _ if character.IsControl() || IsInvisible(character) => {
+                let mut buffer = [0u8; 64];
+                this.text += "\\u{";
+                this.text += IntegerDigits(character as u32 as HostUnsigned, 16, true, &mut buffer);
+                this.text += '}';
+            },
+            _ => { this.text += character; }
+        }
+    }
+}
+
+const fn IsInvisible(character: char) -> bool {
+    match character {
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}' => true,
+        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}' => true,
+        _ => false
+    }
+}
+
+pub class DebugGroup {
+    writer: &mut DebugWriter,
+    name: &str,
+    open: &str,
+    close: &str,
+    spaced: bool,
+    empty = true;
+
+    DebugGroup(&mut this, writer: &mut DebugWriter, name: &str, open: &str, close: &str, spaced: bool) {
+        this.writer = writer;
+        (this.name, this.open, this.close, this.spaced) = (name, open, close, spaced);
+        writer.Write(name);
+    }
+
+    fn Break(&mut this) {
+        this.writer.text += '\n';
+        for _ in 0..this.writer.depth { this.writer.text += "    "; }
+    }
+
+    fn Start(&mut this) {
+        if this.empty {
+            if this.spaced && !this.name.Empty() { this.writer.text += ' '; }
+            this.writer.text += this.open;
+            this.writer.depth += 1;
+        } else {
+            this.writer.text += ',';
+        }
+
+        if this.writer.pretty {
+            this.Break();
+        } else if this.spaced || !this.empty {
+            this.writer.text += ' ';
+        }
+
+        this.empty = false;
+    }
+
+    pub fn Item<T: Debug>(&mut this, value: &T) {
+        this.Start();
+        value.WriteDebug(this.writer);
+    }
+
+    pub fn Field<T: Debug>(&mut this, name: &str, value: &T) {
+        this.Start();
+        this.writer.text += name;
+        this.writer.text += ": ";
+        value.WriteDebug(this.writer);
+    }
+
+    pub fn Entry<K: Debug, V: Debug>(&mut this, key: &K, value: &V) {
+        this.Start();
+        key.WriteDebug(this.writer);
+        this.writer.text += ": ";
+        value.WriteDebug(this.writer);
+    }
+
+    pub fn End(&mut this) {
+        if this.empty {
+            if this.name.Empty() {
+                this.writer.text += this.open;
+                this.writer.text += this.close;
+            }
+
+            return;
+        }
+
+        this.writer.depth -= 1;
+
+        if this.writer.pretty {
+            this.writer.text += ',';
+            this.Break();
+        } else if this.spaced {
+            this.writer.text += ' ';
+        }
+
+        this.writer.text += this.close;
+    }
+}
+
+extend (): Debug {
+    pub fn WriteDebug(&this, out: &mut DebugWriter) {
+        out.Write("()");
+    }
+}
+
+extend bool: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+
+extend u8: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+
+extend u16: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+
+extend u32: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+
+extend usize: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+
+extend i8: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+
+extend i16: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+
+extend i32: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+
+extend isize: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+
+#[if !SVAROG]
+extend u64: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+
+extend i64: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+
+extend f32: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+
+extend f64: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += f"{this}";
+    }
+}
+#[endif]
+
+extend char: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += '\'';
+        out.WriteQuoted(this, '\'');
+        out.text += '\'';
+    }
+}
+
+extend &str: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        out.text += '"';
+        for character in this.Chars() { out.WriteQuoted(character, '"'); }
+        out.text += '"';
+    }
+}
+
+extend<T> *T: Debug {
+    pub fn WriteDebug(this, out: &mut DebugWriter) {
+        let mut buffer = [0u8; 64];
+        out.text += "0x";
+        out.text += IntegerDigits(this as HostUnsigned, 16, true, &mut buffer);
+    }
+}
+
+extend<A: Debug, B: Debug> (A, B): Debug {
+    pub fn WriteDebug(&this, out: &mut DebugWriter) {
+        let mut tuple = out.Tuple("");
+        tuple.Item(&this.0);
+        tuple.Item(&this.1);
+        tuple.End();
+    }
+}
+
+extend<A: Debug, B: Debug, C: Debug> (A, B, C): Debug {
+    pub fn WriteDebug(&this, out: &mut DebugWriter) {
+        let mut tuple = out.Tuple("");
+        tuple.Item(&this.0);
+        tuple.Item(&this.1);
+        tuple.Item(&this.2);
+        tuple.End();
+    }
+}
+
+extend<T: Debug> &[T]: Debug {
+    pub fn WriteDebug(&this, out: &mut DebugWriter) {
+        let mut list = out.List();
+        for i in 0..this.Length() { list.Item(&this[i]); }
+        list.End();
+    }
+}
+
+extend<T: Debug, const N: usize> [T; N]: Debug {
+    pub fn WriteDebug(&this, out: &mut DebugWriter) {
+        let items: &[T] = this;
+        items.WriteDebug(out);
+    }
+}
