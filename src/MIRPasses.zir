@@ -28,6 +28,7 @@ const MIR_INLINE_HINT_LIMIT: usize = 40;
 const MIR_INLINE_ALWAYS_LIMIT: usize = 1024;
 const MIR_INLINE_BUDGET: usize = 96;
 const MIR_INLINE_ALWAYS_BUDGET: usize = 4096;
+const MIR_RANGE_DEPTH: u32 = 4;
 
 pub enum MIRPassKind: u8, Equatable {
     RemoveUnreachable, InlineFunctions, ReorderBlocks, PromoteAllocas, FoldConstants, ThreadBranches, RemoveRedundantLoads, RemoveDeadCode;
@@ -1000,7 +1001,8 @@ class MIRInlineFunctions {
         for declaration in module.declarations {
             if declaration.kind != MIRDeclarationKind::Function { continue; }
             let function = declaration as &mut MIRFunctionDeclaration;
-            (function.inlinable, function.inline_size) = (this.IsCandidate(function) && !this.IsForcedRecursion(function), this.Size(function));
+            (function.inline_size, function.panic_size) = (this.Size(function), this.PanicSize(function));
+            function.inlinable = this.IsCandidate(function) && !this.IsForcedRecursion(function);
         }
 
         for declaration in module.declarations {
@@ -1009,7 +1011,7 @@ class MIRInlineFunctions {
             if function.blocks.Empty() { continue; }
             if !this.InlineCalls(function) { continue; }
             changed = true;
-            function.inline_size = this.Size(function);
+            (function.inline_size, function.panic_size) = (this.Size(function), this.PanicSize(function));
         }
 
         changed
@@ -1051,7 +1053,7 @@ class MIRInlineFunctions {
     }
 
     fn IsCandidate(&this, callee: &MIRFunctionDeclaration) -> bool {
-        if callee.blocks.Empty() || this.Size(callee) > this.Limit(callee) { return false; }
+        if callee.blocks.Empty() || callee.inline_size - callee.panic_size > this.Limit(callee) { return false; }
         if callee._type.kind != MIRTypeKind::Function || (callee._type as &MIRFunctionType).var_arg { return false; }
         if callee.return_attributes.sret.IsSome() { return false; }
 
@@ -1082,6 +1084,32 @@ class MIRInlineFunctions {
         size
     }
 
+    fn PanicSize(&this, function: &MIRFunctionDeclaration) -> usize {
+        let mut size: usize = 0;
+
+        for i in 1..function.blocks.Length() {
+            let Some(terminator) = function.blocks[i].terminator else { continue; };
+            let hangs = terminator.kind == MIRTerminatorKind::Branch && SameObject((terminator as &MIRBranchInstruction).target, function.blocks[i]);
+            if terminator.kind != MIRTerminatorKind::Unreachable && !hangs { continue; }
+
+            for instruction in function.blocks[i].instructions {
+                if instruction.kind != MIRInstructionKind::Alloca { size += 1; }
+            }
+
+            size += 1;
+        }
+
+        size
+    }
+
+    fn CallSize(&this, call: &MIRCallInstruction, callee: &MIRFunctionDeclaration) -> usize {
+        for argument in call.arguments {
+            if argument.kind == MIRValueKind::Constant && (argument as &MIRConstant).kind == MIRConstantKind::Integer { return callee.inline_size - callee.panic_size; }
+        }
+
+        callee.inline_size
+    }
+
     fn Callee(&this, call: &MIRCallInstruction) -> Option<&mut MIRFunctionDeclaration> {
         let callee = call.callee;
         if callee.kind != MIRValueKind::DeclarationReference { return None; }
@@ -1091,7 +1119,7 @@ class MIRInlineFunctions {
     }
 
     fn IsInlinable(&this, caller: &MIRFunctionDeclaration, call: &MIRCallInstruction, callee: &MIRFunctionDeclaration) -> bool {
-        if SameObject(callee, caller) || !callee.inlinable || callee.inline_size > this.Limit(callee) { return false; }
+        if SameObject(callee, caller) || !callee.inlinable || this.CallSize(call, callee) > this.Limit(callee) { return false; }
         if callee.parameters.Length() != call.arguments.Length() || call.return_attributes.sret.IsSome() { return false; }
 
         for attributes in call.attributes {
@@ -1388,11 +1416,68 @@ class MIRFoldConstants {
         if (masked & sign) != 0 { (masked as HostSigned) - ((sign as HostSigned) * 2) } else { masked as HostSigned }
     }
 
+    fn Highest(&this, value: &MIRValue, depth: u32) -> HostUnsigned {
+        let width = this.Width(value._type);
+        let limit = this.Mask(0xFFFFFFFF, width);
+        let mut constant = 0 as HostUnsigned;
+        if this.ConstantValue(value, &mut constant) { return this.Mask(constant, width); }
+        if depth == MIR_RANGE_DEPTH || value.kind != MIRValueKind::Instruction { return limit; }
+
+        let highest = match (value as &MIRInstruction).kind {
+            MIRInstructionKind::Cast => {
+                let cast = value as &MIRCastInstruction;
+                let source_width = this.Width(cast.value._type);
+                if source_width == 0 || source_width > 32 || (cast.kind != MIRCastKind::ZExt && cast.kind != MIRCastKind::Trunc) { return limit; }
+                this.Highest(cast.value, depth + 1)
+            },
+            MIRInstructionKind::Binary => {
+                let binary = value as &MIRBinaryInstruction;
+                let left = this.Highest(binary.left, depth + 1);
+
+                if binary.kind == MIRBinaryKind::And {
+                    let right = this.Highest(binary.right, depth + 1);
+                    return if left < right { left } else { right };
+                }
+
+                if !this.ConstantValue(binary.right, &mut constant) { return limit; }
+                constant = this.Mask(constant, width);
+
+                match binary.kind {
+                    MIRBinaryKind::URem if constant != 0 => if left < constant { left } else { constant - 1 },
+                    MIRBinaryKind::UDiv if constant != 0 => left / constant,
+                    MIRBinaryKind::LShr if constant < width as HostUnsigned => left >> constant,
+                    _ => limit
+                }
+            },
+            _ => limit
+        };
+
+        if highest < limit { highest } else { limit }
+    }
+
+    fn FoldKnown(&mut this, binary: &MIRBinaryInstruction, value: &MIRValue, constant: HostUnsigned, width: u32) -> Option<&MIRValue> {
+        let ones = this.Mask(0xFFFFFFFF, width);
+        let _type = (binary as &MIRValue)._type;
+
+        match binary.kind {
+            MIRBinaryKind::And if constant == 0 => Some(this.context.New<MIRConstantInteger>(0, _type)),
+            MIRBinaryKind::And if constant == ones => Some(value),
+            MIRBinaryKind::Or if constant == 0 => Some(value),
+            MIRBinaryKind::Or if constant == ones => Some(this.context.New<MIRConstantInteger>(ones, _type)),
+            MIRBinaryKind::ICmpUlt if this.Highest(value, 0) < constant => Some(this.context.New<MIRConstantInteger>(1, _type)),
+            MIRBinaryKind::ICmpUge if this.Highest(value, 0) < constant => Some(this.context.New<MIRConstantInteger>(0, _type)),
+            _ => None
+        }
+    }
+
     fn FoldBinary(&mut this, binary: &MIRBinaryInstruction) -> Option<&MIRValue> {
         let width = this.Width(binary.left._type);
         if width == 0 || width > 32 { return None; }
         let (mut a, mut b) = (0 as HostUnsigned, 0 as HostUnsigned);
-        if !this.ConstantValue(binary.left, &mut a) || !this.ConstantValue(binary.right, &mut b) { return None; }
+        let (known_left, known_right) = (this.ConstantValue(binary.left, &mut a), this.ConstantValue(binary.right, &mut b));
+        if known_right && !known_left { return this.FoldKnown(binary, binary.left, this.Mask(b, width), width); }
+        if known_left && !known_right && (binary.kind == MIRBinaryKind::And || binary.kind == MIRBinaryKind::Or) { return this.FoldKnown(binary, binary.right, this.Mask(a, width), width); }
+        if !known_left || !known_right { return None; }
         let (ua, ub) = (this.Mask(a, width), this.Mask(b, width));
         let (sa, sb) = (this.Signed(a, width), this.Signed(b, width));
         let mut result: HostUnsigned = 0;

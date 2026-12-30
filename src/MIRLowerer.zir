@@ -59,7 +59,8 @@ pub class MIRLowerer {
     linked = Map<String, &mut MIRTypedDeclaration>(),
     bodiless = Set<String>(),
     types = Map<*HIRType, &mut MIRTypedDeclaration>(),
-    runtime_functions = Map<String, &MIRFunctionDeclaration>(),
+    runtime_functions = Map<String, &mut MIRFunctionDeclaration>(),
+    pub freestanding = false,
     break_blocks = Vector<&mut MIRBlock>(),
     continue_blocks = Vector<&mut MIRBlock>(),
     break_destinations = Vector<Option<&MIRValue>>(),
@@ -97,8 +98,43 @@ pub class MIRLowerer {
             }
         }
 
+        if this.freestanding { this.DefinePanics(); }
         this.AnnotatePackedAccesses();
         Some(this.module?)
+    }
+
+    fn DefinePanics(&mut this) {
+        for (name, function) in this.runtime_functions {
+            if !name.EndsWith("_panic") { continue; }
+            let mut defined = false;
+
+            for declaration in this.module.Unwrap().declarations {
+                if declaration.kind != MIRDeclarationKind::Function { continue; }
+                let other = declaration as &MIRFunctionDeclaration;
+                if other.name == name && !other.blocks.Empty() { defined = true; }
+            }
+
+            if defined { continue; }
+            function.linkage = MIRDeclarationLinkage::Internal;
+            this.builder.SetCurrentFunction(function);
+            this.builder.SetCurrentBlock(this.builder.BuildBlock("entry".ToString()));
+            this.LowerHang();
+        }
+    }
+
+    fn LowerHang(&mut this) {
+        let block = this.builder.BuildBlock("panic".ToString());
+        this.builder.BuildBranch(block);
+        this.builder.SetCurrentBlock(block);
+        this.builder.BuildBranch(block);
+    }
+
+    fn IsFunctionDeclared(&this, name: &String) -> bool {
+        for declaration in this.module.Unwrap().declarations {
+            if declaration.kind == MIRDeclarationKind::Function && (declaration as &MIRFunctionDeclaration).name == *name { return true; }
+        }
+
+        false
     }
 
     fn IsUnderaligned(&this, mut value: &MIRValue) -> bool {
@@ -2795,6 +2831,7 @@ pub class MIRLowerer {
     }
 
     fn LowerPanic(&mut this, name: String, mut arguments: Vector<&MIRValue>, location: Option<&HIRExpression>) {
+        if this.freestanding && !this.IsFunctionDeclared(&name) { this.LowerHang(); return; }
         this.temporaries.Remove(&location.Unwrap());
 
         if let Some(place) = this.LowerPlaceExpression(location.Unwrap()) {
@@ -2815,6 +2852,14 @@ pub class MIRLowerer {
         let function = this.LowerRuntimeFunction(name, &types, this.context.VoidType());
         this.builder.BuildCall("bounds.panic".ToString(), this.builder.ReferenceDeclaration(function), arguments);
         this.builder.BuildUnreachable();
+    }
+
+    fn IsSafeDivisor(&this, value: &MIRValue, _type: &HIRType) -> bool {
+        if value.kind != MIRValueKind::Constant || (value as &MIRConstant).kind != MIRConstantKind::Integer { return false; }
+        let constant = value as &MIRConstantInteger;
+        let (width, bits) = (_type.Width(), (size_of<HostUnsigned>() * 8) as u32);
+        if constant.high != 0 || constant.value == 0 { return false; }
+        !_type.IsSigned() || width > bits || ((constant.value >> (width - 1)) & 1) == 0
     }
 
     fn LowerDivisionCheck(&mut this, left: &MIRValue, right: &MIRValue, _type: &HIRType, location: &HIRExpression) {
@@ -3058,7 +3103,7 @@ pub class MIRLowerer {
         }
 
         if let Some(location) = binary.location {
-            if left_type.IsInteger() { this.LowerDivisionCheck(left, right, left_type, location); }
+            if left_type.IsInteger() && !this.IsSafeDivisor(right, left_type) { this.LowerDivisionCheck(left, right, left_type, location); }
         }
 
         if left_type.IsUnit() {
